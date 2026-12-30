@@ -1,0 +1,104 @@
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE} -> ok v=eins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e::KAFKA_ONE} -> ok v=eins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=x${e:KAFKA_ONE}y${e:KAFKA_TWO}z -> ok v=xeinsyzweiz
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:NOPE} -> ok v=${e:NOPE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=a${e:NOPE}b${e:KAFKA_ONE} -> ok v=a${e:NOPE}beins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:p:KAFKA_ONE} -> ConfigException: Path is not supported for EnvVarConfigProvider, invalid value 'p'
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${x:KAFKA_ONE} -> ok v=${x:KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${x:KAFKA_ONE}${e:KAFKA_ONE} -> ok v=${x:KAFKA_ONE}eins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE -> ok v=${e:KAFKA_ONE
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${KAFKA_ONE} -> ok v=${KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${KAFKA_ONE}${e:KAFKA_ONE} -> ok v=${KAFKA_ONE}eins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${${e:KAFKA_ONE}} -> ok v=${${e:KAFKA_ONE}}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=$${e:KAFKA_ONE} -> ok v=$eins
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${:KAFKA_ONE} -> ok v=${:KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:} -> ok v=${e:}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e::} -> ok v=${e::}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v={e:KAFKA_ONE} -> ok v={e:KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=$ {e:KAFKA_ONE} -> ok v=$ {e:KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${ e:KAFKA_ONE} -> ok v=${ e:KAFKA_ONE}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE } -> ok v=${e:KAFKA_ONE }
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=plain -> ok v=plain
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v= -> ok v=
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e::KAFKA_ONE:x} -> ok v=${e::KAFKA_ONE:x}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE}${ -> ok v=eins${
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=é${e:KAFKA_ONE}é -> ok v=éeinsé
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.e.param.allowlist.pattern=KAFKA_.*	v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER} -> ok v=eins zwei ${e:OTHER}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.e.param.allowlist.pattern=KAFKA	v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER} -> ok v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.e.param.allowlist.pattern=	v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER} -> ok v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.e.param.allowlist.pattern=OTHER|KAFKA_TWO	v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER} -> ok v=${e:KAFKA_ONE} zwei drei
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.e.param.allowlist.pattern=.*_ONE	v=${e:KAFKA_ONE} ${e:KAFKA_TWO} ${e:OTHER} -> ok v=eins ${e:KAFKA_TWO} ${e:OTHER}
+config.providers=e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	KAFKA=${e:KAFKA_ONE}	b=${e:OTHER}	c=d -> ok KAFKA=eins	b=drei	c=d
+config.providers=e,f	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${e:KAFKA_ONE}${f:DIR/a.properties:plain} -> ok v=einsvalue
+config.providers=e, f	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${e:KAFKA_ONE}${f:DIR/a.properties:plain} -> ok v=eins${f:DIR/a.properties:plain}
+config.providers= e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE} -> ok v=${e:KAFKA_ONE}
+config.providers=e,e	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE} -> ok v=eins
+config.providers=e	v=${e:KAFKA_ONE} -> ok v=${e:KAFKA_ONE}
+config.providers=	config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE} -> ok v=${e:KAFKA_ONE}
+config.providers.e.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider	v=${e:KAFKA_ONE} -> ok v=${e:KAFKA_ONE}
+v=${e:KAFKA_ONE} -> ok v=${e:KAFKA_ONE}
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:plain}] -> ok v=[value]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:spaced}] -> ok v=[two words  	]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:colon}] -> ok v=[x:y]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:blank}] -> ok v=[z = 1]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:continued}] -> ok v=[one, two, three]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:twice}] -> ok v=[2]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:empty}] -> ok v=[]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:novalue}] -> ok v=[]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:tab}] -> ok v=[a	b\nc\rd\\e]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:uni}] -> ok v=[ä中A]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:pair}] -> ok v=[😀!]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:odd}] -> ok v=[ends with two\\]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:trailing}] -> ok v=[akey x=1]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:key x}] -> ok v=[${f:DIR/a.properties:key x}]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:k:y}] -> ok v=[2]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:k=v}] -> ok v=[3]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:!no}] -> ok v=[4]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:#no}] -> ok v=[5]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:after}] -> ok v=[6]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:crlf}] -> ok v=[7]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:last}] -> ok v=[12]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:q"uoted}] -> ok v=[8]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:quoted}] -> ok v=["9"]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:joined}] -> ok v=[=10]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:form}] -> ok v=[a\fb]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:missing}] -> ok v=[${f:DIR/a.properties:missing}]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:}] -> ok v=[${f:DIR/a.properties:}]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties: plain}] -> ok v=[${f:DIR/a.properties: plain}]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:both}] -> ok v=[= 11]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:ünï}] -> ok v=[grün]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:notcomment}] -> ok v=[a # b]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=[${f:DIR/a.properties:no}] -> ok v=[${f:DIR/a.properties:no}]
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f:plain} -> ok v=${f:plain}
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f::plain} -> ok v=${f::plain}
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f:DIR/none:plain} -> ConfigException: Could not read properties from file DIR/none
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f:DIR:plain} -> ConfigException: Could not read properties from file DIR
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f:DIR/sub/bytes:A} -> ConfigException: Could not read properties from file DIR/sub/bytes
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	v=${f:DIR/sub/../a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/sub	v=${f:DIR/a.properties:plain} -> ok v=${f:DIR/a.properties:plain}
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/a.properties	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/sub,DIR	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=relative	v=${f:DIR/a.properties:plain} -> ConfigException: Path relative is not absolute
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/none	v=${f:DIR/a.properties:plain} -> ConfigException: Path DIR/none does not exist
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=/	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/sub/..	v=${f:DIR/a.properties:plain} -> ok v=value
+config.providers=f	config.providers.f.class=org.apache.kafka.common.config.provider.FileConfigProvider	config.providers.f.param.allowed.paths=DIR/a	v=${f:DIR/a.properties:plain} -> ConfigException: Path DIR/a does not exist
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:word} -> ok v=in a file\n
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub/:word} -> ok v=in a file\n
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:folder} -> ok v=${d:DIR/sub:folder}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:none} -> ok v=${d:DIR/sub:none}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:bytes} -> ConfigException: Could not read file DIR/sub/bytes for property bytes
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR:sub/word} -> ok v=${d:DIR:sub/word}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:../outside} -> ok v=${d:DIR/sub:../outside}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/none:word} -> ok v=${d:DIR/none:word}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/a.properties:word} -> ok v=${d:DIR/a.properties:word}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:word} -> ok v=${d:word}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:} -> ok v=${d:DIR/sub:}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	v=${d:DIR/sub:..} -> ok v=${d:DIR/sub:..}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	config.providers.d.param.allowed.paths=DIR/sub	v=${d:DIR/sub:word} -> ok v=in a file\n
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	config.providers.d.param.allowed.paths=DIR	v=${d:DIR/sub:word} -> ok v=in a file\n
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	config.providers.d.param.allowed.paths=DIR/sub/word	v=${d:DIR/sub:word} -> ok v=${d:DIR/sub:word}
+config.providers=d	config.providers.d.class=org.apache.kafka.common.config.provider.DirectoryConfigProvider	config.providers.d.param.allowed.paths=/etc	v=${d:DIR/sub:word} -> ok v=${d:DIR/sub:word}

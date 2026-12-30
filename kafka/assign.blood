@@ -1,0 +1,207 @@
+/// How the leader of a classic consumer group shares the partitions out.
+///
+/// `Assignors` is what a consumer uses; `Assignors.Of` answers it with Kafka's own assignors,
+/// and a user's layer can add others or replace them. The assignors themselves are plain functions
+/// of the group: `assign_range`, `assign_sticky` and `assign_balance`, derived from Apache Kafka
+/// 4.4.0 (Apache License 2.0).
+namespace kafka.assign
+
+@derive(Eq, Hash)
+pub struct TopicPartition { pub topic: str, pub partition: i32 }
+
+/// As Java prints it.
+impl Show for TopicPartition {
+    fn show(tp: TopicPartition, mut out: str) { out.push("${tp.topic}-${tp.partition}") }
+}
+
+/// By topic, then by number.
+impl Ord for TopicPartition {
+    fn cmp(a: TopicPartition, b: TopicPartition) -> Ordering { compare(a.topic, b.topic).then(a.partition.cmp(b.partition)) }
+    fn unordered(_v: TopicPartition) -> bool { false }
+}
+
+/// What one member told the group when it joined.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub topics: Vec<str>
+    /// Whatever the member's assignor wants the leader's assignor to know.
+    pub user_data: Option<Vec<u8>> = .None
+    pub owned: Vec<TopicPartition> = []
+    /// The generation in which the member got `owned`. Java has no negative ones here.
+    pub generation: Option<i32> = .None
+    pub rack: Option<str> = .None
+    pub instance: Option<str> = .None
+}
+
+pub struct Member { pub id: str, pub subscription: Subscription }
+
+@derive(Eq, Show)
+pub struct Assignment { pub partitions: Vec<TopicPartition>, pub user_data: Option<Vec<u8>> = .None }
+
+@derive(Eq, Show)
+pub struct Assigned { pub member: str, pub assignment: Assignment }
+
+/// Eager: a member gives up all its partitions before it joins again. Cooperative: it keeps them,
+/// and a partition changes hands over two rebalances.
+@derive(Copy, Eq, Ord, Show)
+pub enum Protocol { Eager, Cooperative }
+
+/// An assignor by its name in the group, with the protocols it works with.
+@derive(Eq, Show)
+pub struct Offer { pub name: str, pub protocols: Vec<Protocol> = [.Eager], pub version: i16 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { Range, RoundRobin, Sticky, CooperativeSticky }
+
+const STRATEGIES: [Strategy; 4] = [.Range, .RoundRobin, .Sticky, .CooperativeSticky]
+
+pub fn Strategy.name(s: Strategy) -> str {
+    match s { .Range => "range", .RoundRobin => "roundrobin", .Sticky => "sticky", .CooperativeSticky => "cooperative-sticky" }
+}
+
+pub fn Strategy.class_name(s: Strategy) -> str {
+    match s {
+        .Range => "org.apache.kafka.clients.consumer.RangeAssignor"
+        .RoundRobin => "org.apache.kafka.clients.consumer.RoundRobinAssignor"
+        .Sticky => "org.apache.kafka.clients.consumer.StickyAssignor"
+        .CooperativeSticky => "org.apache.kafka.clients.consumer.CooperativeStickyAssignor"
+    }
+}
+
+pub fn Strategy.offer(s: Strategy) -> Offer {
+    Offer { name: s.name(), protocols: if s == .CooperativeSticky { [.Cooperative, .Eager] } else { [.Eager] } }
+}
+
+pub fn Strategy.named(name: str) -> Option<Strategy> {
+    for s in STRATEGIES { if s.name() == name { return .Some(s) } }
+    .None
+}
+
+/// The assignors that `partition.assignment.strategy` names by their Java class.
+pub fn strategies(classes: [str]) -> Vec<Strategy> fails { kafka.Error } {
+    let found: Vec<Strategy> = []
+    for class in classes {
+        let .Some(at) = STRATEGIES.find_index({ s => s.class_name() == class }) else {
+            fail kafka.Error {
+                kind: .Config
+                message: "Invalid value $class for configuration partition.assignment.strategy: only Kafka's own assignors can be named here; provide a layer for kafka.assign.Assignors to use another one"
+            }
+        }
+        let s = STRATEGIES[at]
+        if found.contains(s) {
+            fail kafka.Error { kind: .Kafka, message: "The assignor name: '${s.name()}' is used in more than one assignor: $class, $class" }
+        }
+        found.push(s)
+    }
+    found
+}
+
+/// One of Kafka's assignors with what it remembers from one rebalance to the next.
+pub struct Assignor {
+    pub strategy: Strategy
+    /// The member's own partitions, for `sticky`.
+    priv held: Option<Vec<TopicPartition>> = .None
+    priv generation: i32 = -1
+    /// The highest generation that any member reported to this leader, ever.
+    priv newest: i32 = -1
+}
+
+pub fn Assignor.user_data(a: Assignor) -> Option<Vec<u8>> fails { kafka.Error } {
+    match a.strategy {
+        .Range | .RoundRobin => .None
+        .Sticky => match a.held { .Some(held) => .Some(write_claim(held, a.generation)?), .None => .None }
+        .CooperativeSticky => {
+            let out = kafka.wire.Writer.new()
+            out.int32(a.generation)
+            .Some(kafka.wire.Writer.into_vec(move out))
+        }
+    }
+}
+
+pub fn Assignor.on_assignment(mut a: Assignor, assignment: Assignment, generation: i32) {
+    a.generation = generation
+    if a.strategy == .Sticky { a.held = .Some(assignment.partitions.clone()) }
+}
+
+/// Shares the partitions of `topics` out to `members`. The members are given in the order in which
+/// the coordinator listed them, and come back in the order in which Java sends their assignments.
+pub fn Assignor.assign(mut a: Assignor, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
+    if members.is_empty() { return [] }
+    let group = group_of(topics, members)
+    match a.strategy {
+        .Range => range(group)
+        .RoundRobin => round_robin(group)
+        .Sticky => sticky(group, members, false, mut a.newest)?
+        .CooperativeSticky => sticky(group, members, true, mut a.newest)?
+    }
+}
+
+/// The assignors of one consumer. A user's own assignor is a layer over the built-in ones: it adds
+/// its name to `offers`, answers the other calls for that name, and passes the rest on.
+///
+/// ```blood
+/// layer Mine: kafka.assign.Assignors needs { kafka.assign.Assignors } {
+///     fn offers() -> Vec<Offer> { [Offer { name: "mine" }] }
+///     fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> { .. }
+///     ..
+/// }
+/// ```
+pub service Assignors {
+    /// The assignors this member can work with, the preferred one first.
+    fn offers() -> Vec<Offer>;
+    /// What a member sends to the leader with its subscription.
+    fn user_data(name: str, topics: [str]) -> Option<Vec<u8>> fails { kafka.Error };
+    /// Called on the leader. There should be one answer for each member.
+    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error };
+    /// Called on every member with what the leader sent it.
+    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error };
+}
+
+pub layer Assignors.Of(move chosen: Vec<Strategy>): Assignors {
+    let all: Shared<Mutex<Vec<Assignor>>> = fresh(chosen)
+    fn offers() -> Vec<Offer> { all.with_mutex { mut them => [a.strategy.offer() for a in them] } }
+    fn user_data(name: str, _topics: [str]) -> Option<Vec<u8>> fails { kafka.Error } {
+        all.with_mutex({ mut them => try { them[named(them, name)?].user_data()? } })?
+    }
+    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
+        all.with_mutex({ mut them => try { them[named(them, name)?].assign(topics, members)? } })?
+    }
+    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error } {
+        all.with_mutex({ mut them => try { them[named(them, name)?].on_assignment(assignment, generation) } })?
+    }
+}
+
+priv fn fresh(chosen: Vec<Strategy>) -> Shared<Mutex<Vec<Assignor>>> { Shared.new_mutex([Assignor { strategy } for strategy in chosen]) }
+
+priv fn named(all: Vec<Assignor>, name: str) -> u64 fails { kafka.Error } {
+    let .Some(at) = all.find_index({ a => a.strategy.name() == name }) else { fail invalid_protocol(name) }
+    at
+}
+
+priv fn invalid_protocol(name: str) -> kafka.Error {
+    illegal_state("Coordinator selected invalid assignment protocol: $name")
+}
+
+priv fn illegal_state(message: str) -> kafka.Error { kafka.Error { kind: .IllegalState, message: message.clone() } }
+
+/// The most advanced protocol that all of a consumer's assignors work with; nothing without assignors.
+pub fn common_protocol(offers: [Offer]) -> Option<Protocol> fails { kafka.Error } {
+    if offers.is_empty() { return .None }
+    let best: Option<Protocol> = .None
+    for p in offers[0].protocols {
+        let everywhere = true
+        for o in offers { if !o.protocols.contains(p) { everywhere = false } }
+        if !everywhere { continue }
+        if best is .Some(b) && b > p { continue }
+        best = .Some(p)
+    }
+    if best is .None {
+        let names = walk<str>()
+        for o in offers { names.put(o.name.clone(), hash_of(o.name)) }
+        fail kafka.Error {
+            kind: .IllegalArgument
+            message: "Specified assignors [${std.text.join(names.order_by({ a, b => compare(a, b) == .Less }), ", ")}] do not have commonly supported rebalance protocol"
+        }
+    }
+    best
+}

@@ -1,0 +1,28 @@
+namespace kafka.consumer_pattern_tests
+
+/// Patterns that were run through Java: a mark, the pattern, and for each name of the first line
+/// whether it matches; `!` for one that Java refuses. The mark says whether it can be used here.
+test "patterns match what they match in Java, or are refused" {
+    provide { std.sys.SystemFs } {
+    let lines = std.sys.Fs.read_text("kafka/testdata/patterns.txt")?.lines()
+    let names: Vec<str> = lines[0].split(" ")
+    let wrong: Vec<str> = []
+    let taken: u64 = 0
+    for line in lines[1..lines.len()] {
+        if line == "" { continue }
+        let parts = line.split("\t")
+        let made = try { kafka.consumer.Pattern.compile(parts[1])? }
+        match made {
+            .Ok(pattern) => {
+                taken += 1
+                let got = ""
+                for name in names { got.push(if pattern.matches(name)? { "1" } else { "0" }) }
+                if got != parts[2] || parts[0] != "+" { wrong.push("${parts[1]}: $got, Java ${parts[2]}") }
+            }
+            .Err(e) => if parts[0] != "-" { wrong.push("${parts[1]}: ${e.message}") }
+        }
+    }
+    assert wrong == []
+    assert taken > 90
+    }
+}

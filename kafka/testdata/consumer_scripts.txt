@@ -1,0 +1,609 @@
+== plain auto.offset.reset=earliest
+assign one:0
+read 10
+position one:0
+lag one:0
+seek one:0 3
+position one:0
+read 7
+seek one:0 8
+seek one:0 2
+read 8
+read 1 300
+poll 0
+assignment
+subscription
+seek-begin one:0
+position one:0
+seek-end one:0
+position one:0
+read 1 300
+end one:0 three:0 three:1 three:2 empty:0
+begin one:0 cut:0 empty:0
+seek nine:0 1
+seek one:0 -1
+position three:1
+pause nine:0
+seek-begin nine:0
+partitions three
+topics t
+close
+position one:0
+close
+== many auto.offset.reset=earliest max.poll.records=7
+assign three:0 three:1 three:2 more:0 more:1
+read 36
+pause three:1
+paused
+seek-begin three:0 three:1 more:0
+read 13
+resume three:1
+read 10
+paused
+assign more:1
+assignment
+read 1 300
+seek-begin
+read 3
+assign three:2
+position three:2
+read 10
+== default-reset-latest
+assign one:0
+position one:0
+read 1 300
+seek one:0 9
+read 1
+seek one:0 500
+read 1 1500
+position one:0
+== reset-none auto.offset.reset=none
+assign one:0 three:0
+position one:0
+poll 500
+seek one:0 5
+position one:0
+poll 500
+seek three:0 9
+read 6
+seek one:0 700
+read 1 3000
+position one:0
+seek one:0 9
+read 1
+== reset-by-duration auto.offset.reset=by_duration:PT1H
+assign one:0
+read 10
+position one:0
+== cut-log auto.offset.reset=earliest
+assign cut:0
+read 6
+seek cut:0 1
+read 6
+begin cut:0
+== types auto.offset.reset=earliest
+assign stamped:0
+read 2
+== big auto.offset.reset=earliest fetch.max.bytes=20000 max.partition.fetch.bytes=3000
+assign big:0
+count 2000
+position big:0
+seek big:0 1999
+count 1
+== big-2 auto.offset.reset=earliest max.poll.records=2000
+assign big:0
+count 2000
+seek big:0 1
+count 1999
+== uncommitted auto.offset.reset=earliest
+assign txn:0 open:0
+read 41
+position txn:0
+position open:0
+end txn:0 open:0
+lag open:0
+== committed-only auto.offset.reset=earliest isolation.level=read_committed
+assign txn:0 open:0
+read 21
+read 1 500
+position txn:0
+position open:0
+end txn:0 open:0
+lag txn:0
+lag open:0
+seek txn:0 4
+read 18
+seek txn:0 1
+read 20
+== committed-only-small auto.offset.reset=earliest isolation.level=read_committed max.poll.records=2 max.partition.fetch.bytes=100
+assign txn:0
+read 18
+position txn:0
+== times
+assign one:0
+times one:0=0 three:1=0 empty:0=0
+times one:0=99999999999999
+times one:0=-5
+times
+end
+begin
+== no-group
+commit
+commit-async
+committed one:0
+subscribe one
+group
+poll 0
+assign one:0
+seek one:0 3
+commit
+enforce
+read 7
+== wrong-calls group.id=$
+poll 100
+assign one:0
+subscribe one
+unsubscribe
+subscribe one
+assign one:0
+match o.*
+unsubscribe
+assign
+subscribe
+position one:0
+committed
+commit
+close
+poll 0
+subscribe one
+== bad-topics auto.offset.reset=earliest allow.auto.create.topics=false default.api.timeout.ms=3000 request.timeout.ms=2000
+assign nine:0
+poll 500
+position-within 700 nine:0
+assign bad!name:0
+poll 1000
+partitions bad!name
+partitions nine
+assign one:7
+position-within 700 one:7
+end one:0
+== wake auto.offset.reset=earliest
+assign empty:0
+wakeup-during 300 poll 5000
+poll 300
+assign empty:0
+seek-begin empty:0
+== commits group.id=$ enable.auto.commit=false auto.offset.reset=earliest default.api.timeout.ms=3000 request.timeout.ms=2000
+assign one:0 three:0
+committed one:0 three:0
+read 20
+commit
+committed one:0 three:0 more:1
+commit one:0=4
+commit one:0=5/0/some-text more:1=2
+committed one:0 more:1
+commit-async one:0=6
+commit-async three:0=2/0
+commit
+committed one:0 three:0
+commit nine:0=1
+commit one:0=-3
+commit-async nine:0=1
+spin 500
+assign one:0
+position one:0
+read 10 500
+commit-within 0
+group
+close
+== start-at-commit group.id=$ enable.auto.commit=false auto.offset.reset=earliest
+assign one:0
+commit one:0=7
+assign three:0
+assign one:0
+position one:0
+read 3
+seek-begin one:0
+commit
+committed one:0
+== auto-commit group.id=$ auto.commit.interval.ms=100 auto.offset.reset=earliest
+assign one:0
+read 10
+sleep 150
+poll 100
+sleep 300
+poll 100
+committed one:0
+seek one:0 2
+close
+== group-classic group.id=$ auto.offset.reset=earliest
+subscribe three one
+assignment
+subscription
+group
+join 4
+group
+read 40
+commit
+committed one:0 three:0 three:1 three:2
+subscribe one
+subscription
+assignment
+join 1
+unsubscribe
+assignment
+subscribe-quietly more
+join 2
+unsubscribe
+group
+close
+== group-classic-coop group.id=$ auto.offset.reset=earliest partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+subscribe three one
+join 4
+read 40
+subscribe one
+spin 1500
+assignment
+subscribe one more
+spin 1500
+assignment
+read 16 1000
+enforce
+spin 1000
+close
+== group-classic-pattern group.id=$ auto.offset.reset=earliest
+match t.*e
+join 3
+subscription
+match (one|more)
+join 3
+subscription
+unsubscribe
+re2j t.*
+subscription
+== group-classic-callbacks group.id=$ auto.offset.reset=earliest enable.auto.commit=false
+on assigned seek 5
+subscribe three
+join 3
+read 15
+on revoked commit
+on assigned position
+subscribe one three
+spin 1000
+committed three:0 three:1 three:2
+off
+on assigned fail
+subscribe three
+spin 1000
+poll 100
+assignment
+on revoked fail
+subscribe one
+spin 1000
+assignment
+off
+on revoked fail-kafka
+unsubscribe
+assignment
+subscription
+== group-classic-close group.id=$ auto.offset.reset=earliest
+on revoked fail
+subscribe three
+join 3
+read 30
+close
+== group-classic-static group.id=$ group.instance.id=me auto.offset.reset=earliest
+subscribe three
+join 3
+group
+read 30
+unsubscribe
+subscribe three
+join 3
+close
+== group-new group.id=$ group.protocol=consumer auto.offset.reset=earliest
+subscribe three one
+assignment
+subscription
+group
+join 4
+group
+read 40
+commit
+committed one:0 three:0 three:1 three:2
+subscribe one
+subscription
+spin 2000
+assignment
+unsubscribe
+assignment
+subscribe-quietly more
+join 2
+unsubscribe
+group
+close
+== group-new-pattern group.id=$ group.protocol=consumer auto.offset.reset=earliest
+match t.*e
+join 3
+subscription
+unsubscribe
+re2j t.*e
+join 3
+subscription
+read 30
+unsubscribe
+re2j (((
+spin 2000
+close
+== group-new-callbacks group.id=$ group.protocol=consumer auto.offset.reset=earliest enable.auto.commit=false
+on assigned seek 5
+subscribe three
+join 3
+read 15
+on revoked commit
+on assigned position
+subscribe one
+spin 2000
+committed three:0 three:1 three:2
+off
+on assigned fail
+subscribe three
+spin 300
+off
+join 3
+on revoked fail-kafka
+unsubscribe
+assignment
+subscription
+== group-new-close group.id=$ group.protocol=consumer auto.offset.reset=earliest
+on revoked fail
+subscribe three
+join 3
+read 30
+close
+== group-new-static group.id=$ group.instance.id=me group.protocol=consumer auto.offset.reset=earliest
+subscribe three
+join 3
+group
+read 30
+close-as remain
+== commits-new group.id=$ group.protocol=consumer enable.auto.commit=false auto.offset.reset=earliest default.api.timeout.ms=3000 request.timeout.ms=2000
+assign one:0 three:0
+committed one:0 three:0
+read 20
+commit
+committed one:0 three:0 more:1
+commit one:0=5/0/some-text more:1=2
+committed one:0 more:1
+commit-async one:0=6
+commit-async three:0=2/0
+commit
+committed one:0 three:0
+commit nine:0=1
+commit one:0=-3
+commit-async nine:0=1
+spin 500
+group
+close
+== wrong-calls-new group.id=$ group.protocol=consumer
+poll 100
+assign one:0
+subscribe one
+unsubscribe
+subscribe one
+assign one:0
+unsubscribe
+assign
+subscribe
+position one:0
+seek one:0 1
+commit
+enforce
+lag one:0
+close
+poll 0
+== plain-new group.id=$ group.protocol=consumer auto.offset.reset=earliest
+assign one:0 three:0 three:1
+read 30
+end one:0 three:0
+begin one:0
+times one:0=0
+partitions three
+topics t
+seek one:0 700
+read 10
+wakeup-during 300 poll 5000
+position one:0
+close
+== start-1 group.id=
+assign one:0
+== start-2 enable.auto.commit=true
+assign one:0
+== start-3 group.id=$ session.timeout.ms=6000 heartbeat.interval.ms=6000
+assign one:0
+== start-4 group.id=$ partition.assignment.strategy=
+subscribe one
+assign one:0
+== start-5 group.id=$ partition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor,org.apache.kafka.clients.consumer.StickyAssignor
+subscribe one
+join 1
+close
+== two-range group.id=$ auto.offset.reset=earliest partition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor heartbeat.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @8
+read 0
+close
+--
+sleep-until @4
+subscribe three more one
+spin-until @7.5
+group
+spin-until @12
+read 0
+close
+== two-round-robin group.id=$ auto.offset.reset=earliest partition.assignment.strategy=org.apache.kafka.clients.consumer.RoundRobinAssignor heartbeat.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @8
+unsubscribe
+sleep-until @11
+subscribe one
+spin-until @14
+close
+--
+sleep-until @4
+subscribe three more
+spin-until @13
+assignment
+spin-until @16
+close
+== two-cooperative group.id=$ auto.offset.reset=earliest partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor heartbeat.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @8
+read 0
+close
+--
+sleep-until @4
+subscribe three more one
+spin-until @7.5
+spin-until @12
+read 0
+close
+== two-defaults group.id=$ auto.offset.reset=earliest heartbeat.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @8
+enforce
+spin-until @10
+close
+--
+sleep-until @4
+match (three|more|one)
+spin-until @9
+subscription
+spin-until @13
+close
+== two-asleep group.id=$ auto.offset.reset=earliest max.poll.interval.ms=3000 session.timeout.ms=6000 heartbeat.interval.ms=300 partition.assignment.strategy=org.apache.kafka.clients.consumer.RangeAssignor
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @6
+sleep-until @11
+commit
+spin-until @14
+close
+--
+sleep-until @3
+subscribe three more one
+spin-until @6
+spin-until @10.5
+spin-until @16
+close
+== two-new group.id=$ group.protocol=consumer auto.offset.reset=earliest
+on counts
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @10
+read 0
+close
+--
+on counts
+sleep-until @4
+subscribe three more one
+spin-until @9.5
+group
+spin-until @17
+read 0
+close
+== two-new-asleep group.id=$ group.protocol=consumer auto.offset.reset=earliest max.poll.interval.ms=3000
+on counts
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3
+spin-until @10
+sleep-until @19
+spin-until @28
+close
+--
+on counts
+sleep-until @3
+subscribe three more one
+spin-until @10
+spin-until @18
+spin-until @27
+spin-until @35
+close
+== two-new-regex group.id=$ group.protocol=consumer auto.offset.reset=earliest group.remote.assignor=uniform
+on counts
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @14
+unsubscribe
+spin-until @15
+--
+on counts
+sleep-until @4
+re2j (three|more|one)
+spin-until @13.5
+subscription
+spin-until @22
+close-as leave
+== two-static group.id=$ group.instance.id=i auto.offset.reset=earliest heartbeat.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @6
+sleep-until @7.2
+poll 100
+commit
+close
+--
+sleep-until @4
+subscribe three more one
+join 6
+spin-until @8
+close-as remain
+== two-static-commit group.id=$ group.instance.id=i auto.offset.reset=earliest heartbeat.interval.ms=14000 auto.commit.interval.ms=300
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+spin-until @6
+sleep-until @7.2
+poll 100
+commit
+close
+--
+sleep-until @4
+subscribe three more one
+join 6
+spin-until @8
+close-as remain
+== two-static-new group.id=$ group.instance.id=i group.protocol=consumer auto.offset.reset=earliest
+on counts
+sleep-until @0
+subscribe three more one
+join 6
+spin-until @3.5
+close
+--
+on counts
+sleep-until @4
+subscribe three more one
+spin-until @8
+close-as leave

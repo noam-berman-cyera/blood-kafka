@@ -1,0 +1,293 @@
+/// Topics chosen by a Java regular expression. A pattern is only taken when every part of it is
+/// known to mean the same here as in Java; anything else is refused, never matched wrongly.
+namespace kafka.consumer
+
+pub struct Pattern { priv text: str, priv matcher: regex.PcreMatcher }
+
+/// `text` is written as for `java.util.regex.Pattern`.
+pub fn Pattern.compile(text: str) -> Pattern fails { kafka.Error } {
+    let translated = Reader { text: text.clone() }.read()?
+    // As with Java's `matches()`, the whole name must match.
+    let matcher = regex.compile_pcre("\\A(?:$translated)\\z") catch { e => fail no_pattern(text, e.why, e.from) }
+    Pattern { text: text.clone(), matcher }
+}
+
+pub fn Pattern.text(p: Pattern) -> str { p.text.clone() }
+
+pub fn Pattern.matches(p: Pattern, topic: str) -> bool fails { kafka.Error } {
+    p.matcher.try_is_match(std.bytes.of_str(topic)) catch { _ => fail problem(.Kafka, "The topic pattern ${p.text} takes too many steps to match against topic $topic") }
+}
+
+impl Show for Pattern { fn show(p: Pattern, mut out: str) { out.push(p.text) } }
+
+priv fn no_pattern(pattern: str, why: str, at: u64) -> kafka.Error {
+    problem(.IllegalArgument, "Topic pattern $pattern cannot be used: $why near index $at")
+}
+
+priv struct Reader { text: str, at: u64 = 0, depth: u64 = 0, out: str = "", can_repeat: bool = false }
+
+priv fn Reader.peek(r: Reader, ahead: u64) -> str { if r.at + ahead < r.text.len() { r.text[r.at + ahead..r.at + ahead + 1].clone() } else { "" } }
+
+priv fn Reader.no(r: Reader, why: str) -> kafka.Error { no_pattern(r.text, why, r.at) }
+
+/// Copies `n` characters as they are.
+priv fn Reader.keep(mut r: Reader, n: u64) {
+    r.out.push(r.text[r.at..r.at + n])
+    r.at += n
+}
+
+priv fn is_digit(ch: str) -> bool { ch != "" && "0123456789".contains(ch) }
+
+priv fn is_letter(ch: str) -> bool { ch != "" && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(ch) }
+
+priv fn is_hex(ch: str) -> bool { ch != "" && "0123456789abcdefABCDEF".contains(ch) }
+
+priv fn Reader.read(move given: Reader) -> str fails { kafka.Error } {
+    let r = move given
+    for b in std.bytes.of_str(r.text) { if b >= 128 { fail r.no("characters outside ASCII are not supported, and no topic name has them") } }
+    while r.at < r.text.len() {
+        match r.peek(0) {
+            "\\" => r.escape()?
+            "[" => r.class()?
+            "(" => r.group()?
+            ")" => {
+                if r.depth == 0 { fail r.no("unmatched closing ')'") }
+                r.depth -= 1
+                r.keep(1)
+                r.can_repeat = true
+            }
+            "|" | "^" | "$$" => {
+                let is_end = r.peek(0) == "$$"
+                r.keep(1)
+                r.can_repeat = is_end
+            }
+            "*" | "+" | "?" => {
+                r.keep(1)
+                r.repeated()?
+            }
+            "{" => r.bounds()?
+            _ => {
+                r.keep(1)
+                r.can_repeat = true
+            }
+        }
+    }
+    if r.depth > 0 { fail r.no("unclosed group") }
+    r.out
+}
+
+/// After a repetition: it may be lazy or possessive, and nothing more.
+priv fn Reader.repeated(mut r: Reader) fails { kafka.Error } {
+    if !r.can_repeat { fail r.no("nothing to repeat") }
+    if r.peek(0) == "?" || r.peek(0) == "+" { r.keep(1) }
+    r.can_repeat = false
+}
+
+priv fn Reader.bounds(mut r: Reader) fails { kafka.Error } {
+    let n: u64 = 1
+    while is_digit(r.peek(n)) { n += 1 }
+    if n == 1 { fail r.no("illegal repetition") }
+    if r.peek(n) == "," {
+        n += 1
+        while is_digit(r.peek(n)) { n += 1 }
+    }
+    if r.peek(n) != "}" { fail r.no("illegal repetition") }
+    r.keep(n + 1)
+    r.repeated()?
+}
+
+priv fn Reader.group(mut r: Reader) fails { kafka.Error } {
+    r.can_repeat = false
+    if r.peek(1) == "*" { fail r.no("nothing to repeat") }
+    r.depth += 1
+    if r.peek(1) != "?" {
+        r.keep(1)
+        return
+    }
+    match r.peek(2) {
+        ":" | "=" | "!" | ">" => r.keep(3)
+        "<" => {
+            if r.peek(3) == "=" || r.peek(3) == "!" {
+                r.keep(4)
+                return
+            }
+            r.keep(3)
+            r.name()?
+        }
+        _ => {
+            let n: u64 = 2
+            while r.peek(n) != "" && "ims-".contains(r.peek(n)) { n += 1 }
+            if n == 2 || !(r.peek(n) == ")" || r.peek(n) == ":") { fail r.no("this kind of group or flag is not supported (only the flags i, m and s are)") }
+            let is_open = r.peek(n) == ":"
+            r.keep(n + 1)
+            if !is_open { r.depth -= 1 }
+        }
+    }
+}
+
+/// A group's name with the bracket after it.
+priv fn Reader.name(mut r: Reader) fails { kafka.Error } {
+    if !is_letter(r.peek(0)) { fail r.no("a group name must start with a letter") }
+    let n: u64 = 1
+    while is_letter(r.peek(n)) || is_digit(r.peek(n)) { n += 1 }
+    if r.peek(n) != ">" { fail r.no("a group name has letters and digits only and ends with '>'") }
+    r.keep(n + 1)
+}
+
+/// What a named class holds among the characters of ASCII.
+priv fn named(name: str) -> Option<str> {
+    match name {
+        "Lower" | "Ll" | "IsLl" | "javaLowerCase" | "IsLowercase" => .Some("a-z")
+        "Upper" | "Lu" | "IsLu" | "javaUpperCase" | "IsUppercase" => .Some("A-Z")
+        "Alpha" | "L" | "IsL" | "IsAlphabetic" => .Some("a-zA-Z")
+        "Digit" | "Nd" | "N" | "IsN" | "IsNd" | "IsDigit" => .Some("0-9")
+        "Alnum" => .Some("a-zA-Z0-9")
+        "XDigit" => .Some("0-9a-fA-F")
+        "Punct" => .Some("!-\\/:-@\\[-`{-~")
+        "ASCII" => .Some("\\x00-\\x7f")
+        _ => .None
+    }
+}
+
+/// `\p{Name}` as plain ranges, and whether it is turned round.
+priv fn Reader.property(mut r: Reader) -> (str, bool) fails { kafka.Error } {
+    let is_not = r.peek(1) == "P"
+    let name = ""
+    let n: u64 = 3
+    if r.peek(2) == "{" {
+        while r.peek(n) != "" && r.peek(n) != "}" { 
+            name.push(r.peek(n))
+            n += 1
+        }
+        if r.peek(n) == "" { fail r.no("unclosed character family") }
+        n += 1
+    } else { name = r.peek(2) }
+    let .Some(ranges) = named(name) else { fail r.no("the character family {$name} is not supported") }
+    r.at += n
+    (ranges, is_not)
+}
+
+priv fn Reader.hex(mut r: Reader) fails { kafka.Error } {
+    if !is_hex(r.peek(2)) || !is_hex(r.peek(3)) { fail r.no("\\x needs two hexadecimal digits here") }
+    r.keep(4)
+}
+
+priv fn Reader.escape(mut r: Reader) fails { kafka.Error } {
+    let ch = r.peek(1)
+    r.can_repeat = true
+    match ch {
+        "" => fail r.no("unexpected end after \\")
+        "d" | "D" | "w" | "W" | "s" | "S" | "t" | "n" | "r" | "f" | "a" | "e" => r.keep(2)
+        "b" | "B" | "A" | "z" | "Z" => {
+            if ch == "b" && r.peek(2) == "{" { fail r.no("\\b{g} is not supported") }
+            r.keep(2)
+            r.can_repeat = false
+        }
+        "x" => r.hex()?
+        "p" | "P" => {
+            let (ranges, is_not) = r.property()?
+            r.out.push(if is_not { "[^$ranges]" } else { "[$ranges]" })
+        }
+        "Q" => {
+            // Only a repetition after a single character would mean the same; it is left out.
+            r.at += 2
+            while r.at < r.text.len() {
+                if r.peek(0) == "\\" && r.peek(1) == "E" {
+                    r.at += 2
+                    break
+                }
+                r.literal()
+            }
+            r.can_repeat = false
+        }
+        "k" => {
+            if r.peek(2) != "<" { fail r.no("\\k needs a group name in '<>'") }
+            r.keep(3)
+            r.name()?
+        }
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+            if is_digit(r.peek(2)) { fail r.no("only the groups 1 to 9 can be referred to by number") }
+            // A digit that follows in the pattern must not become part of the number.
+            r.out.push("(?:\\$ch)")
+            r.at += 2
+        }
+        _ => {
+            if is_letter(ch) || is_digit(ch) { fail r.no("the escape \\$ch is not supported") }
+            r.keep(2)
+        }
+    }
+}
+
+/// One character that stands for itself.
+priv fn Reader.literal(mut r: Reader) {
+    let ch = r.peek(0)
+    if !is_letter(ch) && !is_digit(ch) { r.out.push("\\") }
+    r.keep(1)
+}
+
+priv fn Reader.class(mut r: Reader) fails { kafka.Error } {
+    r.keep(1)
+    if r.peek(0) == "^" { r.keep(1) }
+    if r.peek(0) == "]" { fail r.no("a class cannot start with ']': write \\]") }
+    // Whether the last part could start a range, and whether one is waiting for its end.
+    let can_range = false
+    while r.peek(0) != "]" {
+        match r.peek(0) {
+            "" => fail r.no("unclosed character class")
+            "[" => fail r.no("a class inside a class is not supported: write \\[ for the character")
+            "&" => {
+                if r.peek(1) == "&" { fail r.no("the intersection of classes (&&) is not supported") }
+                r.keep(1)
+                can_range = true
+            }
+            "-" => {
+                let next = r.peek(1)
+                if can_range && next == "\\" && "dDwWsSpP".contains(r.peek(2)) && r.peek(2) != "" { fail r.no("illegal character range") }
+                r.keep(1)
+                if can_range && next != "]" {
+                    // The end of the range.
+                    if next == "[" { fail r.no("a class inside a class is not supported") }
+                    if next == "\\" { let _ = r.class_escape()? } else if next != "" { r.keep(1) }
+                    can_range = false
+                } else { can_range = next == "-" }
+            }
+            "\\" => can_range = r.class_escape()?
+            _ => {
+                r.keep(1)
+                can_range = true
+            }
+        }
+    }
+    r.keep(1)
+    r.can_repeat = true
+}
+
+/// Whether the escape is one character.
+priv fn Reader.class_escape(mut r: Reader) -> bool fails { kafka.Error } {
+    let ch = r.peek(1)
+    match ch {
+        "d" | "D" | "w" | "W" | "s" | "S" => {
+            r.keep(2)
+            false
+        }
+        "t" | "n" | "r" | "f" | "a" | "e" => {
+            r.keep(2)
+            true
+        }
+        "x" => {
+            r.hex()?
+            true
+        }
+        "p" | "P" => {
+            let (ranges, is_not) = r.property()?
+            if is_not { fail r.no("\\P inside a class is not supported") }
+            r.out.push(ranges)
+            false
+        }
+        _ => {
+            if ch == "" || is_letter(ch) || is_digit(ch) { fail r.no("the escape \\$ch is not supported in a class") }
+            r.keep(2)
+            true
+        }
+    }
+}

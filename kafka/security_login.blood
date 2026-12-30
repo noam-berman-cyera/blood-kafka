@@ -1,0 +1,126 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// Who a client is: the credentials that its configs name, and for OAUTHBEARER the token of the moment.
+namespace kafka.security
+
+pub struct Login {
+    pub mechanism: Mechanism
+    module: LoginModule
+    /// Of OAUTHBEARER only.
+    source: Option<Source>
+    /// What an https token endpoint must be signed by. None: the system's certificates.
+    roots: Option<Vec<Vec<u8>>>
+    window: RefreshWindow
+    scope_claim: str
+    sub_claim: str
+}
+
+const VALIDATOR_CLASS: str = "sasl.oauthbearer.jwt.validator.class"
+const UNSECURED_HANDLER: str = "org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredLoginCallbackHandler"
+
+/// The configs of a client whose security protocol is SASL_PLAINTEXT or SASL_SSL, checked: what this
+/// client cannot do fails here, with the reason. Reads the files that the configs name.
+pub fn Login.new(s: Settings) -> Login needs { std.sys.Fs } fails { kafka.Error } {
+    let name = s.get("sasl.mechanism") ?? ""
+    let module = login_module(s.values.lookup("sasl.jaas.config"), s.properties)?
+    let mechanism = Mechanism.of(name) ?? fail impossible("sasl.mechanism", name, "It must be PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER")
+    check_module(mechanism, module)?
+    let bearer = mechanism is .OAuthBearer
+    check_class(s, "sasl.client.callback.handler.class", if bearer { "org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerSaslClientCallbackHandler" } else { "org.apache.kafka.common.security.authenticator.SaslClientCallbackHandler" })?
+    check_class(s, "sasl.login.class", if bearer { "org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerRefreshingLogin" } else { "org.apache.kafka.common.security.authenticator.DefaultLogin" })?
+    let handler = s.get("sasl.login.callback.handler.class")
+    let source: Option<Source> = .None
+    if !bearer {
+        check_class(s, "sasl.login.callback.handler.class", "org.apache.kafka.common.security.authenticator.AbstractLogin$$DefaultLoginCallbackHandler")?
+    } else if handler is .Some(class) && class != UNSECURED_HANDLER {
+        check_class(s, "sasl.login.callback.handler.class", "$OAUTH_PACKAGE.OAuthBearerLoginCallbackHandler")?
+        source = .Some(source_of(s, module.options)?)
+        check_validator(s)?
+        let _ = extensions_of(module.options, "extension_")?
+    } else {
+        source = .Some(.Unsecured)
+    }
+    let roots: Option<Vec<Vec<u8>>> = if source is .Some(.Endpoint { endpoint }) && std.text.ascii_lower_str(endpoint.url).starts_with("https:") { endpoint_roots(module.options)? } else { .None }
+    Login {
+        mechanism
+        module
+        source
+        roots
+        window: RefreshWindow {
+            factor: s.fraction("sasl.login.refresh.window.factor")?
+            jitter: s.fraction("sasl.login.refresh.window.jitter")?
+            min_period_s: s.whole("sasl.login.refresh.min.period.seconds")? ?? 0
+            buffer_s: s.whole("sasl.login.refresh.buffer.seconds")? ?? 0
+        }
+        scope_claim: s.bearer("sasl.oauthbearer.scope.claim.name") ?? ""
+        sub_claim: s.bearer("sasl.oauthbearer.sub.claim.name") ?? ""
+    }
+}
+
+/// A login module also makes its mechanism known to Java: PLAIN is known to it with any of them.
+priv fn check_module(mechanism: Mechanism, module: LoginModule) fails { kafka.Error } {
+    if module.name != PLAIN_LOGIN_MODULE && module.name != SCRAM_LOGIN_MODULE && module.name != OAUTHBEARER_LOGIN_MODULE {
+        fail kafka.Error { kind: .Kafka, message: "javax.security.auth.login.LoginException: No LoginModule found for ${module.name}" }
+    }
+    let fits = match mechanism {
+        .Plain => module.name != OAUTHBEARER_LOGIN_MODULE,
+        .ScramSha256 | .ScramSha512 => module.name == SCRAM_LOGIN_MODULE,
+        .OAuthBearer => module.name == OAUTHBEARER_LOGIN_MODULE,
+    }
+    if !fits { fail invalid_value("sasl.jaas.config", module.name, "It is not the login module of the mechanism ${mechanism.name()}") }
+}
+
+priv fn check_class(s: Settings, name: str, own: str) fails { kafka.Error } {
+    if s.get(name) is .Some(class) && class != own { fail impossible(name, class, "Its value is the name of a Java class") }
+}
+
+priv fn check_validator(s: Settings) fails { kafka.Error } {
+    let class = s.get(VALIDATOR_CLASS) ?? ""
+    let short = class_in(OAUTH_PACKAGE, class)
+    if short != "DefaultJwtValidator" && short != "ClientJwtValidator" { fail impossible(VALIDATOR_CLASS, class, "Its value is the name of a Java class, or a check that brokers do") }
+    let keys = "sasl.oauthbearer.jwks.endpoint.url"
+    if short == "DefaultJwtValidator" && s.bearer(keys) is .Some(url) { fail impossible(keys, url, "With it Java's client checks the signature of its own token, as a broker does") }
+    for name in ["sasl.oauthbearer.scope.claim.name", "sasl.oauthbearer.sub.claim.name"] {
+        let claim = s.bearer(name) ?? ""
+        let _ = checked_text(claim, claim) catch { e => fail not_configured(VALIDATOR_CLASS, class, e) }
+    }
+}
+
+/// The credentials to connect with. For OAUTHBEARER this gets a token, from its endpoint or a file,
+/// and sleeps between attempts: call it away from the threads that must not wait.
+pub fn Login.fetch(l: Login) -> Credentials
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { kafka.Error }
+{
+    // Java's client goes to any address, and over http when the url says so.
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    match l.roots {
+        .Some(certificates) => provide { GivenRoots(certificates.clone()), http.DnsLookup, http.ClientFetch(policy) } { l.fetch_with()? }
+        .None => provide { http.DnsLookup, http.ClientFetch(policy) } { l.fetch_with()? }
+    }
+}
+
+/// `fetch` over the `http.Client` of the caller.
+pub fn Login.fetch_with(l: Login) -> Credentials needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { kafka.Error } {
+    match l.source {
+        .None => credentials_of(l.module),
+        .Some(.Unsecured) => .Bearer {
+            token: unsecured_token(l.module.options, wall_ms())?
+            extensions: extensions_of(l.module.options, "${UNSECURED}Extension_")?
+        },
+        .Some(.File { path }) => l.bearer(check_token_file(read_oauth_file(path)?)?)?,
+        .Some(.Endpoint { endpoint }) => l.bearer(endpoint.fetch()?)?,
+    }
+}
+
+fn Login.bearer(l: Login, token: str) -> Credentials fails { kafka.Error } {
+    .Bearer { token: .Some(read_token(token, l.scope_claim, l.sub_claim)?), extensions: extensions_of(l.module.options, "extension_")? }
+}
+
+/// When to fetch again, in milliseconds since 1970. None: never, these credentials stay. `draw` is a
+/// random number from 0 to 1. After a fetch that failed the next one is due in `RELOGIN_AFTER_MS`.
+/// `first`: these are the credentials the client started with. Java never replaces them if they have
+/// expired by then.
+pub fn Login.refresh_at_ms(l: Login, c: Credentials, first: bool, now_ms: i64, draw: f64) -> Option<i64> {
+    let .Bearer { token: .Some(token), .. } = c else { return .None }
+    if first && now_ms > token.expires_ms { return .None }
+    .Some(l.window.next_ms(token.starts_ms, token.expires_ms, now_ms, draw))
+}

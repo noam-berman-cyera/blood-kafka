@@ -1,0 +1,245 @@
+namespace kafka.assign
+
+priv const SIGNS: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+priv fn sign(n: u64) -> str { SIGNS[n..n + 1] }
+
+/// The replicas of each partition by their racks.
+priv struct Shape { name: str, racks: Vec<Vec<Option<str>>> }
+
+priv struct One {
+    id: str
+    instance: Option<str>
+    rack: Option<str>
+    topics: Vec<str>
+    assignors: Vec<Assignor>
+    held: Vec<Vec<TopicPartition>>
+    generation: Vec<i32>
+}
+
+priv struct Story {
+    topics: Vec<Shape>
+    members: Vec<One>
+    shared: Vec<str>
+    uniform: bool
+    racks: bool
+    aligned: bool
+    statics: bool
+    colliding: bool
+    rack_count: u64
+    made: u64
+    start: str
+}
+
+/// What differs for one member in one round.
+priv struct Oddity { version: i16, data: u64, missed: bool, extra: Option<TopicPartition> }
+
+priv fn all_four() -> Vec<Assignor> { [Assignor { strategy } for strategy in STRATEGIES] }
+
+priv fn colliding_name(n: u64) -> str {
+    let pairs = ["Aa", "BB"]
+    "${pairs[n & 1]}${pairs[(n >> 1) & 1]}${pairs[(n >> 2) & 1]}"
+}
+
+priv fn topic_name(mut d: kafka.javarandom.Dice, i: u64) -> str {
+    match d.below(4) {
+        0 => "t$i"
+        1 => {
+            let letter = sign(10 + d.below(26))
+            "orders.$letter${d.below(1000)}"
+        }
+        2 => if i < 8 { colliding_name(i) } else { "topic-$i" }
+        _ => {
+            let name = ""
+            for _ in 0..1 + d.below(20) { name.push(sign(d.below(62))) }
+            name
+        }
+    }
+}
+
+priv fn Story.replicas(s: Story, mut d: kafka.javarandom.Dice, p: u64) -> Vec<Option<str>> {
+    let made: Vec<Option<str>> = []
+    for r in 0..1 + d.below(3) {
+        let rack = if s.aligned { (p + r) % s.rack_count } else { d.below(s.rack_count) }
+        made.push(if !s.racks || d.one(12) { .None } else { .Some("r$rack") })
+    }
+    made
+}
+
+priv fn Story.resize(mut s: Story, mut d: kafka.javarandom.Dice, t: u64, count: u64) {
+    s.topics[t].racks.truncate(count)
+    while s.topics[t].racks.len() < count {
+        let made = s.replicas(mut d, s.topics[t].racks.len())
+        s.topics[t].racks.push(move made)
+    }
+}
+
+priv fn Story.some_topics(s: Story, mut d: kafka.javarandom.Dice) -> Vec<str> {
+    let all: Vec<str> = []
+    for t in s.topics { if d.below(3) > 0 { all.push(t.name.clone()) } }
+    if all.is_empty() { all.push(s.topics[d.below(s.topics.len())].name.clone()) }
+    d.shuffle(mut all)
+    if d.one(60) { all.push(all[0].clone()) }
+    all
+}
+
+priv fn Story.join(mut s: Story, mut d: kafka.javarandom.Dice) {
+    let n = s.made
+    s.made += 1
+    let id = if s.colliding && n < 8 { colliding_name(n) } else { "${s.start}$n-${d.below(1000000)}" }
+    let instance: Option<str> = if s.statics && d.below(3) > 0 { .Some("i${d.below(100)}-$n") } else { .None }
+    let rack: Option<str> = .None
+    if s.racks && d.below(6) > 0 {
+        let count = s.rack_count + if d.one(10) { 1 } else { 0 }
+        rack = .Some("r${d.below(count)}")
+    }
+    let topics = if s.uniform { s.shared.clone() } else { s.some_topics(mut d) }
+    s.members.push(One { id, instance, rack, topics, assignors: all_four(), held: Vec.filled(4, []), generation: Vec.filled(4, -1) })
+}
+
+priv fn Story.new(mut d: kafka.javarandom.Dice) -> Story {
+    let starts = ["consumer-g-", "", "é", "漢字-", "😀", "～", "app_"]
+    let uniform = d.below(2) == 0
+    let racks = d.below(5) < 2
+    let aligned = d.below(2) == 0
+    let statics = d.one(3)
+    let colliding = d.one(6)
+    let rack_count = 1 + d.below(4)
+    let start = starts[d.below(7)].clone()
+    let s = Story { topics: [], members: [], shared: [], uniform, racks, aligned, statics, colliding, rack_count, made: 0, start }
+    let count = if d.one(10) { 1 + d.below(26) } else { 1 + d.below(6) }
+    for i in 0..count {
+        let name = topic_name(mut d, i)
+        if s.topics.find_index({ t => t.name == name }) is .Some(_) { name.push("-$i") }
+        s.topics.push(Shape { name, racks: [] })
+        let size = if d.one(12) { 0 } else { 1 + d.below(if count > 6 { 5 } else { 9 }) }
+        s.resize(mut d, i, size)
+    }
+    s.shared = s.some_topics(mut d)
+    let members = if d.one(12) { 9 + d.below(30) } else { 1 + d.below(7) }
+    for _ in 0..members { s.join(mut d) }
+    s
+}
+
+priv fn Story.change(mut s: Story, mut d: kafka.javarandom.Dice) fails { std.NotFound } {
+    if d.one(2) { for _ in 0..1 + d.below(3) { s.join(mut d) } }
+    if d.one(2) && s.members.len() > 1 { let _ = s.members.remove(d.below(s.members.len()))? }
+    if d.one(4) {
+        let t = d.below(s.topics.len())
+        let size = if d.one(3) { d.below(8) } else { s.topics[t].racks.len() + 1 + d.below(3) }
+        s.resize(mut d, t, size)
+    }
+    if d.one(8) { s.uniform = !s.uniform }
+    if d.one(6) {
+        s.shared = s.some_topics(mut d)
+        if s.uniform { for m in 0..s.members.len() { s.members[m].topics = s.shared.clone() } }
+    }
+    if !s.uniform && d.one(2) {
+        let m = d.below(s.members.len())
+        s.members[m].topics = s.some_topics(mut d)
+    }
+}
+
+priv fn Story.cluster(s: Story) -> Vec<kafka.partition.Topic> {
+    [
+        kafka.partition.Topic {
+            name: t.name.clone()
+            partitions: [
+                kafka.partition.Partition { id: p.to_i32(), replicas: [kafka.partition.Node { id: 0, rack: rack.clone() } for rack in t.racks[p]] } for p in 0..t.racks.len()
+            ]
+        } for t in s.topics
+    ]
+}
+
+/// One rebalance with one assignor, in the text that `java/Assign.java` prints.
+priv fn Story.rebalance(mut s: Story, k: u64, generation: i32, mut leader: Assignor, order: [u64], odd: [Oddity]) -> str fails { kafka.Error } {
+    let sent: Vec<u8> = []
+    let group: Vec<Member> = []
+    for i in order {
+        let m = s.members[i]
+        let data = m.assignors[k].user_data()?
+        if odd[i].data == 1 { data = .None }
+        if odd[i].data > 1 && data is .Some(whole) {
+            let cut = odd[i].data - 1
+            data = .Some(if whole.len() > cut { whole[0..whole.len() - cut].to_vec() } else { [] })
+        }
+        let mine = Subscription {
+            topics: m.topics.clone()
+            user_data: data
+            owned: if k == 3 { m.held[k].clone() } else { [] }
+            generation: if m.generation[k] < 0 { .None } else { .Some(m.generation[k]) }
+            rack: m.rack.clone()
+        }
+        let bytes = mine.encode(odd[i].version)?
+        sent.append_copy(bytes)
+        group.push(Member { id: m.id.clone(), subscription: Subscription { instance: m.instance.clone(), ..Subscription.decode(bytes)? } })
+    }
+    let body = ""
+    let result = leader.assign(s.cluster(), group) catch { e =>
+        return "${std.enc.hex_str(crc(sent))} !${e.kind.name()}"
+    }
+    for one in result {
+        let i = s.members.find_index({ m => m.id == one.member }) ?? 0
+        body.push(" ${sign(i)}")
+        let last = s.topics.len()
+        for tp in one.assignment.partitions {
+            let t = s.topics.find_index({ t => t.name == tp.topic }) ?? 0
+            if t != last { body.push(sign(36 + t)) }
+            last = t
+            body.push(sign(tp.partition.to_u64()))
+        }
+        let bytes = one.assignment.encode(NEWEST_VERSION)?
+        sent.append_copy(bytes)
+        if odd[i].missed { continue }
+        let got = Assignment.decode(bytes)?
+        if odd[i].extra is .Some(tp) { got.partitions.push(tp.clone()) }
+        s.members[i].generation[k] = generation
+        s.members[i].assignors[k].on_assignment(got, generation)
+        s.members[i].held[k] = got.partitions
+    }
+    "${std.enc.hex_str(crc(sent))}$body"
+}
+
+priv fn crc(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(std.hash.crc32(bytes))
+    out
+}
+
+test "12,000 rebalances of random groups give the same assignments and bytes as in Java" {
+    provide { std.sys.SystemFs } {
+        let rows = std.sys.Fs.read_text("kafka/testdata/assign.txt")?.lines()
+        let row: u64 = 0
+        for seed in 0u64..500 {
+            let d = kafka.javarandom.Dice.new(seed)
+            let s = Story.new(mut d)
+            let leaders = all_four()
+            let generation: i32 = 0
+            for round in 0u64..6 {
+                if round > 0 { s.change(mut d)? }
+                generation = if d.one(20) { 1 } else { generation + 1 }
+                if d.one(5) { leaders = all_four() }
+                let order = [i for i in 0..s.members.len()]
+                d.shuffle(mut order)
+                let odd: Vec<Oddity> = []
+                for _ in order {
+                    let version: i16 = if d.one(8) { d.below(4).to_i16() } else { 3 }
+                    let data = if d.one(25) { 1 + d.below(9) } else { 0 }
+                    let missed = d.one(9)
+                    let extra: Option<TopicPartition> = .None
+                    if d.one(15) {
+                        let topic = s.topics[d.below(s.topics.len())].name.clone()
+                        extra = .Some(TopicPartition { topic, partition: d.below(8).to_i32() })
+                    }
+                    odd.push(Oddity { version, data, missed, extra })
+                }
+                for k in 0u64..4 {
+                    let made = s.rebalance(k, generation, mut leaders[k], order, odd)?
+                    assert "$seed.$round.$k $made" == "$seed.$round.$k ${rows[row]}"
+                    row += 1
+                }
+            }
+        }
+        assert row == 12000 && rows.len() == 12000
+    }
+}

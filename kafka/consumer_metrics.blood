@@ -1,0 +1,407 @@
+/// What a consumer records about itself, and tells the brokers that want to know. When something is
+/// recorded is derived from Apache Kafka 4.4.0 (Apache License 2.0), `FetchMetricsManager`,
+/// `AsyncConsumerMetrics`, `ConsumerRebalanceMetricsManager` and the sensors of `AbstractCoordinator`.
+namespace kafka.consumer
+
+/// Something that Java's consumer has a metric for. The state machines note it, and `Meters` records it.
+enum Fact {
+    /// The user called `poll` again after this time.
+    PolledAgain { after_ms: i64 }
+    /// A poll is over. `idle` is its part of the time since the one before it began.
+    Polled { idle: f64 }
+    CommitWaited { ns: i64 }
+    CommittedWaited { ns: i64 }
+    FetchAnswered { conn: i32, ms: i64, at: i64 }
+    /// The user has everything of one answer, for each of its topics.
+    Fetched { topics: Vec<(str, Amount)> }
+    /// How far the user is from both ends of a partition.
+    Reached { tp: kafka.cluster.TopicPartition, lag: Option<i64>, lead: Option<i64> }
+    Joined { ms: i64 }
+    Synced { ms: i64 }
+    Rebalanced { ms: i64 }
+    RebalanceFailed
+    Called { what: kafka.metrics.Callbacks, ms: i64 }
+    /// The network's side came around again.
+    Turned { after_ms: i64 }
+    AskRead { waited_ms: i64 }
+    /// All calls that were there have been taken in.
+    AsksRead { ms: i64 }
+    EventRead { waited_ms: i64 }
+    EventsRead { ms: i64 }
+    RequestLeft { waited_ms: i64 }
+}
+
+@derive(Copy)
+struct Amount { records: u64 = 0, bytes: u64 = 0 }
+
+/// The sensors of `FetchPartition` that a partition gets with its first records. It has the other one while it is assigned.
+@derive(Copy, Eq, std.EnumTag, std.Variants)
+priv enum Reach { Lag, Lead }
+
+impl kafka.metrics.Sensors for Reach {
+    fn metrics(s: Reach) -> Vec<kafka.metrics.Line> { kafka.metrics.Sensors.metrics(match s { .Lag => kafka.metrics.FetchPartition.RecordsLag, .Lead => kafka.metrics.FetchPartition.RecordsLead }) }
+}
+
+@derive(Copy, Eq, std.EnumTag, std.Variants)
+priv enum Source { Replica }
+
+impl kafka.metrics.Sensors for Source {
+    fn metrics(_s: Source) -> Vec<kafka.metrics.Line> { kafka.metrics.Sensors.metrics(kafka.metrics.FetchPartition.PreferredReadReplica) }
+}
+
+/// What only one of the two group protocols has.
+priv enum Own {
+    Classic { group: Option<kafka.metrics.Set<kafka.metrics.ClassicCoordinator>> }
+    Modern { background: kafka.metrics.Set<kafka.metrics.Background>, calls: kafka.metrics.Set<kafka.metrics.Callbacks>, group: Option<Membered> }
+}
+
+priv struct Membered { beats: kafka.metrics.Set<kafka.metrics.Heartbeat>, commits: kafka.metrics.Set<kafka.metrics.Commit>, rebalances: kafka.metrics.Set<kafka.metrics.Rebalance> }
+
+/// A topic with a dot is there twice: under its name, and with underscores as older versions had it.
+struct Meters {
+    metrics: kafka.metrics.Metrics
+    links: kafka.metrics.Links
+    polls: kafka.metrics.Set<kafka.metrics.Poll>
+    fetches: kafka.metrics.Set<kafka.metrics.Fetch>
+    own: Own
+    topics: Map<str, Vec<kafka.metrics.Set<kafka.metrics.FetchTopic>>>
+    reaches: Map<kafka.cluster.TopicPartition, Vec<kafka.metrics.Set<Reach>>>
+    sources: Map<kafka.cluster.TopicPartition, Vec<kafka.metrics.Set<Source>>>
+    /// The `Positions.assignment_id` that `sources` is for.
+    assignment: u64 = 0
+    /// `None` when the user does not want it.
+    telemetry: Option<kafka.telemetry.Telemetry>
+}
+
+const PREFIX: str = "consumer"
+
+/// `started_at` is in milliseconds since 1970.
+fn Meters.new(options: Options, client_id: str, windows: kafka.metrics.Windows, telemetry: Option<kafka.telemetry.Telemetry>, started_at: i64, now: i64) -> Meters {
+    let m = kafka.metrics.Metrics.new(client_id, windows, started_at, now)
+    let has_group = options.group_id.is_some()
+    let links = kafka.metrics.Links.open(mut m, PREFIX, now)
+    let polls = m.open<kafka.metrics.Poll>(PREFIX, [], now)
+    let fetches = m.open<kafka.metrics.Fetch>(PREFIX, [], now)
+    let own: Own = if options.group_protocol == .Consumer {
+        .Modern {
+            background: m.open<kafka.metrics.Background>(PREFIX, [], now)
+            calls: m.open<kafka.metrics.Callbacks>(PREFIX, [], now)
+            group: if has_group { .Some(Membered {
+                beats: m.open<kafka.metrics.Heartbeat>(PREFIX, [], now), commits: m.open<kafka.metrics.Commit>(PREFIX, [], now), rebalances: m.open<kafka.metrics.Rebalance>(PREFIX, [], now)
+            }) } else { .None }
+        }
+    } else { .Classic { group: if has_group { .Some(m.open<kafka.metrics.ClassicCoordinator>(PREFIX, [], now)) } else { .None } } }
+    Meters { metrics: m, links, polls, fetches, own, topics: Map.new(), reaches: Map.new(), sources: Map.new(), telemetry: telemetry.clone() }
+}
+
+fn Meters.of(s: kafka.config.Settings, options: Options, started_at: i64, now: i64) -> Meters {
+    let windows = kafka.metrics.Windows { ms: s.long("metrics.sample.window.ms"), count: s.int("metrics.num.samples").to_i64() }
+    Meters.new(options, s.text("client.id"), windows, kafka.telemetry.of_settings(s), started_at, now)
+}
+
+/// The names under which a topic is reported.
+priv fn names_of(topic: str) -> Vec<str> { if topic.contains(".") { [topic.clone(), topic.replace(".", "_")] } else { [topic.clone()] } }
+
+fn Meters.classic(mut m: Meters, sensor: kafka.metrics.ClassicCoordinator, value: f64, now: i64) {
+    if m.own is .Classic { group } && group is .Some(set) { m.metrics.record(set, sensor, value, now) }
+}
+
+fn Meters.in_background(mut m: Meters, sensor: kafka.metrics.Background, value: i64, now: i64) {
+    if m.own is .Modern { background, .. } { m.metrics.record(background, sensor, value.to_f64(), now) }
+}
+
+/// A heartbeat, a commit and a rebalance have the same metrics in both protocols, but not in one set.
+fn Meters.rebalance(mut m: Meters, modern: kafka.metrics.Rebalance, classic: kafka.metrics.ClassicCoordinator, value: f64, now: i64) {
+    if m.own is .Modern { group, .. } && group is .Some(g) { m.metrics.record(g.rebalances, modern, value, now) }
+    m.classic(classic, value, now)
+}
+
+fn Meters.beat(mut m: Meters, modern: kafka.metrics.Heartbeat, classic: kafka.metrics.ClassicCoordinator, value: f64, now: i64) {
+    if m.own is .Modern { group, .. } && group is .Some(g) { m.metrics.record(g.beats, modern, value, now) }
+    m.classic(classic, value, now)
+}
+
+fn Meters.committed(mut m: Meters, ms: i64, now: i64) {
+    if m.own is .Modern { group, .. } && group is .Some(g) { m.metrics.record(g.commits, .CommitLatency, ms.to_f64(), now) }
+    m.classic(.CommitLatency, ms.to_f64(), now)
+}
+
+fn Meters.called(mut m: Meters, what: kafka.metrics.Callbacks, ms: i64, now: i64) {
+    if m.own is .Modern { calls, .. } { m.metrics.record(calls, what, ms.to_f64(), now) }
+    m.classic(match what {
+        .PartitionAssignedLatency => .PartitionAssignedLatency
+        .PartitionLostLatency => .PartitionLostLatency
+        .PartitionRevokedLatency => .PartitionRevokedLatency
+    }, ms.to_f64(), now)
+}
+
+fn Meters.fetched(mut m: Meters, topics: [(str, Amount)], now: i64) {
+    let all = Amount {}
+    for (topic, part) in topics {
+        all.records += part.records
+        all.bytes += part.bytes
+        if !m.topics.contains(topic) { m.topics.insert(topic.clone(), names_of(topic).map({ name => m.metrics.open<kafka.metrics.FetchTopic>(PREFIX, [("topic", name.clone())], now) })) }
+        for set in m.topics.lookup(topic) ?? [] {
+            m.metrics.record(set, .BytesFetched, part.bytes.to_f64(), now)
+            m.metrics.record(set, .RecordsFetched, part.records.to_f64(), now)
+        }
+    }
+    m.metrics.record(m.fetches, .BytesFetched, all.bytes.to_f64(), now)
+    m.metrics.record(m.fetches, .RecordsFetched, all.records.to_f64(), now)
+}
+
+priv fn Meters.open_partition<S: kafka.metrics.Sensors + std.Variants>(mut m: Meters, tp: kafka.cluster.TopicPartition, now: i64) -> Vec<kafka.metrics.Set<S>> {
+    names_of(tp.topic).map({ name => m.metrics.open<S>(PREFIX, [("topic", name.clone()), ("partition", "${tp.partition}")], now) })
+}
+
+fn Meters.reached(mut m: Meters, tp: kafka.cluster.TopicPartition, lag: Option<i64>, lead: Option<i64>, now: i64) {
+    if !m.reaches.contains(tp) { m.reaches.insert(tp.clone(), m.open_partition<Reach>(tp, now)) }
+    let sets = m.reaches.lookup(tp) ?? []
+    if lag is .Some(n) {
+        m.metrics.record(m.fetches, .RecordsLag, n.to_f64(), now)
+        for set in sets { m.metrics.record(set, .Lag, n.to_f64(), now) }
+    }
+    if lead is .Some(n) {
+        m.metrics.record(m.fetches, .RecordsLead, n.to_f64(), now)
+        for set in sets { m.metrics.record(set, .Lead, n.to_f64(), now) }
+    }
+}
+
+/// Partitions have metrics as long as they are assigned.
+fn Meters.follow(mut m: Meters, s: Positions, now: i64) {
+    if m.assignment == s.assignment_id { return }
+    m.assignment = s.assignment_id
+    for tp in m.sources.keys_view().to_vec() {
+        if s.is_assigned(tp) { continue }
+        for set in m.sources.remove(tp) ?? [] { m.metrics.close(set.clone()) }
+        for set in m.reaches.remove(tp) ?? [] { m.metrics.close(set.clone()) }
+    }
+    for tp in s.assigned() { if !m.sources.contains(tp) { m.sources.insert(tp.clone(), m.open_partition<Source>(tp, now)) } }
+}
+
+fn Meters.take(mut m: Meters, facts: [Fact], now: i64) {
+    for fact in facts {
+        match fact {
+            .PolledAgain { after_ms } => m.metrics.record(m.polls, .TimeBetweenPoll, after_ms.to_f64(), now)
+            .Polled { idle } => m.metrics.record(m.polls, .PollIdleRatioAvg, idle, now)
+            .CommitWaited { ns } => m.metrics.record(m.polls, .CommitSyncTimeNsTotal, ns.to_f64(), now)
+            .CommittedWaited { ns } => m.metrics.record(m.polls, .CommittedTimeNsTotal, ns.to_f64(), now)
+            .FetchAnswered { conn, ms, at } => {
+                m.metrics.record(m.fetches, .FetchLatency, ms.to_f64(), at)
+                m.links.record_latency(mut m.metrics, conn, ms, at)
+            }
+            .Fetched { topics } => m.fetched(topics, now)
+            .Reached { tp, lag, lead } => m.reached(tp, lag, lead, now)
+            .Joined { ms } => m.classic(.JoinLatency, ms.to_f64(), now)
+            .Synced { ms } => m.classic(.SyncLatency, ms.to_f64(), now)
+            .Rebalanced { ms } => m.rebalance(.RebalanceLatency, .RebalanceLatency, ms.to_f64(), now)
+            .RebalanceFailed => m.rebalance(.FailedRebalance, .FailedRebalance, 1.0, now)
+            .Called { what, ms } => m.called(what, ms, now)
+            .Turned { after_ms } => m.in_background(.TimeBetweenNetworkThreadPoll, after_ms, now)
+            .AskRead { waited_ms } => m.in_background(.ApplicationEventQueueTime, waited_ms, now)
+            .AsksRead { ms } => m.in_background(.ApplicationEventQueueProcessingTime, ms, now)
+            .EventRead { waited_ms } => m.in_background(.BackgroundEventQueueTime, waited_ms, now)
+            .EventsRead { ms } => m.in_background(.BackgroundEventQueueProcessingTime, ms, now)
+            .RequestLeft { waited_ms } => m.in_background(.UnsentRequestsQueueTime, waited_ms, now)
+        }
+    }
+}
+
+/// Takes what happened on the connections.
+fn Meters.hear(mut m: Meters, readings: kafka.cluster.Readings, now: i64) {
+    m.links.record(mut m.metrics, readings)
+    for ms in kafka.metrics.throttles(readings) { m.metrics.record(m.fetches, .FetchThrottleTime, ms, now) }
+    for a in readings.answers {
+        if a.api == kafka.messages.HeartbeatRequest.API.key || a.api == kafka.messages.ConsumerGroupHeartbeatRequest.API.key { m.beat(.HeartbeatLatency, .HeartbeatLatency, a.ms.to_f64(), a.at) }
+        if a.api == kafka.messages.OffsetCommitRequest.API.key { m.committed(a.ms, a.at) }
+    }
+}
+
+/// How long ago that was, in whole seconds.
+priv fn seconds_since(at: Option<i64>, now: i64) -> f64 { if at is .Some(t) { ((now - t) / 1000).to_f64() } else { -1.0 } }
+
+/// The brokers know a member of a group by this id.
+fn Meters.name_member(mut m: Meters, id: str) {
+    m.telemetry = m.telemetry.take().map({ move t => {
+        t.label("group_member_id", id)
+        t
+    } })
+}
+
+/// Whether the brokers get to hear something now.
+fn Meters.is_due(m: Meters, c: kafka.cluster.Cluster<Tag>, now: i64) -> bool { if m.telemetry is .Some(t) { t.wait_ms(now, c.request_timeout_ms()) <= 0 } else { false } }
+
+/// Whether the metrics that go to the broker at the end are still here.
+fn Meters.has_last(m: Meters, c: kafka.cluster.Cluster<Tag>, now: i64) -> bool { if m.telemetry is .Some(t) { t.is_ending() && t.wait_ms(now, c.request_timeout_ms()) <= 0 } else { false } }
+
+/// How long there is nothing to tell the brokers.
+fn Meters.tell(mut m: Meters, mut c: kafka.cluster.Cluster<Tag>, now: i64, wall_ms: i64) -> i64 {
+    let taken = m.telemetry.take()
+    let .Some(telemetry) = taken else { return i64.MAX }
+    let wait = telemetry.step(mut m.metrics, mut c, now, wall_ms)
+    m.telemetry = .Some(telemetry)
+    wait
+}
+
+fn Meters.told(mut m: Meters, mut c: kafka.cluster.Cluster<Tag>, now: i64) -> bool {
+    let taken = m.telemetry.take()
+    if move taken is .Some(telemetry) {
+        let has_news = telemetry.hear(mut m.metrics, mut c, now)
+        m.telemetry = .Some(telemetry)
+        return has_news
+    }
+    false
+}
+
+/// The last metrics go to the broker while the consumer closes.
+fn Meters.start_end(mut m: Meters) {
+    m.telemetry = m.telemetry.take().map({ move t => {
+        t.start_end()
+        t
+    } })
+}
+
+/// Ends the telemetry and takes most metrics away. Java forgets to do that for some.
+fn Meters.end(mut m: Meters) {
+    let is_classic = m.own is .Classic { .. }
+    m.metrics.retain({ name => {
+        let is_gone = name.name.starts_with("partition-") || (is_classic && (name.name.starts_with("commit-") || name.name == "assigned-partitions"))
+        name.group == "kafka-metrics-count" || (name.group == "consumer-coordinator-metrics" && !is_gone)
+    } })
+    m.telemetry = m.telemetry.take().map({ move t => {
+        t.end()
+        t
+    } })
+}
+
+/// The id under which the brokers know this consumer's metrics.
+fn Meters.instance_id(m: Meters) -> Option<kafka.wire.Uuid> { if m.telemetry is .Some(t) { t.client_instance_id() } else { .None } }
+
+/// The times that the metrics are made of.
+struct Diary {
+    polled_at: Option<i64> = .None
+    /// How long before that the poll before it began.
+    since_poll: i64 = 0
+    beaten_at: Option<i64> = .None
+    rebalance_began: Option<i64> = .None
+    rebalanced_at: Option<i64> = .None
+    turned_at: Option<i64> = .None
+    /// When each of the new protocol's events came up.
+    events_at: Vec<i64> = []
+    /// When the user's thread began with those that are there.
+    reading_since: Option<i64> = .None
+    facts: Vec<Fact> = []
+}
+
+fn Diary.note(mut d: Diary, move fact: Fact) { d.facts.push(move fact) }
+
+fn Diary.begin_poll(mut d: Diary, now: i64) {
+    d.since_poll = if d.polled_at is .Some(at) { now - at } else { 0 }
+    d.polled_at = .Some(now)
+    d.note(.PolledAgain { after_ms: d.since_poll })
+}
+
+fn Diary.end_poll(mut d: Diary, now: i64) {
+    let took = now - (d.polled_at ?? now)
+    let cycle = took + d.since_poll
+    d.note(.Polled { idle: if cycle == 0 { 0.0 } else { took.to_f64() / cycle.to_f64() } })
+}
+
+fn Diary.begin_rebalance(mut d: Diary, now: i64) { d.rebalance_began = .Some(now) }
+
+fn Diary.end_rebalance(mut d: Diary, now: i64) {
+    d.note(.Rebalanced { ms: now - (d.rebalance_began ?? now) })
+    d.rebalance_began = .None
+    d.rebalanced_at = .Some(now)
+}
+
+/// The user's thread took the first event out.
+fn Diary.read_event(mut d: Diary, now: i64) {
+    let since = if d.events_at.len() > 0 { d.events_at.remove(0) catch { _ => now } } else { now }
+    if d.reading_since.is_none() { d.reading_since = .Some(now) }
+    d.note(.EventRead { waited_ms: now - since })
+}
+
+fn Diary.end_events(mut d: Diary, now: i64) {
+    if std.mem.replace(mut d.reading_since, .None) is .Some(since) { d.note(.EventsRead { ms: now - since }) }
+}
+
+// What the core adds.
+
+fn Core.take_facts(mut k: Core) -> Vec<Fact> {
+    let out = std.mem.replace(mut k.diary.facts, [])
+    out.append_move(std.mem.replace(mut k.fetcher.facts, []))
+    for ms in std.mem.replace(mut k.post.waits, []) { out.push(.RequestLeft { waited_ms: ms }) }
+    out
+}
+
+/// Records what has happened since the last time.
+fn Core.measure(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    k.meters.take(k.take_facts(), now)
+    k.meters.hear(c.take_readings(), now)
+    k.meters.links.set_open(mut k.meters.metrics, c.open_connections(), now)
+}
+
+/// Brings the metrics up to date that say how things are.
+fn Core.gauge(mut k: Core, now: i64) {
+    k.meters.take(k.take_facts(), now)
+    k.meters.in_background(.BackgroundEventQueueSize, k.modern.events.len().to_i64(), now)
+    k.meters.in_background(.UnsentRequestsQueueSize, k.post.size().to_i64(), now)
+    k.meters.metrics.record(k.meters.polls, .LastPollSecondsAgo, seconds_since(k.diary.polled_at, now), now)
+    k.meters.beat(.LastHeartbeatSecondsAgo, .LastHeartbeatSecondsAgo, seconds_since(k.diary.beaten_at, now), now)
+    k.meters.rebalance(.LastRebalanceSecondsAgo, .LastRebalanceSecondsAgo, seconds_since(k.diary.rebalanced_at, now), now)
+    k.meters.rebalance(.AssignedPartitions, .AssignedPartitions, k.positions.count().to_f64(), now)
+    for (tp, sets) in k.meters.sources.entries() {
+        let replica = k.positions.preferred(tp, 0) ?? -1
+        for set in sets { k.meters.metrics.record(set, .Replica, replica.to_f64(), now) }
+    }
+}
+
+/// The network's side came around.
+fn Core.turned(mut k: Core, now: i64) {
+    if k.diary.turned_at is .Some(at) { k.diary.note(.Turned { after_ms: now - at }) }
+    k.diary.turned_at = .Some(now)
+    while k.diary.events_at.len() < k.modern.events.len() { k.diary.events_at.push(now) }
+}
+
+/// Before a turn of the network. Gives how long there is nothing to tell the brokers.
+fn Core.report(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: Now) -> i64 {
+    k.measure(mut c, now.ms)
+    if k.meters.is_due(c, now.ms) { k.gauge(now.ms) }
+    k.meters.tell(mut c, now.ms, now.wall)
+}
+
+/// What the user wants to know of the metrics. A closed consumer tells it too.
+fn Core.ask_meters(mut k: Core, ask: Ask, now: i64) -> Option<Answer> fails { kafka.Error } {
+    match ask {
+        .Metrics => {
+            k.gauge(now)
+            return .Some(.Metrics { all: k.meters.metrics.snapshot(now) })
+        }
+        .RegisterMetric { name, stat } => if k.meters.telemetry.is_some() { k.meters.metrics.register(name, stat, now) }
+        .RecordMetric { name, value } => k.meters.metrics.record_registered(name, value, now)
+        .UnregisterMetric { name } => k.meters.metrics.unregister(name)
+        .InstanceId { wait_ms } => {
+            if k.meters.telemetry.is_none() { fail problem(.IllegalState, "Telemetry is not enabled. Set config `enable.metrics.push` to `true`.") }
+            if wait_ms < 0 { fail problem(.IllegalArgument, "The timeout cannot be negative.") }
+            let id = k.meters.instance_id()
+            return if id.is_some() || k.closed { .Some(.InstanceId { id }) } else { .None }
+        }
+        _ => return .None
+    }
+    .Some(.Done)
+}
+
+/// The answer of a closed consumer, if the caller waits for one.
+fn Core.ask_closed(mut k: Core, ask: Ask, now: i64) -> Option<Answer> {
+    let made = try { k.ask_meters(ask, now)? }
+    match move made {
+        .Err(e) => .Some(.Failed { error: e })
+        .Ok(.Some(answer)) => .Some(answer)
+        .Ok(.None) => match ask {
+            .Wakeup | .Release => .None
+            .Close { .. } => .Some(.Done)
+            _ => .Some(.Failed { error: closed() })
+        }
+    }
+}

@@ -1,0 +1,358 @@
+// Its rules and messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// Where the tokens of OAUTHBEARER come from: a file, or an endpoint over HTTP.
+namespace kafka.security
+
+enum Grant {
+    /// The client says its name and its secret.
+    Secret { id: str, secret: str, scope: Option<str> }
+    /// An assertion in the place of the secret.
+    Asserted { id: Option<str>, scope: Option<str>, assertion: Assertion }
+    /// The assertion itself is exchanged for a token.
+    Bearer { scope: Option<str>, assertion: Assertion }
+}
+
+struct Endpoint {
+    url: str
+    grant: Grant
+    backoff_ms: i64
+    backoff_max_ms: i64
+    connect_ms: u64
+    read_ms: u64
+}
+
+enum Source {
+    /// Tokens without a signature, for development.
+    Unsecured
+    File { path: str }
+    Endpoint { endpoint: Endpoint }
+}
+
+const ENDPOINT_URL: str = "sasl.oauthbearer.token.endpoint.url"
+const CLIENT_ID: str = "sasl.oauthbearer.client.credentials.client.id"
+const CLIENT_SECRET: str = "sasl.oauthbearer.client.credentials.client.secret"
+const SCOPE: str = "sasl.oauthbearer.scope"
+const ASSERTION: str = "sasl.oauthbearer.assertion"
+const RETRIEVER_CLASS: str = "sasl.oauthbearer.jwt.retriever.class"
+const OAUTH_PACKAGE: str = "org.apache.kafka.common.security.oauthbearer"
+
+pub const ALLOWED_URLS: str = "org.apache.kafka.sasl.oauthbearer.allowed.urls"
+pub const ALLOWED_FILES: str = "org.apache.kafka.sasl.oauthbearer.allowed.files"
+
+/// The source that the configs name, checked as far as Java checks it when a client starts.
+priv fn source_of(s: Settings, options: Map<str, str>) -> Source needs { std.sys.Fs } fails { kafka.Error } {
+    let retriever = s.get(RETRIEVER_CLASS) ?? ""
+    let class = class_in(OAUTH_PACKAGE, retriever)
+    let known = class == "DefaultJwtRetriever" || class == "FileJwtRetriever" || class == "ClientCredentialsJwtRetriever" || class == "JwtBearerJwtRetriever"
+    if !known { fail impossible(RETRIEVER_CLASS, retriever, "Its value is the name of a Java class") }
+    source_by(class, s, options) catch { e => fail not_configured(RETRIEVER_CLASS, retriever, e) }
+}
+
+priv fn source_by(class: str, s: Settings, options: Map<str, str>) -> Source needs { std.sys.Fs } fails { kafka.Error } {
+    if class == "FileJwtRetriever" || class == "DefaultJwtRetriever" && checked_url(s)?.0 == "file" { return file_source(s)? }
+    let grant: Grant = if class == "JwtBearerJwtRetriever" { .Bearer { scope: s.text(SCOPE), assertion: assertion_of(s)? } } else { credentials_grant(s, options)? }
+    .Endpoint { endpoint: endpoint_of(s, move grant)? }
+}
+
+priv fn not_configured(name: str, value: str, e: kafka.Error) -> kafka.Error {
+    config_error("The class $value defined in the $name configuration encountered an error on configure(): ${e.message}")
+}
+
+priv fn option_text(options: Map<str, str>, name: str, required: bool) -> Option<str> fails { kafka.Error } {
+    let text = (options.lookup(name) ?? "").trim()
+    if !text.is_empty() { return .Some(text) }
+    if required { fail config_error("The OAuth configuration option $name value is required") }
+    .None
+}
+
+/// A config or, when there is none, the option of the login module that did its work before.
+priv fn config_or_option(s: Settings, options: Map<str, str>, name: str, option: str, required: bool) -> Option<str> fails { kafka.Error } {
+    if s.bearer(name) is .Some(_) { return if required { .Some(s.required(name)?) } else { s.text(name) } }
+    if options.contains(option) { return option_text(options, option, required)? }
+    if required { fail invalid_value(name, "null", "") }
+    .None
+}
+
+priv fn credentials_grant(s: Settings, options: Map<str, str>) -> Grant needs { std.sys.Fs } fails { kafka.Error } {
+    let scope = config_or_option(s, options, SCOPE, "scope", false)?
+    if s.bearer("$ASSERTION.claim.iss") is .Some(_) || s.text("$ASSERTION.file") is .Some(_) {
+        let assertion = assertion_of(s)?
+        return .Asserted { id: config_or_option(s, options, CLIENT_ID, "clientId", false)?, scope, assertion }
+    }
+    let id = config_or_option(s, options, CLIENT_ID, "clientId", true)? ?? ""
+    let secret = config_or_option(s, options, CLIENT_SECRET, "clientSecret", true)? ?? ""
+    if !s.is_on("sasl.oauthbearer.header.urlencode") { return .Secret { id, secret, scope } }
+    .Secret { id: form(id), secret: form(secret), scope: if scope is .Some(text) { .Some(form(text)) } else { .None } }
+}
+
+priv fn assertion_of(s: Settings) -> Assertion needs { std.sys.Fs } fails { kafka.Error } {
+    if s.text("$ASSERTION.file") is .Some(_) {
+        let made = Assertion.File { path: checked_file(s, "$ASSERTION.file")? }
+        made.check()?
+        return made
+    }
+    let algorithm = s.required("$ASSERTION.algorithm")?
+    if !std.text.eq_ignore_ascii_case(algorithm, "RS256") && !std.text.eq_ignore_ascii_case(algorithm, "ES256") {
+        fail invalid_value("$ASSERTION.algorithm", algorithm, "String must be one of (case insensitive): ES256, RS256")
+    }
+    let key_file = checked_file(s, "$ASSERTION.private.key.file")?
+    let locked = "$ASSERTION.private.key.passphrase"
+    let passphrase: Option<str> = if s.bearer(locked) is .Some(_) { .Some(s.required(locked)?) } else { .None }
+    let claims: Vec<(str, std.json.Value)> = []
+    for name in ["aud", "iss", "sub"] {
+        if s.bearer("$ASSERTION.claim.$name") is .Some(_) { claims.push((name.clone(), json_text(s.required("$ASSERTION.claim.$name")?))) }
+    }
+    let template = "$ASSERTION.template.file"
+    let template_file: Option<str> = if s.bearer(template) is .Some(_) { .Some(checked_file(s, template)?) } else { .None }
+    let made = Assertion.Signed {
+        algorithm
+        key_file
+        passphrase
+        claims
+        template_file
+        lasts_s: s.whole("$ASSERTION.claim.exp.seconds")? ?? 0
+        valid_before_s: s.whole("$ASSERTION.claim.nbf.seconds")? ?? 0
+        with_id: s.is_on("$ASSERTION.claim.jti.include")
+    }
+    made.check()?
+    made
+}
+
+priv fn endpoint_of(s: Settings, move grant: Grant) -> Endpoint fails { kafka.Error } {
+    let (_, url) = checked_url(s)?
+    let connect = s.whole("sasl.login.connect.timeout.ms")? ?? 0
+    let read = s.whole("sasl.login.read.timeout.ms")? ?? 0
+    Endpoint {
+        url
+        grant
+        backoff_ms: s.whole("sasl.login.retry.backoff.ms")? ?? 0
+        backoff_max_ms: s.whole("sasl.login.retry.backoff.max.ms")? ?? 0
+        connect_ms: if connect > 0 { connect.to_u64() } else { 0 }
+        read_ms: if read > 0 { read.to_u64() } else { 0 }
+    }
+}
+
+/// The scheme of the endpoint and its URL, when Java takes them.
+priv fn checked_url(s: Settings) -> (str, str) fails { kafka.Error } {
+    let value = s.required(ENDPOINT_URL)?
+    let given = "The OAuth configuration option $ENDPOINT_URL contains a URL ($value)"
+    let url = if std.text.eq_ignore_ascii_case(value[..if value.len() < 4 { value.len() } else { 4 }], "url:") { value[4..].clone() } else { value.clone() }
+    let end = url.find(":") ?? 0
+    let scheme = std.text.ascii_lower_str(url[..end].clone())
+    let is_scheme = end > 0 && scheme.byte(0) >= 'a' && scheme.byte(0) <= 'z'
+    let letters: [u8] = scheme
+    for c in letters { is_scheme = is_scheme && (c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '+' || c == '-') }
+    if !is_scheme { fail config_error("$given that is malformed: no protocol: $url") }
+    match scheme {
+        "http" | "https" | "file" => {},
+        "ftp" | "jar" | "mailto" | "jmod" | "jrt" => fail config_error("$given that contains an invalid protocol ($scheme); only \"http\", \"https\", and \"file\" protocol are supported"),
+        _ => fail config_error("$given that is malformed: unknown protocol: $scheme"),
+    }
+    check_allowed_value(s, "URL", ENDPOINT_URL, value, ALLOWED_URLS)?
+    (scheme, url)
+}
+
+priv fn check_allowed_value(s: Settings, kind: str, name: str, value: str, property: str) fails { kafka.Error } {
+    for allowed in (s.properties.lookup(property) ?? "").split(",") { if allowed.trim() == value { return } }
+    fail invalid_value(name, value, "The $kind cannot be accessed due to restrictions. Update the system property '$property' to allow the $kind to be accessed.")
+}
+
+/// The path that `name` holds, when there is a file that this process can read.
+priv fn checked_file(s: Settings, name: str) -> str needs { std.sys.Fs } fails { kafka.Error } {
+    let path = absolute(s.required(name)?)
+    check_readable(name, path)?
+    check_allowed_value(s, "file", name, path, ALLOWED_FILES)?
+    path
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    "${std.sys.Fs.resolve(".") ?? ""}/$path"
+}
+
+priv fn check_readable(name: str, path: str) needs { std.sys.Fs } fails { kafka.Error } {
+    // A link is followed, as Java does: Kubernetes mounts its secrets as links.
+    let _ = std.sys.Fs.read(path) catch { e => {
+        let given = "The OAuth configuration option $name"
+        match e.kind {
+            .IsDir => fail config_error("$given references a directory ($path), not a file"),
+            .Denied | .NotPermitted => fail config_error("$given contains a file ($path) that doesn't have read permission"),
+            _ => fail config_error("$given contains a file ($path) that doesn't exist"),
+        }
+    } }
+}
+
+priv fn file_source(s: Settings) -> Source needs { std.sys.Fs } fails { kafka.Error } {
+    let (_, url) = checked_url(s)?
+    let rest = url[(url.find(":") ?? 0) + 1..].clone()
+    if rest.starts_with("//") { rest = rest[rest[2..].find("/") ?? rest.len() - 2 + 2..].clone() }
+    for mark in ["#", "?"] { rest = rest[..rest.find(mark) ?? rest.len()].clone() }
+    let path = absolute(rest)
+    check_readable(ENDPOINT_URL, path)?
+    let _ = check_token_file(read_oauth_file(path)?)?
+    .File { path }
+}
+
+/// `text` as `java.net.URLEncoder` writes it.
+priv fn form(text: str) -> str {
+    let out = ""
+    std.url.encode_form(mut out, text)
+    out
+}
+
+/// What is sent to get a token: the `Authorization` header, if there is one, and the body.
+fn Grant.request(g: Grant) -> (Option<str>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { kafka.Error } {
+    match g {
+        .Secret { id, secret, scope } => {
+            let body = "grant_type=client_credentials"
+            if scope is .Some(text) { body.push("&scope=$text") }
+            (.Some("Basic ${std.enc.base64_str("$id:$secret", .Standard)}"), body)
+        },
+        .Asserted { id, scope, assertion } => {
+            let body = "client_assertion_type=${form("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")}&client_assertion=${form(assertion.make()?)}&grant_type=client_credentials"
+            if id is .Some(text) { body.push("&client_id=${form(text)}") }
+            if scope is .Some(text) { body.push("&scope=${form(text)}") }
+            (.None, body)
+        },
+        .Bearer { scope, assertion } => {
+            let body = "grant_type=${form("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${form(assertion.make()?)}"
+            if scope is .Some(text) { body.push("&scope=${form(text)}") }
+            (.None, body)
+        },
+    }
+}
+
+/// One attempt to get a token: what it gave, or why not and whether another attempt may help.
+enum Attempt { Body { text: str }, Failed { why: str, again: bool } }
+
+priv fn attempt_of(status: u16, body: [u8], url: str) -> Attempt {
+    let text = std.text.from_utf8_lossy(body)
+    if status == 200 || status == 201 {
+        if !text.is_empty() { return .Body { text } }
+        return .Failed { why: "java.io.IOException: The token endpoint response was unexpectedly empty despite response code $status from $url and error message {}", again: true }
+    }
+    let shown = if status >= 400 { error_text(text) } else { "{}" }
+    if status >= 400 && status <= 415 && status != 408 || status == 501 || status == 505 {
+        return .Failed { why: "org.apache.kafka.common.security.oauthbearer.internals.secured.UnretryableException: java.io.IOException: The response code $status and error response $shown was encountered reading the token endpoint response; will not attempt further retries", again: false }
+    }
+    .Failed { why: "java.io.IOException: The unexpected response code $status and error message $shown was encountered reading the token endpoint response", again: true }
+}
+
+/// What an endpoint says about an error, as RFC 6749 and some providers do.
+priv fn error_text(body: str) -> str {
+    if body.trim().is_empty() { return "{}" }
+    let value = json_value(body) catch { _ => return "{$body}" }
+    let members = members_of(value)
+    for (code, reason) in [("error", "error_description"), ("errorCode", "errorSummary")] {
+        if json_of(members, code) is .Some(text) { return "{$text - ${json_of(members, reason) ?? ""}}" }
+    }
+    body.clone()
+}
+
+priv fn json_of(members: Vec<(str, std.json.Value)>, name: str) -> Option<str> {
+    for (known, value) in members {
+        if known == name {
+            let out = ""
+            write_json(value, mut out)
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// The token in the answer of an endpoint.
+priv fn token_in(body: str) -> str fails { kafka.Error } {
+    let blank: std.json.Value = .Null
+    let value = json_value(body) catch { _ => if body.trim().is_empty() { blank } else {
+        fail kafka.Error { kind: .JwtRetriever, message: "The token endpoint response is not JSON" }
+    } }
+    let members = members_of(value)
+    for name in ["access_token", "id_token"] {
+        for (known, given) in members {
+            if known == name && given is .Str(text) && !text.trim().is_empty() { return text.trim() }
+        }
+    }
+    let shown = body.clone()
+    let size: u64 = 0
+    for c in std.text.chars(body) {
+        let scalar: u32 = c
+        size += if scalar >= 0x10000 { 2 } else { 1 }
+    }
+    if size > 1000 {
+        shown = ""
+        let taken: u64 = 0
+        for c in std.text.chars(body) {
+            let scalar: u32 = c
+            taken += if scalar >= 0x10000 { 2 } else { 1 }
+            if taken <= 1000 { shown.push_scalar(scalar) }
+        }
+        shown.push(" (trimmed to first 1000 characters out of $size total)")
+    }
+    fail kafka.Error { kind: .JwtRetriever, message: "The token endpoint response did not contain a valid JWT. Response: ($shown)" }
+}
+
+const MAX_ANSWER: u64 = 16777216
+
+priv fn ask(e: Endpoint, authorization: Option<str>, body: str) -> Attempt needs { http.Client } {
+    let request = http.ClientRequest.post(e.url)
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: e.connect_ms, headers_ms: e.read_ms, total_ms: 0, idle_ms: e.read_ms })
+        .with_max_response_bytes(MAX_ANSWER)
+    let headers = [("Accept", "application/json"), ("Cache-Control", "no-cache"), ("Content-Type", "application/x-www-form-urlencoded"), ("Authorization", (authorization ?? "").clone())]
+    for (name, value) in headers {
+        if value.is_empty() { continue }
+        request = request.with_header(name, value) catch { _ => return .Failed { why: "java.lang.IllegalArgumentException: Illegal character(s) in message header value", again: false } }
+    }
+    match try { http.Client.execute(request)? } {
+        .Ok(answer) => attempt_of(answer.status, answer.body, e.url),
+        .Err(.Response { status, body, kind: .Status, .. }) => attempt_of(status, body, e.url),
+        .Err(.Response { .. }) => .Failed { why: "java.io.IOException: The answer of the token endpoint cannot be read", again: true },
+        .Err(.Request { kind, .. }) => .Failed { why: transport_text(kind), again: true },
+    }
+}
+
+priv fn transport_text(kind: http.RequestError) -> str {
+    match kind {
+        .InvalidUrl { detail } => "java.io.IOException: $detail",
+        .Connect { detail } => "java.net.ConnectException: $detail",
+        .Dns { host, .. } => "java.net.UnknownHostException: $host",
+        .Tls { kind: problem, detail } => {
+            let why = match problem {
+                .UnknownCa => "the certificate of the server is not signed by a trusted certificate",
+                .HostnameMismatch => "the certificate of the server does not have the name in the url",
+                .Expired => "the certificate of the server has expired",
+                _ => detail,
+            }
+            "javax.net.ssl.SSLHandshakeException: $why"
+        },
+        .Timeout { phase: .Connect } => "java.net.SocketTimeoutException: Connect timed out",
+        .Timeout => "java.net.SocketTimeoutException: Read timed out",
+        other => "java.io.IOException: $other",
+    }
+}
+
+/// Asks until there is a token or the time for retries is over. The first failure is the one to show.
+fn Endpoint.fetch(e: Endpoint) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { kafka.Error } {
+    let (authorization, body) = e.grant.request()?
+    let attempts = Attempts.new(e.backoff_ms, e.backoff_max_ms, wall_ms())?
+    let first: Option<str> = .None
+    loop {
+        match ask(e, authorization, body) {
+            .Body { text } => return token_in(text)?,
+            .Failed { why, again } => {
+                let shown = first ?? why
+                if !again { fail kafka.Error { kind: .Kafka, message: shown } }
+                let .Some(ms) = attempts.wait_ms(wall_ms()) else { fail kafka.Error { kind: .Kafka, message: shown } }
+                first = .Some(shown)
+                std.sys.Clock.sleep(std.time.millis(ms))
+                if wall_ms() > attempts.ends_ms { fail kafka.Error { kind: .Kafka, message: first ?? "" } }
+            },
+        }
+    }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// The name of a Java class without its package, when it is `package`.
+priv fn class_in(package: str, name: str) -> str {
+    if name.starts_with("$package.") { name[package.len() + 1..].clone() } else { "" }
+}

@@ -1,0 +1,97 @@
+/// What an admin client records about itself, and tells the brokers that want to know.
+namespace kafka.admin
+
+pub linear struct Meters {
+    priv metrics: kafka.metrics.Metrics
+    priv links: kafka.metrics.Links
+    /// `None` unless the user wants it: for an admin client it is off at first, as in Java.
+    priv telemetry: Option<kafka.telemetry.Telemetry>
+    /// Opens when a broker has given the client its id.
+    priv has_id: std.sync.Shared<std.sync.Latch>
+}
+
+/// `started_at` is in milliseconds since 1970.
+pub fn Meters.of(s: kafka.config.Settings, started_at: i64, now: i64) -> Meters {
+    let windows = kafka.metrics.Windows { ms: s.long("metrics.sample.window.ms"), count: s.int("metrics.num.samples").to_i64() }
+    let metrics = kafka.metrics.Metrics.new(s.text("client.id"), windows, started_at, now)
+    let links = kafka.metrics.Links.open(mut metrics, "admin-client", now)
+    Meters { metrics, links, telemetry: kafka.telemetry.of_settings(s), has_id: std.sync.Shared.new(std.sync.Latch.new(1)) }
+}
+
+/// Java does not count the requests that its connections and its telemetry send for themselves.
+priv fn is_call(api: i16) -> bool { !(api is 18 | 71 | 72) }
+
+priv fn Meters.measure<T: std.Storable>(mut m: Meters, mut cluster: kafka.cluster.Cluster<T>, now: i64) {
+    let readings = cluster.take_readings()
+    m.links.record(mut m.metrics, readings)
+    for a in readings.answers { if is_call(a.api) { m.links.record_latency(mut m.metrics, a.conn, a.ms, a.at) } }
+    m.links.set_open(mut m.metrics, cluster.open_connections(), now)
+}
+
+/// Before a turn of the network. Answers how long there is nothing to tell.
+pub fn Meters.step<T: std.Storable>(mut m: Meters, mut cluster: kafka.cluster.Cluster<T>, now: i64, wall_ms: i64) -> i64 {
+    m.measure(mut cluster, now)
+    let taken = m.telemetry.take()
+    let .Some(telemetry) = taken else { return i64.MAX }
+    let wait = telemetry.step(mut m.metrics, mut cluster, now, wall_ms)
+    m.telemetry = .Some(telemetry)
+    wait
+}
+
+/// After it.
+pub fn Meters.hear<T: std.Storable>(mut m: Meters, mut cluster: kafka.cluster.Cluster<T>, now: i64) {
+    m.measure(mut cluster, now)
+    let taken = m.telemetry.take()
+    if move taken is .Some(telemetry) {
+        if telemetry.hear(mut m.metrics, mut cluster, now) && telemetry.client_instance_id().is_some() { std.sync.Shared.with(m.has_id, { l => l.count_down() }) }
+        m.telemetry = .Some(telemetry)
+    }
+}
+
+pub fn release_meters(move meters: std.sync.Shared<std.sync.Mutex<Meters>>) {
+    std.sync.Shared.release_mutex_with(move meters, { move m => {
+        let Meters { has_id, .. } = move m
+        std.sync.Shared.release(move has_id)
+    } })
+}
+
+priv fn with_meters<R: std.Storable>(act: (mut Meters) -> R) -> R needs { Admin } {
+    let meters = Admin.meters()
+    let result = std.sync.Shared.with_mutex(meters, { mut m => act(mut m) })
+    release_meters(move meters)
+    result
+}
+
+/// What the client has recorded about itself until now.
+pub fn metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> needs { Admin } {
+    let now = Admin.now()
+    with_meters({ mut m => m.metrics.snapshot(now) })
+}
+
+/// Lets the brokers that want it have a metric of the application, too.
+pub fn register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat) needs { Admin } {
+    let now = Admin.now()
+    with_meters({ mut m => if m.telemetry.is_some() { m.metrics.register(name, stat, now) } })
+}
+
+pub fn record_metric(name: kafka.metrics.Name, value: f64) needs { Admin } {
+    let now = Admin.now()
+    with_meters({ mut m => m.metrics.record_registered(name, value, now) })
+}
+
+pub fn unregister_metric(name: kafka.metrics.Name) needs { Admin } { with_meters({ mut m => m.metrics.unregister(name) }) }
+
+/// The id that a broker gives this client for its telemetry. `None` if none has within the time.
+pub fn client_instance_id(timeout_ms: i64) -> Option<kafka.wire.Uuid> needs { Admin } fails { kafka.Error } {
+    if timeout_ms < 0 { fail kafka.Error { kind: .IllegalArgument, message: "The timeout cannot be negative." } }
+    let is_on = with_meters({ mut m => m.telemetry.is_some() })
+    let meters = Admin.meters()
+    let has_id = std.sync.Shared.with_mutex(meters, { mut m => m.has_id.share() })
+    release_meters(move meters)
+    if is_on { let _ = std.sync.Shared.with(has_id, { l => l.wait_timeout(std.time.millis(std.num.min<i64>(timeout_ms, LONGEST_WAIT_MS))) }) }
+    std.sync.Shared.release(move has_id)
+    if !is_on { fail kafka.Error { kind: .IllegalState, message: "Telemetry is not enabled. Set config `enable.metrics.push` to `true`." } }
+    with_meters({ mut m => if m.telemetry is .Some(t) { t.client_instance_id() } else { .None } })
+}
+
+priv const LONGEST_WAIT_MS: i64 = 31_536_000_000

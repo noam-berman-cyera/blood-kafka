@@ -1,0 +1,36 @@
+# a comment \
+plain=value
+! no=1
+   spaced   =   two words  	
+colon:x:y
+blank z = 1
+continued = one, \
+      two, \
+\
+   three
+twice=1
+twice=2
+empty=
+novalue
+tab=a\tb\nc\rd\\e
+uni=\u00e4\u4e2d\u0041
+pair=\ud83d\ude00!
+odd=ends with two\\
+trailing=a\
+key\ x=1
+k\:y=2
+k\=v=3
+\!no=4
+\#no=5
+
+  # indented comment
+after=6
+crlf=7
+\q\"uoted=8
+quoted="9"
+joined==10
+form=a\fb
+both : = 11
+ünï=grün
+notcomment=a # b
+last=12\

@@ -1,0 +1,168 @@
+/// The sequence numbers with which a broker recognises a batch that it already has, and what to do
+/// when some of them are lost.
+namespace kafka.producer
+
+/// The batches of a partition that carry a number and have not ended.
+fn tracked<W: std.Storable>(l: Lane<W>) -> Vec<kafka.records.Origin> {
+    let out = l.flying.map({ b => b.origin })
+    for i in 0u64..l.waiting.len() { if l.waiting.get(i) is .Some(b) && b.origin.sequence >= 0 { out.push(b.origin) } }
+    out.sort_by_key({ o => (o.producer_id, o.epoch, o.sequence) })
+    out
+}
+
+/// Whether the first batch of a partition has to stay for now.
+fn Producer.must_hold<W: std.Storable>(p: Producer<W>, lane: u64, batch: Batch<W>) -> bool {
+    if !p.options.idempotence { return false }
+    if p.txn.phase == .FatalError || !p.may_write_to(p.lanes[lane].tp) || p.txn.identity.id < 0 { return true }
+    let numbers = tracked(p.lanes[lane])
+    if batch.origin.sequence < 0 {
+        // Numbers of the old epoch must be settled before the first one of the new epoch.
+        return (numbers.len() > 0 && p.lanes[lane].identity != p.txn.identity) || p.lanes[lane].unresolved.is_some()
+    }
+    // A retry goes alone and in order. The batch itself has left the line, so the others tell.
+    numbers.len() > 0 && (numbers[0].producer_id, numbers[0].epoch, numbers[0].sequence) < (batch.origin.producer_id, batch.origin.epoch, batch.origin.sequence)
+}
+
+fn Producer.number<W: std.Storable>(mut p: Producer<W>, lane: u64, mut batch: Batch<W>) {
+    if !p.options.idempotence || batch.origin.sequence >= 0 { return }
+    if p.txn.phase != .FatalError && p.lanes[lane].identity != p.txn.identity && tracked(p.lanes[lane]).len() == 0 { p.renumber(lane) }
+    batch.origin = kafka.records.Origin {
+        producer_id: p.txn.identity.id, epoch: p.txn.identity.epoch, sequence: p.lanes[lane].next_sequence, transactional: p.options.transactional_id.is_some()
+    }
+    p.lanes[lane].next_sequence = kafka.records.later_sequence(p.lanes[lane].next_sequence, batch.count)
+}
+
+fn set_number<W: std.Storable>(mut batch: Batch<W>, identity: Identity, sequence: i32) {
+    batch.origin.producer_id = identity.id
+    batch.origin.epoch = identity.epoch
+    batch.origin.sequence = sequence
+    batch.was_reset = true
+    if batch.bytes.len() > 0 { kafka.records.set_origin(mut batch.bytes, batch.origin) }
+}
+
+/// Changes the batches that carry a number, in the order of their numbers.
+fn Producer.each_tracked<W: std.Storable>(mut p: Producer<W>, lane: u64, change: |mut Batch<W>| -> ()) {
+    for origin in tracked(p.lanes[lane]) {
+        for i in 0u64..p.lanes[lane].flying.len() {
+            if p.lanes[lane].flying[i].origin == origin {
+                change(mut p.lanes[lane].flying[i])
+                break
+            }
+        }
+        for _ in 0u64..p.lanes[lane].waiting.len() {
+            let first = p.lanes[lane].waiting.pop_front()
+            if move first is .Some(batch) {
+                if batch.origin == origin { change(mut batch) }
+                p.lanes[lane].waiting.push_back(move batch)
+            }
+        }
+    }
+}
+
+/// Starts the numbers of a partition again at 0 for the present identity.
+fn Producer.renumber<W: std.Storable>(mut p: Producer<W>, lane: u64) {
+    let identity = p.txn.identity
+    let next: i32 = 0
+    p.each_tracked(lane, { mut batch => {
+        set_number(mut batch, identity, next)
+        next += batch.count
+    } })
+    p.lanes[lane].identity = identity
+    p.lanes[lane].next_sequence = next
+    p.lanes[lane].acked = -1
+}
+
+/// Closes the gap that a failed batch leaves.
+fn Producer.close_gap<W: std.Storable>(mut p: Producer<W>, lane: u64, failed: kafka.records.Origin, count: i32) {
+    p.lanes[lane].next_sequence -= count
+    p.each_tracked(lane, { mut batch => {
+        if batch.origin.sequence >= failed.sequence {
+            set_number(mut batch, Identity { id: batch.origin.producer_id, epoch: batch.origin.epoch }, batch.origin.sequence - count)
+        }
+    } })
+}
+
+fn Producer.want_new_epoch<W: std.Storable>(mut p: Producer<W>, lane: u64) {
+    p.txn.must_bump = true
+    p.lanes[lane].must_renumber = true
+}
+
+fn Producer.forget_numbers<W: std.Storable>(mut p: Producer<W>, lane: u64) {
+    p.lanes[lane].identity = Identity {}
+    p.lanes[lane].next_sequence = 0
+    p.lanes[lane].acked = -1
+    p.lanes[lane].acked_offset = -1
+    p.lanes[lane].unresolved = .None
+}
+
+fn Producer.is_next<W: std.Storable>(p: Producer<W>, lane: u64, sequence: i32) -> bool { sequence - p.lanes[lane].acked == 1 }
+
+/// Looks at partitions where a batch was given up without knowing whether it was written.
+fn Producer.resolve<W: std.Storable>(mut p: Producer<W>) {
+    for lane in 0u64..p.lanes.len() {
+        if p.lanes[lane].unresolved.is_none() || tracked(p.lanes[lane]).len() > 0 { continue }
+        if !p.is_next(lane, p.lanes[lane].next_sequence) {
+            if p.options.transactional_id.is_some() {
+                let lost = "The client hasn't received acknowledgment for some previously sent messages and can no longer retry them. "
+                if p.can_abort() {
+                    if p.bumps_itself() { p.txn.must_bump = true }
+                    p.set_abortable(kafka.Error { kind: .Kafka, message: "${lost}It is safe to abort the transaction and continue." })
+                } else { p.set_fatal(kafka.Error { kind: .Kafka, message: "${lost}It isn't safe to continue." }) }
+            } else { p.want_new_epoch(lane) }
+        }
+        p.lanes[lane].unresolved = .None
+    }
+}
+
+/// Moves to the next epoch if numbers were lost, and asks for an identity if there is none.
+fn Producer.renew<W: std.Storable>(mut p: Producer<W>) {
+    if p.options.transactional_id.is_some() { return }
+    if p.txn.must_bump {
+        if p.txn.identity.epoch == i16.MAX {
+            p.txn.identity = Identity {}
+            p.move_to(.Uninitialized)
+        } else { p.txn.identity.epoch += 1 }
+        for lane in 0u64..p.lanes.len() {
+            if !p.lanes[lane].must_renumber { continue }
+            p.renumber(lane)
+            p.lanes[lane].unresolved = .None
+            p.lanes[lane].must_renumber = false
+        }
+        p.txn.must_bump = false
+    }
+    if p.txn.phase != .Initializing && p.txn.identity.id < 0 {
+        p.move_to(.Initializing)
+        p.txn.enqueue(.Init { identity: Identity {}, is_bump: false }, .None)
+    }
+}
+
+/// Whether to send a batch again that a broker has refused.
+fn Producer.can_repeat<W: std.Storable>(mut p: Producer<W>, lane: u64, batch: Batch<W>, code: i16, log_start: i64) -> bool {
+    let error = kafka.error_of(code)
+    let is_retriable = if error is .Some(e) { e.kind.is_retriable() } else { false }
+    if !p.options.idempotence { return is_retriable }
+    let is_transactional = p.options.transactional_id.is_some()
+    if code == UNKNOWN_PRODUCER_ID {
+        if log_start == -1 || batch.was_reset { return true }
+        if p.lanes[lane].acked_offset < log_start {
+            // The broker forgot the producer because the records it knew it by were deleted.
+            if is_transactional { p.renumber(lane) } else { p.want_new_epoch(lane) }
+            return true
+        }
+        if !is_transactional {
+            p.want_new_epoch(lane)
+            return true
+        }
+    } else if code == OUT_OF_ORDER_SEQUENCE {
+        let unresolved = p.lanes[lane].unresolved
+        if unresolved.is_none() && (batch.was_reset || !p.is_next(lane, batch.origin.sequence)) { return true }
+        if !is_transactional {
+            if unresolved.is_none() || unresolved == .Some(batch.origin.sequence) { p.want_new_epoch(lane) }
+            return true
+        }
+    }
+    is_retriable
+}
+
+const UNKNOWN_PRODUCER_ID: i16 = 59
+const OUT_OF_ORDER_SEQUENCE: i16 = 45

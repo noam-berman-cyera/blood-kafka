@@ -1,0 +1,75 @@
+namespace kafka.serde
+
+/// The same text as `java/Serdes.java` prints.
+priv trait Shown { fn shown(x: Self) -> str }
+
+priv fn hex(b: [u8]) -> str { "x${std.enc.hex_str(b)}" }
+
+impl Shown for i16 { fn shown(x: i16) -> str { "$x" } }
+impl Shown for i32 { fn shown(x: i32) -> str { "$x" } }
+impl Shown for i64 { fn shown(x: i64) -> str { "$x" } }
+impl Shown for bool { fn shown(x: bool) -> str { "$x" } }
+impl Shown for f32 { fn shown(x: f32) -> str { "${std.f32.to_bits(x)}" } }
+impl Shown for f64 { fn shown(x: f64) -> str { "${std.f64.to_bits(x)}" } }
+impl Shown for str { fn shown(x: str) -> str { hex(std.bytes.of_str(x)) } }
+impl Shown for Vec<u8> { fn shown(x: Vec<u8>) -> str { hex(x) } }
+impl Shown for () { fn shown(x: ()) -> str { "null" } }
+impl Shown for std.Uuid { fn shown(x: std.Uuid) -> str { x.text() } }
+impl<T: Shown> Shown for Option<T> { fn shown(x: Option<T>) -> str { match x { .Some(v) => Shown.shown(v), .None => "null" } } }
+impl<T: Shown + std.Storable> Shown for kafka.List<T> {
+    fn shown(x: kafka.List<T>) -> str {
+        let out = "["
+        for i in 0..x.items.len() { if i > 0 { out.push(",") }; out.push(Shown.shown(x.items[i])) }
+        "$out]"
+    }
+}
+
+priv fn row<T: Shown + kafka.Serializer + kafka.Deserializer>(kind: str, given: Option<Vec<u8>>) -> str {
+    let shown_given = match given { .Some(b) => hex(b), .None => "null" }
+    let bytes: Option<[u8]> = match given { .Some(b) => .Some(b[..]), .None => .None }
+    let what = try {
+        let x = kafka.read<T>(bytes)?
+        let back = match kafka.Serializer.write(x)? { .Some(b) => hex(b), .None => "null" }
+        "${Shown.shown(x)}\t$back"
+    } catch { e => "error ${e.kind.name()} ${e.message}\t" }
+    "$kind\t$shown_given\t$what"
+}
+
+test "serializers write what Java's write and refuse what Java's refuse" {
+    provide { std.sys.SystemFs } {
+        let seen = 0u64
+        for line in std.sys.Fs.read_text("kafka/testdata/serdes.txt")?.lines() {
+            let parts: Vec<str> = []
+            for p in line.split("\t") { parts.push(p.clone()) }
+            let given: Option<Vec<u8>> = if parts[1] == "null" { .None } else { .Some(std.enc.hex_decode_vec(parts[1][1..])?) }
+            let kind = parts[0]
+            let got = match kind {
+                "short" => row<Option<i16>>(kind, given)
+                "int" => row<Option<i32>>(kind, given)
+                "long" => row<Option<i64>>(kind, given)
+                "float" => row<Option<f32>>(kind, given)
+                "double" => row<Option<f64>>(kind, given)
+                "bytes" => row<Option<Vec<u8>>>(kind, given)
+                "void" => row<()>(kind, given)
+                "bool" => row<Option<bool>>(kind, given)
+                "str" => row<Option<str>>(kind, given)
+                "uuid" => row<Option<std.Uuid>>(kind, given)
+                "ints" => row<Option<kafka.List<Option<i32>>>>(kind, given)
+                "longs" => row<Option<kafka.List<Option<i64>>>>(kind, given)
+                "strs" => row<Option<kafka.List<Option<str>>>>(kind, given)
+                "bools" => row<Option<kafka.List<Option<bool>>>>(kind, given)
+                _ => "unknown"
+            }
+            std.test.assert_eq_str("", got, line)
+            seen = seen + 1
+        }
+        assert seen == 4255
+    }
+}
+
+test "a type that cannot be absent refuses a record without that part" {
+    let e = try { let _ = kafka.read<i32>(.None)?; "taken" } catch { e => e.kind.name() }
+    std.test.assert_eq_str("", e, "SerializationException")
+    let r = kafka.record("t", 7i32, "seven")?
+    assert r.key == .Some([0u8, 0, 0, 7]) && r.value == .Some(std.bytes.of_str("seven"))
+}

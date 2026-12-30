@@ -1,0 +1,166 @@
+/// Groups of Kafka Streams applications.
+namespace kafka.admin
+
+/// Topics of an application that the brokers create for it.
+@derive(Eq, Show)
+pub struct StreamsTopic { pub name: str, pub partitions: i32, pub replication: i16, pub configs: Vec<(str, str)> }
+
+@derive(Eq, Show)
+pub struct Subtopology {
+    pub id: str
+    pub source_topics: Vec<str>
+    pub repartition_sink_topics: Vec<str>
+    pub changelog_topics: Vec<StreamsTopic>
+    pub repartition_source_topics: Vec<StreamsTopic>
+}
+
+@derive(Eq, Show)
+pub struct Tasks { pub subtopology: str, pub partitions: Vec<i32> }
+
+@derive(Eq, Show)
+pub struct StreamsAssignment { pub active: Vec<Tasks>, pub standby: Vec<Tasks>, pub warmup: Vec<Tasks> }
+
+@derive(Eq, Show)
+pub struct TaskOffset { pub subtopology: str, pub partition: i32, pub offset: i64 }
+
+@derive(Eq, Show)
+pub struct StreamsMember {
+    pub id: str
+    pub epoch: i32
+    pub instance_id: Option<str>
+    pub rack: Option<str>
+    pub client_id: str
+    pub host: str
+    pub topology_epoch: i32
+    pub process_id: str
+    /// Where the application answers questions about its state.
+    pub endpoint: Option<(str, u16)>
+    pub client_tags: Vec<(str, str)>
+    pub task_offsets: Vec<TaskOffset>
+    pub task_end_offsets: Vec<TaskOffset>
+    pub assignment: StreamsAssignment
+    pub target: StreamsAssignment
+    pub is_classic: bool
+}
+
+@derive(Eq, Show)
+pub enum TopologyNodeKind { Source { topics: Vec<str> }, Processor { stores: Vec<str> }, Sink { topic: Option<str> } }
+
+@derive(Eq, Show)
+pub struct TopologyNode { pub name: str, pub kind: TopologyNodeKind, pub successors: Vec<str>, pub predecessors: Vec<str> }
+
+/// All that an application does, as it told the brokers.
+@derive(Eq, Show)
+pub struct Topology {
+    pub subtopologies: Vec<(str, Vec<TopologyNode>)>
+    /// The source and the processor of each global store.
+    pub global_stores: Vec<(TopologyNode, TopologyNode)>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopologyStatus { NotRequested, NotStored, Error, Available }
+
+priv const TOPOLOGY_STATUSES: [TopologyStatus; 4] = [.NotRequested, .NotStored, .Error, .Available]
+
+@derive(Eq, Show)
+pub struct StreamsGroup {
+    pub id: str
+    pub epoch: i32
+    pub target_epoch: i32
+    pub topology_epoch: i32
+    pub subtopologies: Vec<Subtopology>
+    pub members: Vec<StreamsMember>
+    pub state: GroupState
+    pub coordinator: kafka.cluster.Node
+    pub authorized_operations: Option<Vec<AclOperation>>
+    pub topology: Option<Topology>
+    pub topology_status: TopologyStatus
+    pub assignor: Option<str>
+}
+
+pub struct DescribeStreamsOptions {
+    pub timeout_ms: Option<i32> = .None
+    pub include_authorized_operations: bool = false
+    pub include_topology: bool = false
+}
+
+pub fn describe_streams_groups(ids: [str], options: DescribeStreamsOptions = DescribeStreamsOptions {}) -> std.OrderedMap<str, Result<StreamsGroup, kafka.Error>> needs { Admin } {
+    run(job("describeStreamsGroups", options.timeout_ms, "STREAMS_GROUP_DESCRIBE"), ids, { id => .Group(id.clone()) }, { peer, ids => try {
+        peer.ask(Rpc.of(kafka.messages.StreamsGroupDescribeRequest.API, "STREAMS_GROUP_DESCRIBE"), { _ => .Ok(kafka.messages.StreamsGroupDescribeRequest {
+            group_ids: ids.to_vec(), include_authorized_operations: options.include_authorized_operations, include_topology_description: options.include_topology
+        }) })?
+    } }, { answer, _, mut out => try {
+        for g in answer.read<kafka.messages.StreamsGroupDescribeResponse>()?.groups {
+            if out.trouble(g.group_id, g.error_code, g.error_message) { continue }
+            match try { streams_group(g, answer.node)? } { .Ok(one) => out.done(g.group_id, one), .Err(e) => out.fail(g.group_id, e) }
+        }
+    } })
+}
+
+priv fn wrong_state(message: str) -> kafka.Error { kafka.Error { kind: .IllegalState, message: message.clone() } }
+
+priv fn streams_group(g: kafka.messages.StreamsGroupDescribeResponse.DescribedGroup, coordinator: kafka.cluster.Node) -> StreamsGroup fails { kafka.Error } {
+    let .Some(plan) = g.topology else { fail wrong_state("Topology information is missing") }
+    if g.topology_description_status < 0 || g.topology_description_status > 3 { fail wrong_state("Unknown topology description status ${g.topology_description_status}") }
+    let status = TOPOLOGY_STATUSES[g.topology_description_status.to_u64()]
+    let topology: Option<Topology> = .None
+    if status == .Available {
+        let .Some(all) = g.topology_description else { fail wrong_state("Topology description is missing despite status AVAILABLE") }
+        topology = .Some(read_topology(all)?)
+    }
+    StreamsGroup {
+        id: g.group_id.clone(), epoch: g.group_epoch, target_epoch: g.assignment_epoch, topology_epoch: plan.epoch, state: GroupState.parse(g.group_state)
+        coordinator: coordinator.clone(), authorized_operations: operations_of(g.authorized_operations), topology, topology_status: status, assignor: g.assignor_name.clone()
+        subtopologies: (plan.subtopologies ?? []).map({ s => Subtopology {
+            id: s.subtopology_id.clone(), source_topics: s.source_topics.clone(), repartition_sink_topics: s.repartition_sink_topics.clone()
+            changelog_topics: s.state_changelog_topics.map({ t => streams_topic(t) }), repartition_source_topics: s.repartition_source_topics.map({ t => streams_topic(t) })
+        } })
+        members: g.members.map({ m => StreamsMember {
+            id: m.member_id.clone(), epoch: m.member_epoch, instance_id: m.instance_id.clone(), rack: m.rack_id.clone(), client_id: m.client_id.clone(), host: m.client_host.clone()
+            topology_epoch: m.topology_epoch, process_id: m.process_id.clone(), endpoint: if m.user_endpoint is .Some(at) { .Some((at.host.clone(), at.port)) } else { .None }
+            client_tags: m.client_tags.map({ t => (t.key.clone(), t.value.clone()) }), task_offsets: m.task_offsets.map({ o => task_offset(o) }), task_end_offsets: m.task_end_offsets.map({ o => task_offset(o) })
+            assignment: streams_assignment(m.assignment), target: streams_assignment(m.target_assignment), is_classic: m.is_classic
+        } })
+    }
+}
+
+priv fn streams_topic(t: kafka.messages.StreamsGroupDescribeResponse.TopicInfo) -> StreamsTopic {
+    StreamsTopic { name: t.name.clone(), partitions: t.partitions, replication: t.replication_factor, configs: t.topic_configs.map({ c => (c.key.clone(), c.value.clone()) }) }
+}
+
+priv fn task_offset(o: kafka.messages.StreamsGroupDescribeResponse.TaskOffset) -> TaskOffset { TaskOffset { subtopology: o.subtopology_id.clone(), partition: o.partition, offset: o.offset } }
+
+priv fn streams_assignment(a: kafka.messages.StreamsGroupDescribeResponse.Assignment) -> StreamsAssignment {
+    StreamsAssignment { active: a.active_tasks.map({ t => tasks(t) }), standby: a.standby_tasks.map({ t => tasks(t) }), warmup: a.warmup_tasks.map({ t => tasks(t) }) }
+}
+
+priv fn tasks(t: kafka.messages.StreamsGroupDescribeResponse.TaskIds) -> Tasks { Tasks { subtopology: t.subtopology_id.clone(), partitions: t.partitions.clone() } }
+
+priv fn read_topology(t: kafka.messages.StreamsGroupDescribeResponse.TopologyDescription) -> Topology fails { kafka.Error } {
+    let subtopologies: Vec<(str, Vec<TopologyNode>)> = []
+    for s in t.subtopologies { subtopologies.push((s.subtopology_id.clone(), topology_nodes(s.nodes)?)) }
+    let global_stores: Vec<(TopologyNode, TopologyNode)> = []
+    for g in t.global_stores {
+        let pair = topology_nodes([g.source.clone(), g.processor.clone()])?
+        if !(pair[0].kind is .Source(_)) || !(pair[1].kind is .Processor(_)) { fail wrong_state("Global store must be composed of a source and a processor node.") }
+        global_stores.push((pair[0].clone(), pair[1].clone()))
+    }
+    Topology { subtopologies, global_stores }
+}
+
+/// The brokers tell only what comes after each node.
+priv fn topology_nodes(nodes: [kafka.messages.StreamsGroupDescribeResponse.TopologyDescriptionNode]) -> Vec<TopologyNode> fails { kafka.Error } {
+    let out: Vec<TopologyNode> = []
+    for n in nodes {
+        let kind: TopologyNodeKind = match n.node_type {
+            1 => .Source(n.source_topics.clone())
+            2 => .Processor(n.stores.clone())
+            3 => .Sink(n.sink_topic.clone())
+            code => fail wrong_state("Unknown topology node type: $code")
+        }
+        let predecessors: Vec<str> = []
+        for other in nodes { if other.successors.contains(n.name) { predecessors.push(other.name.clone()) } }
+        out.push(TopologyNode { name: n.name.clone(), kind, successors: n.successors.clone(), predecessors })
+    }
+    out
+}

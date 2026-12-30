@@ -1,0 +1,41 @@
+namespace kafka
+
+/// How long to wait before trying again: longer after each failure, and never the same for two clients.
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    pub first_ms: i64
+    pub most_ms: i64
+    pub jitter: f64 = 0.2
+}
+
+/// `dice` is a random number from 0 up to 1.
+pub fn Backoff.delay(b: Backoff, failures: i64, dice: f64) -> i64 {
+    if b.most_ms <= b.first_ms { return b.most_ms }
+    let start = std.num.max<i64>(b.first_ms, 1).to_f64()
+    let most_doublings = std.f64.ln(b.most_ms.to_f64() / start) / std.f64.ln(2.0)
+    let doublings = std.num.min<f64>(failures.to_f64(), most_doublings)
+    let spread = 1.0 - b.jitter + 2.0 * b.jitter * dice
+    std.num.min<i64>((spread * b.first_ms.to_f64() * std.f64.pow(2.0, doublings)).to_i64(), b.most_ms)
+}
+
+/// Random numbers for jitter and for spreading load. They need not be hard to guess.
+@derive(Copy)
+pub struct Dice { priv state: u64 }
+
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 {
+    // SplitMix64.
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// From 0 up to 1.
+pub fn Dice.fraction(mut d: Dice) -> f64 { (d.next() >> 11).to_f64() / 9007199254740992.0 }
+
+/// From 0 up to `n`, which must not be 0.
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }

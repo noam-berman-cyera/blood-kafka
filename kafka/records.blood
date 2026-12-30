@@ -1,0 +1,424 @@
+/// Batches of records: read in every format Kafka has had, written in the current one.
+namespace kafka.records
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes are damaged. Fetching them again may help.
+    Corrupt { what: str }
+    /// The bytes arrived as written, and what was written makes no sense.
+    Invalid { what: str }
+    Compressed { codec: Codec, why: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stamp { None, CreateTime, LogAppendTime }
+
+@derive(Eq, Show)
+pub struct Header { pub key: str, pub value: Option<Vec<u8>> }
+
+@derive(Eq, Show)
+pub struct Record {
+    pub offset: i64
+    pub timestamp: i64
+    pub sequence: i32
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header>
+    /// How many bytes it took in the log, before compression.
+    pub size: u64 = 0
+}
+
+/// Who wrote a batch, so that the broker can drop what it already has.
+@derive(Copy, Eq, Show)
+pub struct Origin {
+    pub producer_id: i64 = -1
+    pub epoch: i16 = -1
+    pub sequence: i32 = -1
+    pub transactional: bool = false
+}
+
+pub struct Batch {
+    pub magic: i8
+    /// In formats 0 and 1 a compressed batch carries only its last offset, which is then here too.
+    pub base_offset: i64
+    pub last_offset: i64
+    pub leader_epoch: i32
+    pub codec: Codec
+    pub stamp: Stamp
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub origin: Origin
+    pub control: bool
+    pub delete_horizon: Option<i64>
+    pub count: i32
+    /// The whole batch, header included.
+    priv raw: Vec<u8>
+}
+
+priv const LOG_OVERHEAD: u64 = 12
+priv const OLD_OVERHEAD: u64 = 14
+priv const MAGIC_AT: u64 = 16
+priv const CRC_AT: u64 = 17
+priv const ATTRIBUTES_AT: u64 = 21
+pub const OVERHEAD: u64 = 61
+
+/// Reads the batch at `at`. Nothing is left when the rest is only the start of a batch: a broker
+/// cuts what it returns at a number of bytes.
+pub fn next_batch(data: [u8], mut at: u64) -> Option<Batch> fails { Error } {
+    let left = data.len() - at
+    if left < LOG_OVERHEAD { return .None }
+    let size = std.bytes.load_u32_be(data, at + 8).to_i32()
+    if size < 14 { fail .Corrupt { what: "Record size $size is less than the minimum record overhead (14)" } }
+    if left < MAGIC_AT + 1 { return .None }
+    let magic = data[at + MAGIC_AT].to_i8()
+    if magic < 0 || magic > 2 { fail .Corrupt { what: "Invalid magic found in record: $magic" } }
+    let whole = size.to_u64() + LOG_OVERHEAD
+    if left < whole { return .None }
+    let raw = data[at..at + whole].to_vec()
+    at += whole
+    if magic < 2 { .Some(old_batch(move raw, magic)?) } else { .Some(batch(move raw)?) }
+}
+
+pub fn batches(data: [u8]) -> Vec<Batch> fails { Error } {
+    let found: Vec<Batch> = []
+    let at: u64 = 0
+    while next_batch(data, mut at)? is .Some(one) { found.push(one) }
+    found
+}
+
+priv fn i16_at(data: [u8], at: u64) -> i16 { std.bytes.load_u16_be(data, at).to_i16() }
+priv fn i32_at(data: [u8], at: u64) -> i32 { std.bytes.load_u32_be(data, at).to_i32() }
+priv fn i64_at(data: [u8], at: u64) -> i64 { std.bytes.load_u64_be(data, at).to_i64() }
+
+priv fn codec_of(attributes: i16) -> Codec fails { Error } {
+    let id = attributes & 7
+    match Codec.of(id) { .Some(codec) => codec, .None => fail .Invalid { what: "Unknown compression type id: $id" } }
+}
+
+priv fn stamp_of(attributes: i16) -> Stamp { if attributes & 8 != 0 { .LogAppendTime } else { .CreateTime } }
+
+priv fn batch(move raw: Vec<u8>) -> Batch fails { Error } {
+    let size = raw.len()
+    if size < OVERHEAD {
+        fail .Corrupt { what: "Record batch is corrupt (the size $size is smaller than the minimum allowed overhead 61)" }
+    }
+    let attributes = i16_at(raw, ATTRIBUTES_AT)
+    let base_offset = i64_at(raw, 0)
+    let base_timestamp = i64_at(raw, 27)
+    let horizon = attributes & 0x40 != 0
+    Batch {
+        magic: 2
+        base_offset
+        last_offset: base_offset + i32_at(raw, 23).to_i64()
+        leader_epoch: i32_at(raw, 12)
+        codec: codec_of(attributes)?
+        stamp: stamp_of(attributes)
+        base_timestamp: if horizon { -1 } else { base_timestamp }
+        max_timestamp: i64_at(raw, 35)
+        origin: Origin {
+            producer_id: i64_at(raw, 43)
+            epoch: i16_at(raw, 51)
+            sequence: i32_at(raw, 53)
+            transactional: attributes & 0x10 != 0
+        }
+        control: attributes & 0x20 != 0
+        delete_horizon: if horizon { .Some(base_timestamp) } else { .None }
+        count: i32_at(raw, 57)
+        raw: move raw
+    }
+}
+
+priv fn old_batch(move raw: Vec<u8>, magic: i8) -> Batch fails { Error } {
+    if magic == 1 && raw.len() < LOG_OVERHEAD + OLD_OVERHEAD + 8 {
+        fail .Corrupt { what: "Record is too small for its format" }
+    }
+    let attributes = raw[CRC_AT].to_i16()
+    let offset = i64_at(raw, 0)
+    let timestamp: i64 = if magic == 0 { -1 } else { i64_at(raw, 18) }
+    Batch {
+        magic
+        base_offset: offset
+        last_offset: offset
+        leader_epoch: -1
+        codec: codec_of(attributes)?
+        stamp: if magic == 0 { .None } else { stamp_of(attributes) }
+        base_timestamp: timestamp
+        max_timestamp: timestamp
+        origin: Origin {}
+        control: false
+        delete_horizon: .None
+        count: -1
+        raw: move raw
+    }
+}
+
+pub fn Batch.size(b: Batch) -> u64 { b.raw.len() }
+
+/// Compares the checksum with the bytes, which `check.crcs` turns off.
+pub fn Batch.verify(b: Batch) fails { Error } {
+    let old = b.magic < 2
+    let stored = std.bytes.load_u32_be(b.raw, if old { LOG_OVERHEAD } else { CRC_AT })
+    let computed = if old { std.hash.crc32(b.raw[MAGIC_AT..b.raw.len()]) } else { std.hash.crc32c(b.raw[ATTRIBUTES_AT..b.raw.len()]) }
+    if stored != computed { fail .Corrupt { what: "Record is corrupt (stored crc = $stored, computed crc = $computed)" } }
+}
+
+pub fn Batch.records(b: Batch) -> Vec<Record> fails { Error } {
+    if b.magic < 2 { return old_records(b)? }
+    if b.count < 0 { fail .Invalid { what: "Found invalid record count ${b.count} in magic v2 batch" } }
+    if b.count == 0 { return [] }
+    let source = kafka.wire.Reader.of(decompress(b.raw[OVERHEAD..b.raw.len()], b.codec, 2)?)
+    let found: Vec<Record> = []
+    let base = i64_at(b.raw, 27)
+    for _ in 0..b.count { found.push(read_record(mut source, b, base)?) }
+    if source.left() > 0 { fail .Invalid { what: "Incorrect declared batch size, records still remaining in file" } }
+    found
+}
+
+priv fn read_record(mut source: kafka.wire.Reader, b: Batch, base: i64) -> Record fails { Error } {
+    try { take_record(mut source, b, base)? } catch {
+        Error.Invalid { what } => fail Error.Invalid { what }
+        Error.Corrupt { what } => fail Error.Corrupt { what }
+        Error.Compressed { codec, why } => fail Error.Compressed { codec, why }
+        e => fail Error.Invalid { what: "Found invalid record structure: $e" }
+    }
+}
+
+priv fn take_record(mut source: kafka.wire.Reader, b: Batch, base: i64) -> Record fails { Error, kafka.wire.Error } {
+    let begin = source.position()
+    let size = source.varint()?
+    if size < 0 || size.to_u64() > source.left() {
+        fail Error.Invalid { what: "Invalid record size: expected $size bytes in record payload, but instead the buffer has only ${source.left()} remaining bytes." }
+    }
+    let start = source.position()
+    source.skip(1)?
+    let timestamp = base + source.varlong()?
+    let delta = source.varint()?
+    let key = opt_data(mut source)?
+    let value = opt_data(mut source)?
+    let headers: Vec<Header> = []
+    let many = source.varint()?
+    if many < 0 || many.to_u64() > source.left() { fail Error.Invalid { what: "Found invalid number of record headers $many" } }
+    for _ in 0..many {
+        let name = opt_data(mut source)?
+        let .Some(text) = name else { fail Error.Invalid { what: "Invalid negative header key size" } }
+        headers.push(Header { key: kafka.wire.text_of(text), value: opt_data(mut source)? })
+    }
+    let read = source.position() - start
+    if read != size.to_u64() {
+        fail Error.Invalid { what: "Invalid record size: expected to read $size bytes in record payload, but instead read $read" }
+    }
+    Record {
+        offset: b.base_offset + delta.to_i64()
+        timestamp: if b.stamp == .LogAppendTime { b.max_timestamp } else { timestamp }
+        sequence: if b.origin.sequence >= 0 { later_sequence(b.origin.sequence, delta) } else { -1 }
+        key, value, headers, size: source.position() - begin
+    }
+}
+
+priv fn opt_data(mut source: kafka.wire.Reader) -> Option<Vec<u8>> fails { kafka.wire.Error } {
+    let size = source.varint()?
+    if size < 0 { .None } else { .Some(source.raw(size.to_u64())?) }
+}
+
+/// Sequence numbers start again at 0 after the largest `i32`.
+pub fn later_sequence(from_sequence: i32, by: i32) -> i32 {
+    let sum = from_sequence.to_i64() + by.to_i64()
+    if sum > 0x7fff_ffff { (sum - 0x8000_0000).to_i32() } else { sum.to_i32() }
+}
+
+priv fn old_records(b: Batch) -> Vec<Record> fails { Error } {
+    let outer = old_record(b)?
+    if b.codec == .None { return [outer] }
+    if b.codec == .Zstd { fail .Invalid { what: "Invalid wrapper compressionType found in legacy deep record iterator ${b.magic}" } }
+    let .Some(value) = outer.value else {
+        fail .Invalid { what: "Found invalid compressed record set with null value (magic = ${b.magic})" }
+    }
+    let found: Vec<Record> = []
+    for inner in batches(decompress(value, b.codec, b.magic)?)? {
+        if inner.magic > 1 { fail .Invalid { what: "Invalid inner magic ${inner.magic}" } }
+        if inner.codec != .None { fail .Invalid { what: "Inner messages must not be compressed" } }
+        let record = old_record(inner)?
+        if inner.magic == 1 && b.stamp == .LogAppendTime { record.timestamp = b.max_timestamp }
+        found.push(move record)
+    }
+    let count = found.len()
+    if count == 0 { fail .Invalid { what: "Found invalid compressed record set with no inner records" } }
+    // Offsets inside a batch of format 1 count from its start, and the batch knows its last offset.
+    // An offset of 0 comes from versions of librdkafka that left it out.
+    if b.magic == 1 && b.last_offset != 0 {
+        let last = found[count - 1].offset
+        if b.last_offset < last {
+            fail .Invalid { what: "Found invalid wrapper offset in compressed v1 message set, wrapper offset '${b.last_offset}' is less than the last inner message offset '$last' and it is not zero." }
+        }
+        let base = b.last_offset - last
+        for record in mut found { record.offset += base }
+    }
+    found
+}
+
+priv fn old_record(b: Batch) -> Record fails { Error } {
+    let source = kafka.wire.Reader.of(b.raw.clone())
+    try {
+        source.skip(if b.magic == 0 { 18 } else { 26 })?
+        let key = source.opt_bytes(false, true, "key")?
+        let value = source.opt_bytes(false, true, "value")?
+        Record { offset: b.last_offset, timestamp: b.max_timestamp, sequence: -1, key, value, headers: [], size: b.raw.len() }
+    } catch {
+        e => fail Error.Invalid { what: "Found invalid record structure: $e" }
+    }
+}
+
+/// A batch that still takes records. Its size is an estimate until it is closed, as in Java, where
+/// it decides when a batch is full.
+pub struct Building {
+    priv body: kafka.wire.Writer
+    priv compression: Compression
+    priv ratio: f32
+    priv limit: u64
+    priv base_offset: i64
+    priv count: i32
+    priv base_timestamp: i64
+    priv max_timestamp: i64
+}
+
+/// `ratio` is how small the records are expected to become.
+pub fn Building.new(compression: Compression, limit: u64, ratio: f32, base_offset: i64) -> Building {
+    Building { body: kafka.wire.Writer.new(), compression, ratio, limit, base_offset, count: 0, base_timestamp: -1, max_timestamp: -1 }
+}
+
+pub fn Building.count(b: Building) -> i32 { b.count }
+
+pub fn Building.estimated_size(b: Building) -> u64 {
+    let size = b.body.len()
+    if b.compression.codec == .None { return OVERHEAD + size }
+    OVERHEAD + (size.to_f32() * b.ratio * 1.05).to_u64()
+}
+
+pub fn Building.is_full(b: Building) -> bool { b.count > 0 && b.limit <= b.estimated_size() }
+
+/// The first record always fits, so a record larger than the limit gets a batch of its own.
+pub fn Building.has_room(b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> bool {
+    if b.count == 0 { return true }
+    if b.is_full() { return false }
+    let body = body_size(b.count, timestamp - b.base_timestamp, key, value, headers)
+    b.limit >= b.estimated_size() + varint_size(body.to_i64()) + body
+}
+
+/// Adds a record and returns its place in the batch.
+pub fn Building.append(mut b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> i32 fails { Error } {
+    if timestamp < -1 { fail .Invalid { what: "Invalid negative timestamp $timestamp" } }
+    if b.count == 0 { b.base_timestamp = timestamp }
+    let place = b.count
+    let delta = timestamp - b.base_timestamp
+    b.body.varint(body_size(place, delta, key, value, headers).to_i32())
+    b.body.int8(0)
+    b.body.varlong(delta)
+    b.body.varint(place)
+    put_data(mut b.body, key)
+    put_data(mut b.body, value)
+    b.body.varint(headers.len().to_i32())
+    for header in headers {
+        b.body.varint(header.key.len().to_i32())
+        b.body.raw(std.bytes.of_str(header.key))
+        put_data(mut b.body, header.value)
+    }
+    b.count += 1
+    b.max_timestamp = std.num.max<i64>(b.max_timestamp, timestamp)
+    place
+}
+
+priv fn put_data(mut out: kafka.wire.Writer, data: Option<Vec<u8>>) {
+    if data is .Some(some) {
+        out.varint(some.len().to_i32())
+        out.raw(some)
+    } else { out.varint(-1) }
+}
+
+priv fn varint_size(x: i64) -> u64 {
+    let rest = (x << 1).to_u64() ^ (x >> 63).to_u64()
+    let size: u64 = 1
+    while rest >= 0x80 {
+        rest >>= 7
+        size += 1
+    }
+    size
+}
+
+priv fn data_size(data: Option<Vec<u8>>) -> u64 {
+    match data { .Some(some) => varint_size(some.len().to_i64()) + some.len(), .None => 1 }
+}
+
+priv fn body_size(place: i32, delta: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> u64 {
+    let size = 1 + varint_size(delta) + varint_size(place.to_i64()) + data_size(key) + data_size(value) + varint_size(headers.len().to_i64())
+    for header in headers { size += varint_size(header.key.len().to_i64()) + header.key.len() + data_size(header.value) }
+    size
+}
+
+/// The largest batch that one record can need.
+pub fn most_size(key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> u64 {
+    let size = OVERHEAD + 21 + data_size(key) + data_size(value) + varint_size(headers.len().to_i64())
+    for header in headers { size += varint_size(header.key.len().to_i64()) + header.key.len() + data_size(header.value) }
+    size
+}
+
+pub struct Closed {
+    pub bytes: Vec<u8>
+    /// Size of the records after compression against their size before it.
+    pub ratio: f32
+}
+
+pub fn Building.close(move b: Building, origin: Origin, stamp: Stamp, leader_epoch: i32) -> Closed {
+    let before = b.body.len()
+    let data = compress(b.body.bytes.view_of(), b.compression)
+    let attributes = b.compression.codec.id() | (if stamp == .LogAppendTime { 8i16 } else { 0i16 })
+    let out = kafka.wire.Writer.new()
+    out.int64(b.base_offset)
+    out.int32((OVERHEAD - LOG_OVERHEAD + data.len()).to_i32())
+    out.int32(leader_epoch)
+    out.int8(2)
+    out.int32(0)
+    out.int16(attributes)
+    out.int32(b.count - 1)
+    out.int64(b.base_timestamp)
+    out.int64(b.max_timestamp)
+    out.int64(-1)
+    out.int16(-1)
+    out.int32(-1)
+    out.int32(b.count)
+    out.raw(data)
+    let bytes = kafka.wire.Writer.into_vec(move out)
+    set_origin(mut bytes, origin)
+    Closed { bytes: move bytes, ratio: data.len().to_f32() / before.to_f32() }
+}
+
+/// Changes who wrote a closed batch, as a producer does when it had to start its sequence again.
+pub fn set_origin(mut bytes: Vec<u8>, origin: Origin) {
+    let flags = bytes[ATTRIBUTES_AT + 1] & 0xef
+    bytes[ATTRIBUTES_AT + 1] = if origin.transactional { flags | 0x10 } else { flags }
+    put(mut bytes, 43, origin.producer_id.to_u64(), 8)
+    put(mut bytes, 51, origin.epoch.to_u16().to_u64(), 2)
+    put(mut bytes, 53, origin.sequence.to_u32().to_u64(), 4)
+    let crc = std.hash.crc32c(bytes[ATTRIBUTES_AT..bytes.len()])
+    put(mut bytes, CRC_AT, crc.to_u64(), 4)
+}
+
+/// The mark that a broker writes into a partition when a transaction ends there.
+pub fn marker(producer_id: i64, epoch: i16, commit: bool, now: i64) -> Vec<u8> fails { Error } {
+    let b = Building.new(Compression { codec: .None }, 1000, 1.0, 0)
+    let key: Vec<u8> = [0, 0, 0, if commit { 1 } else { 0 }]
+    let _ = b.append(now, .Some(key), .Some([0, 0, 0, 0, 0, 0]), [])?
+    let bytes = Building.close(move b, Origin { producer_id, epoch, sequence: -1, transactional: true }, .CreateTime, 0).bytes
+    bytes[ATTRIBUTES_AT + 1] = bytes[ATTRIBUTES_AT + 1] | 0x20
+    set_origin(mut bytes, Origin { producer_id, epoch, sequence: -1, transactional: true })
+    bytes
+}
+
+/// Places a batch in a partition, which the checksum does not cover.
+pub fn set_place(mut bytes: Vec<u8>, base_offset: i64, leader_epoch: i32) {
+    put(mut bytes, 0, base_offset.to_u64(), 8)
+    put(mut bytes, 12, leader_epoch.to_u32().to_u64(), 4)
+}
+
+priv fn put(mut bytes: Vec<u8>, at: u64, value: u64, size: u64) {
+    for i in 0..size { bytes[at + i] = (value >> (8 * (size - 1 - i)) & 0xff).to_u8() }
+}

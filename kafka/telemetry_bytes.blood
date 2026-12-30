@@ -1,0 +1,152 @@
+/// Metrics as Java's telemetry writes them: OpenTelemetry's names, and its protobuf messages. Only the few
+/// messages and fields that Kafka uses are here.
+namespace kafka.telemetry
+
+pub struct Point {
+    pub name: str
+    pub tags: Vec<(str, str)>
+    pub value: kafka.metrics.Value
+    pub at_ns: u64
+    /// `None` for a gauge.
+    pub sum: Option<Sum>
+}
+
+@derive(Copy)
+pub struct Sum { pub since_ns: u64, pub is_delta: bool }
+
+fn name_of(n: kafka.metrics.Name) -> str {
+    let group = std.text.lower(n.group).replace("-", ".").replace(".metrics", "")
+    "org.apache.kafka.$group.${std.text.lower(n.name).replace("-", ".")}"
+}
+
+/// Without the client id, which brokers know already.
+fn tags_of(n: kafka.metrics.Name) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (key, value) in n.tags {
+        let clean = std.text.lower(key).replace("-", "_")
+        if clean != "client_id" { out.push((clean, value.clone())) }
+    }
+    out
+}
+
+fn is_sum(stat: kafka.metrics.Stat) -> bool {
+    match stat {
+        .Total | .Times | .Recent(.Count) => true
+        _ => false
+    }
+}
+
+fn is_wanted(wanted: Wanted, name: str) -> bool {
+    match wanted {
+        .Nothing => false
+        .All => true
+        .Prefixes(names) => names.any({ n => name.starts_with(n) })
+    }
+}
+
+fn nanos(ms: i64) -> u64 { (ms * 1_000_000).to_u64() }
+
+/// The metrics that a broker wants, with their values now. Notes what it tells, because a delta goes from there.
+fn collect(mut m: kafka.metrics.Metrics, wanted: Wanted, is_delta: bool, now: i64, wall_ms: i64) -> Vec<Point> {
+    m.count(now)
+    let offset = m.wall_offset
+    let windows = m.windows
+    let out: Vec<Point> = []
+    for sensor in mut m.sensors { for metric in mut sensor { collect_one(mut metric, windows, offset, wanted, is_delta, now, wall_ms, mut out) } }
+    for metric in mut m.guests { collect_one(mut metric, windows, offset, wanted, is_delta, now, wall_ms, mut out) }
+    out
+}
+
+fn collect_one(mut metric: kafka.metrics.Metric, windows: kafka.metrics.Windows, offset: i64, wanted: Wanted, is_delta: bool, now: i64, wall_ms: i64, mut out: Vec<Point>) {
+    // Java looks at the ones that nobody wants, too, and a look can begin or end a window.
+    let value = metric.value(windows, now)
+    let name = name_of(metric.name)
+    if metric.series.stat == .Text || !is_wanted(wanted, name) { return }
+    let point = Point { name, tags: tags_of(metric.name), value, at_ns: nanos(wall_ms), sum: .None }
+    if is_sum(metric.series.stat) && point.value is .Number(total) {
+        let since = metric.told.since ?? now
+        metric.told.since = .Some(since)
+        let since_ms = since + offset
+        if is_delta {
+            if metric.told.last is .Some((at, before)) {
+                since_ms = at
+                point.value = .Number(total - before)
+            }
+            metric.told.last = .Some((wall_ms, total))
+        }
+        point.sum = .Some(Sum { since_ns: nanos(since_ms), is_delta })
+    }
+    out.push(point)
+}
+
+const VARINT: u32 = 0
+const FIXED64: u32 = 1
+const BYTES: u32 = 2
+
+fn put_bytes(mut out: kafka.wire.Writer, field: u32, data: [u8]) {
+    out.unsigned_varint(field << 3 | BYTES)
+    out.unsigned_varint(data.len().to_u32())
+    out.raw(data)
+}
+
+fn put_fixed(mut out: kafka.wire.Writer, field: u32, bits: u64) {
+    out.unsigned_varint(field << 3 | FIXED64)
+    out.bytes.push_u64_le(bits)
+}
+
+fn put_message(mut out: kafka.wire.Writer, field: u32, move message: kafka.wire.Writer) { put_bytes(mut out, field, kafka.wire.Writer.into_vec(move message)) }
+
+fn put_label(mut out: kafka.wire.Writer, field: u32, key: str, value: str) {
+    let text = kafka.wire.Writer.new()
+    put_bytes(mut text, 1, std.bytes.of_str(value))
+    let pair = kafka.wire.Writer.new()
+    // An empty key is the default, which protobuf leaves out. An empty value is one of several kinds, and stays.
+    if !key.is_empty() { put_bytes(mut pair, 1, std.bytes.of_str(key)) }
+    put_message(mut pair, 2, move text)
+    put_message(mut out, field, move pair)
+}
+
+const DELTA: u32 = 1
+const CUMULATIVE: u32 = 2
+
+fn put_metric(mut out: kafka.wire.Writer, p: Point) {
+    let point = kafka.wire.Writer.new()
+    if p.sum is .Some(s) && s.since_ns != 0 { put_fixed(mut point, 2, s.since_ns) }
+    if p.at_ns != 0 { put_fixed(mut point, 3, p.at_ns) }
+    match p.value {
+        .Number(n) => put_fixed(mut point, 4, std.f64.to_bits(n))
+        .Whole(n) => put_fixed(mut point, 6, n.to_u64())
+        .Text(_) => {}
+    }
+    for (key, value) in p.tags { put_label(mut point, 7, key, value) }
+    let kind = kafka.wire.Writer.new()
+    put_message(mut kind, 1, move point)
+    if p.sum is .Some(s) {
+        kind.unsigned_varint(2 << 3 | VARINT)
+        kind.unsigned_varint(if s.is_delta { DELTA } else { CUMULATIVE })
+        // The sum only goes up.
+        kind.unsigned_varint(3 << 3 | VARINT)
+        kind.unsigned_varint(1)
+    }
+    let metric = kafka.wire.Writer.new()
+    put_bytes(mut metric, 1, std.bytes.of_str(p.name))
+    put_message(mut metric, if p.sum is .Some(_) { 7 } else { 5 }, move kind)
+    let scope = kafka.wire.Writer.new()
+    put_message(mut scope, 2, move metric)
+    put_message(mut out, 2, move scope)
+}
+
+/// One `MetricsData`. Java wraps every metric in resource metrics of its own.
+pub fn encode(labels: [(str, str)], points: [Point]) -> Vec<u8> {
+    let resource = kafka.wire.Writer.new()
+    for (key, value) in labels { put_label(mut resource, 1, key, value) }
+    let about = kafka.wire.Writer.into_vec(move resource)
+    let all = kafka.wire.Writer.new()
+    for p in points {
+        let one = kafka.wire.Writer.new()
+        put_bytes(mut one, 1, about)
+        put_metric(mut one, p)
+        put_message(mut all, 1, move one)
+    }
+    kafka.wire.Writer.into_vec(move all)
+}

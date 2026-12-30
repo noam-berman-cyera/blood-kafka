@@ -1,0 +1,207 @@
+/// The Kafka consumer: what Java's `KafkaConsumer` does. `provide { kafka.Consumer.Live(settings) }`
+/// starts it, and the functions below use it.
+namespace kafka
+
+/// One running consumer. One thread uses it; only `Consumer.wakeup` gives something for another one.
+pub service Consumer {
+    /// One call, or one step of it. The functions below use it, and run the callbacks that it asks for.
+    fn ask(move ask: kafka.consumer.Ask) -> kafka.consumer.Answer fails { Error };
+    /// The handle with which another thread can end a call that waits. That call fails with `Wakeup`.
+    fn wakeup() -> kafka.consumer.Wakeup;
+    fn options() -> kafka.consumer.Options;
+}
+
+/// Its own thread and connections. The end of the layer closes the consumer as `Consumer.close` does, but
+/// without the listener's callbacks, which are gone by then.
+///
+/// ```blood
+/// provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings) } {
+///     kafka.Consumer.subscribe(["orders"])?
+///     while true { for r in kafka.Consumer.poll<str, str>(100)?.records { .. } }
+/// }
+/// ```
+pub layer Consumer.Live(settings: Vec<(str, str)>): Consumer
+    needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { Error } {
+    let client: kafka.consumer.Client = kafka.consumer.Client.live(settings)?
+    defer kafka.consumer.Client.release(move client)
+    fn ask(move ask: kafka.consumer.Ask) -> kafka.consumer.Answer fails { Error } { client.ask(move ask)? }
+    fn wakeup() -> kafka.consumer.Wakeup { client.wakeup() }
+    fn options() -> kafka.consumer.Options { client.options.clone() }
+}
+
+/// The same consumer with a cluster in memory, for tests of programs that use Kafka.
+pub layer Consumer.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>): Consumer
+    needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { Error } {
+    let client: kafka.consumer.Client = kafka.consumer.Client.in_memory(settings, broker)?
+    defer kafka.consumer.Client.release(move client)
+    fn ask(move ask: kafka.consumer.Ask) -> kafka.consumer.Answer fails { Error } { client.ask(move ask)? }
+    fn wakeup() -> kafka.consumer.Wakeup { client.wakeup() }
+    fn options() -> kafka.consumer.Options { client.options.clone() }
+}
+
+/// Subscribes to topics by name. An empty list is `unsubscribe`.
+pub fn Consumer.subscribe(topics: [str]) needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let _ = kafka.consumer.run(.Subscribe { topics: topics.to_vec(), has_listener: kafka.consumer.Listener.is_there() })?
+}
+
+/// Subscribes to every topic whose whole name matches this `java.util.regex` pattern, now and later.
+pub fn Consumer.subscribe_matching(pattern: str) needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let _ = kafka.consumer.run(.SubscribePattern { pattern: kafka.consumer.Pattern.compile(pattern)?, has_listener: kafka.consumer.Listener.is_there() })?
+}
+
+/// Subscribes to every topic that matches this RE2/J pattern. The broker looks for them, so `group.protocol` has to be `consumer`.
+pub fn Consumer.subscribe_re2j(pattern: str) needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let _ = kafka.consumer.run(.SubscribeBrokerPattern { pattern: pattern.clone(), has_listener: kafka.consumer.Listener.is_there() })?
+}
+
+pub fn Consumer.unsubscribe() needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let _ = kafka.consumer.run(.Unsubscribe)?
+}
+
+/// Reads these partitions, without a group's help. An empty list is `unsubscribe`.
+pub fn Consumer.assign(partitions: [kafka.cluster.TopicPartition]) needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let _ = kafka.consumer.run(.Assign { partitions: partitions.to_vec() })?
+}
+
+/// The next records, or none when there are none in this time. `str`, `i64` and the other types of
+/// `kafka.Deserializer` can be a key or a value; `Option` of them where it can be missing.
+/// A record that cannot be read as these types fails the poll that reaches it with `RecordDeserialization`,
+/// and every poll after that until `seek` goes past it.
+pub fn Consumer.poll<K: Deserializer + std.Storable, V: Deserializer + std.Storable>(wait_ms: i64) -> kafka.consumer.Records<K, V>
+    needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    if wait_ms < 0 { fail Error { kind: .IllegalArgument, message: "Timeout must not be negative" } }
+    match move kafka.consumer.run(.Poll { wait_ms })? {
+        .Records { got } => kafka.consumer.decoded<K, V>(move got)?
+        _ => kafka.consumer.Records { records: [], next: [] }
+    }
+}
+
+/// Writes these offsets, or the positions of all partitions, as the group's own, and waits for it.
+/// `None` as the wait is `default.api.timeout.ms`, here and below.
+pub fn Consumer.commit_sync(offsets: Option<Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>>, wait_ms: Option<i64>)
+    needs { Consumer, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    kafka.consumer.commit(.Commit { offsets: offsets.clone(), wait_ms: kafka.consumer.wait_of(wait_ms)? })?
+}
+
+/// The same without a wait. What became of it goes to `Commits.ended` with the returned number, during a later call.
+pub fn Consumer.commit_async(offsets: Option<Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>>) -> u64 needs { Consumer } fails { Error } {
+    match move Consumer.ask(.CommitAsync { offsets: offsets.clone() })? { .Queued { id } => id, _ => 0 }
+}
+
+/// The offsets that the group committed. A partition without one is there with `None`.
+pub fn Consumer.committed(partitions: [kafka.cluster.TopicPartition], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, Option<kafka.consumer.OffsetAndMetadata>)> needs { Consumer } fails { Error } {
+    match move Consumer.ask(.Committed { partitions: partitions.to_vec(), wait_ms: kafka.consumer.wait_of(wait_ms)? })? { .Committed { offsets } => offsets, _ => [] }
+}
+
+/// The offset of the next record that `poll` gives from this partition.
+pub fn Consumer.position(tp: kafka.cluster.TopicPartition, wait_ms: Option<i64>) -> i64 needs { Consumer } fails { Error } {
+    match move Consumer.ask(.Position { tp: tp.clone(), wait_ms: kafka.consumer.wait_of(wait_ms)? })? { .Position { offset } => offset, _ => 0 }
+}
+
+pub fn Consumer.seek(tp: kafka.cluster.TopicPartition, offset: i64) needs { Consumer } fails { Error } {
+    if offset < 0 { fail Error { kind: .IllegalArgument, message: "seek offset must not be a negative number" } }
+    let _ = Consumer.ask(.Seek { tp: tp.clone(), offset, epoch: .None })?
+}
+
+/// The same with the leader epoch of the last record that was read, so that a log that was cut off since is noticed.
+pub fn Consumer.seek_to(tp: kafka.cluster.TopicPartition, to: kafka.consumer.OffsetAndMetadata) needs { Consumer } fails { Error } {
+    if to.offset < 0 { fail Error { kind: .IllegalArgument, message: "seek offset must not be a negative number" } }
+    let _ = Consumer.ask(.Seek { tp: tp.clone(), offset: to.offset, epoch: to.epoch })?
+}
+
+/// All assigned partitions when none are named, here and in `seek_to_end`.
+pub fn Consumer.seek_to_beginning(partitions: [kafka.cluster.TopicPartition]) needs { Consumer } fails { Error } {
+    let _ = Consumer.ask(.SeekTo { partitions: partitions.to_vec(), reset: .Earliest })?
+}
+
+pub fn Consumer.seek_to_end(partitions: [kafka.cluster.TopicPartition]) needs { Consumer } fails { Error } {
+    let _ = Consumer.ask(.SeekTo { partitions: partitions.to_vec(), reset: .Latest })?
+}
+
+pub fn Consumer.pause(partitions: [kafka.cluster.TopicPartition]) needs { Consumer } fails { Error } {
+    let _ = Consumer.ask(.Pause { partitions: partitions.to_vec(), paused: true })?
+}
+
+pub fn Consumer.resume(partitions: [kafka.cluster.TopicPartition]) needs { Consumer } fails { Error } {
+    let _ = Consumer.ask(.Pause { partitions: partitions.to_vec(), paused: false })?
+}
+
+/// What is assigned, subscribed to and paused now.
+pub fn Consumer.state() -> kafka.consumer.State needs { Consumer } fails { Error } {
+    match move Consumer.ask(.State)? { .State { state } => state, _ => kafka.consumer.State { assignment: [], subscription: [], paused: [] } }
+}
+
+pub fn Consumer.assignment() -> Vec<kafka.cluster.TopicPartition> needs { Consumer } fails { Error } { Consumer.state()?.assignment }
+
+pub fn Consumer.subscription() -> Vec<str> needs { Consumer } fails { Error } { Consumer.state()?.subscription }
+
+pub fn Consumer.paused() -> Vec<kafka.cluster.TopicPartition> needs { Consumer } fails { Error } { Consumer.state()?.paused }
+
+/// For each partition the first record that is not older than its time. Without one the partition is `None`.
+pub fn Consumer.offsets_for_times(times: [(kafka.cluster.TopicPartition, i64)], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, Option<kafka.consumer.OffsetAndTimestamp>)> needs { Consumer } fails { Error } {
+    for (tp, time) in times { if time < 0 { fail Error { kind: .IllegalArgument, message: "The target time for partition $tp is $time. The target time cannot be negative." } } }
+    let found = kafka.consumer.search(times, wait_ms)?
+    times.to_vec().map({ one => (one.0.clone(), if found.find_index({ f => f.0 == one.0 }) is .Some(i) { .Some(found[i].1.clone()) } else { .None }) })
+}
+
+pub fn Consumer.beginning_offsets(partitions: [kafka.cluster.TopicPartition], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, i64)> needs { Consumer } fails { Error } {
+    kafka.consumer.search(partitions.to_vec().map({ tp => (tp.clone(), kafka.consumer.EARLIEST) }), wait_ms)?.map({ f => (f.0.clone(), f.1.offset) })
+}
+
+/// With `read_committed` the end is where the first open transaction starts.
+pub fn Consumer.end_offsets(partitions: [kafka.cluster.TopicPartition], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, i64)> needs { Consumer } fails { Error } {
+    kafka.consumer.search(partitions.to_vec().map({ tp => (tp.clone(), kafka.consumer.LATEST) }), wait_ms)?.map({ f => (f.0.clone(), f.1.offset) })
+}
+
+/// How many records are left, if that is known without a question to the broker.
+pub fn Consumer.current_lag(tp: kafka.cluster.TopicPartition) -> Option<i64> needs { Consumer } fails { Error } {
+    match move Consumer.ask(.Lag { tp: tp.clone() })? { .Lag { records } => records, _ => .None }
+}
+
+pub fn Consumer.partitions_for(topic: str, wait_ms: Option<i64>) -> Vec<kafka.consumer.PartitionInfo> needs { Consumer } fails { Error } {
+    let topics: Vec<(str, Vec<kafka.consumer.PartitionInfo>)> = match move Consumer.ask(.Topics { name: .Some(topic.clone()), wait_ms: kafka.consumer.wait_of(wait_ms)? })? { .Topics { topics } => topics, _ => [] }
+    for (name, partitions) in topics { if name == topic { return partitions.clone() } }
+    []
+}
+
+pub fn Consumer.list_topics(wait_ms: Option<i64>) -> Vec<(str, Vec<kafka.consumer.PartitionInfo>)> needs { Consumer } fails { Error } {
+    match move Consumer.ask(.Topics { name: .None, wait_ms: kafka.consumer.wait_of(wait_ms)? })? { .Topics { topics } => topics, _ => [] }
+}
+
+/// What a transactional producer needs to commit this consumer's offsets.
+pub fn Consumer.group_metadata() -> kafka.consumer.GroupMetadata needs { Consumer } fails { Error } {
+    match move Consumer.ask(.Group)? { .Group { metadata } => metadata, _ => kafka.consumer.GroupMetadata { group_id: "" } }
+}
+
+/// Has the group share the partitions out again at the next poll. Does nothing with `group.protocol=consumer`.
+pub fn Consumer.enforce_rebalance(reason: str) needs { Consumer } fails { Error } {
+    let _ = Consumer.ask(.Rejoin { reason: reason.clone() })?
+}
+
+/// Every metric with its value now: the same names, groups and tags as in Java.
+pub fn Consumer.metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> needs { Consumer } {
+    match move Consumer.ask(.Metrics)? catch { _ => .Done } { .Metrics { all } => all, _ => [] }
+}
+
+/// Adds a metric of the program to those that the brokers can ask for. `stat` says what becomes of the values that `record_metric` brings.
+pub fn Consumer.register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat) needs { Consumer } {
+    let _ = Consumer.ask(.RegisterMetric { name: name.clone(), stat })? catch { _ => .Done }
+}
+
+pub fn Consumer.record_metric(name: kafka.metrics.Name, value: f64) needs { Consumer } { let _ = Consumer.ask(.RecordMetric { name: name.clone(), value })? catch { _ => .Done } }
+
+pub fn Consumer.unregister_metric(name: kafka.metrics.Name) needs { Consumer } { let _ = Consumer.ask(.UnregisterMetric { name: name.clone() })? catch { _ => .Done } }
+
+/// The id under which the brokers know the metrics of this consumer. `None` if no broker has given one in time.
+pub fn Consumer.client_instance_id(wait_ms: i64) -> Option<kafka.wire.Uuid> needs { Consumer } fails { Error } {
+    match move Consumer.ask(.InstanceId { wait_ms })? { .InstanceId { id } => id, _ => .None }
+}
+
+/// Commits (with `enable.auto.commit`), gives the partitions up, leaves the group and ends the connections,
+/// for at most this long; `None` is 30 seconds. `how` is `Default` where Java's `CloseOptions` has none.
+/// A second close does nothing; other calls fail from now on.
+pub fn Consumer.close(wait_ms: Option<i64>, how: kafka.consumer.Membership) needs { Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { Error } {
+    let wait = wait_ms ?? 30_000
+    if wait < 0 { fail Error { kind: .IllegalArgument, message: "The timeout cannot be negative." } }
+    let _ = kafka.consumer.run(.Close { wait_ms: wait, how })?
+}

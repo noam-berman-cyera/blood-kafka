@@ -1,0 +1,117 @@
+/// Requests on their way: each waits here until the connection to its node is there.
+namespace kafka.share
+
+enum Tag {
+    Coordinator
+    /// `counts` is false when nobody cares for the answer.
+    Heartbeat { counts: bool }
+    Share { node: i32, sent: Sent }
+}
+
+enum Body {
+    Coordinator
+    Heartbeat { request: kafka.messages.ShareGroupHeartbeatRequest }
+    Share { request: Request }
+}
+
+/// Without a node it goes to any broker.
+struct Letter { node: Option<kafka.cluster.Node>, tag: Tag, body: Body, since: i64 }
+
+enum Reply {
+    Answered { frame: Vec<u8>, api: kafka.wire.Api, version: i16, correlation: i32 }
+    Failed { error: kafka.Error }
+}
+
+struct Ending { tag: Tag, at: i64, how: Reply }
+
+struct Post { waiting: Vec<Letter> = [], failed: Vec<Ending> = [], facts: Vec<Fact> = [] }
+
+/// Sends what can go now. A request for a node that cannot be reached fails at once.
+fn Post.send(mut p: Post, mut c: kafka.cluster.Cluster<Tag>, o: Options, now: i64) {
+    let left: Vec<Letter> = []
+    for letter in std.mem.replace(mut p.waiting, []) {
+        let to = if letter.node.is_some() { letter.node.clone() } else { c.least_loaded(now).node }
+        let error: Option<kafka.Error> = .None
+        let is_sent = false
+        if to is .Some(node) {
+            if c.ready(node, now) {
+                is_sent = true
+                let sent = try { letter.put(mut c, node.id, o, now)? }
+                if sent is .Err(e) { error = .Some(e.clone()) }
+            } else if letter.node.is_some() {
+                let phase = c.phase(node.id)
+                if phase is .Some(.Refused) { error = .Some(c.refusal(node.id) ?? problem(.SaslAuthentication, "")) }
+                if phase is .Some(.Lost) { error = .Some(problem(.Disconnect, "")) }
+            }
+        }
+        if !is_sent && error.is_none() && now - letter.since >= o.request_timeout_ms { error = .Some(problem(.Timeout, "Failed to send request after ${o.request_timeout_ms} ms.")) }
+        if is_sent || error.is_some() { p.facts.push(.RequestLeft { waited_ms: now - letter.since }) }
+        if error is .Some(e) { p.failed.push(Ending { tag: letter.tag.clone(), at: now, how: .Failed { error: e.clone() } }) } else if !is_sent { left.push(letter.clone()) }
+    }
+    p.waiting = left
+}
+
+fn Letter.put(l: Letter, mut c: kafka.cluster.Cluster<Tag>, conn: i32, o: Options, now: i64) fails { kafka.Error } {
+    match l.body {
+        .Coordinator => {
+            let api = kafka.messages.FindCoordinatorRequest.API
+            let version = c.version(conn, api, "FIND_COORDINATOR", api.min, api.max) catch { e => fail lost_as(e) }
+            let q = kafka.messages.FindCoordinatorRequest {}
+            // From this version on a request can ask for several.
+            if version >= 4 { q.coordinator_keys = [o.group_id.clone()] } else { q.key = o.group_id.clone() }
+            dispatch(mut c, conn, q, version, l.tag, o, now)?
+        }
+        .Heartbeat { request } => {
+            let api = kafka.messages.ShareGroupHeartbeatRequest.API
+            let version = c.version(conn, api, "SHARE_GROUP_HEARTBEAT", api.min, api.max) catch { e => fail lost_as(e) }
+            dispatch(mut c, conn, request, version, l.tag, o, now)?
+        }
+        .Share { request: .Fetch { request } } => {
+            let api = kafka.messages.ShareFetchRequest.API
+            let version = c.version(conn, api, "SHARE_FETCH", api.min, api.max) catch { e => fail lost_as(e) }
+            if version < 2 && request.is_renew_ack { fail problem(.UnsupportedVersion, "The v1 ShareFetch does not support AcknowledgeType.RENEW") }
+            if version < 2 && request.share_acquire_mode != 0 { fail problem(.UnsupportedVersion, "The v1 ShareFetch only supports ShareAcquireMode.BATCH_OPTIMIZED") }
+            dispatch(mut c, conn, request, version, l.tag, o, now)?
+        }
+        .Share { request: .Acknowledge { request } } => {
+            let api = kafka.messages.ShareAcknowledgeRequest.API
+            let version = c.version(conn, api, "SHARE_ACKNOWLEDGE", api.min, api.max) catch { e => fail lost_as(e) }
+            if version < 2 && request.is_renew_ack { fail problem(.UnsupportedVersion, "The v1 ShareAcknowledge does not support AcknowledgeType.RENEW") }
+            dispatch(mut c, conn, request, version, l.tag, o, now)?
+        }
+    }
+}
+
+fn dispatch<Q: kafka.wire.Request + kafka.wire.Message>(mut c: kafka.cluster.Cluster<Tag>, conn: i32, q: Q, version: i16, tag: Tag, o: Options, now: i64) fails { kafka.Error } {
+    c.send(conn, q, kafka.cluster.Sending { version, timeout_ms: o.request_timeout_ms }, tag.clone(), now) catch { e => fail lost_as(e) }
+}
+
+fn lost_as(e: kafka.net.Error) -> kafka.Error {
+    match e {
+        .UnsupportedVersion { why } => problem(.UnsupportedVersion, why)
+        .Disconnected { .. } => problem(.Disconnect, "")
+        .TimedOut { waited_ms } => problem(.Timeout, "No answer in $waited_ms ms.")
+        .Protocol { why } => problem(.Schema, why)
+    }
+}
+
+/// Everything that ended since the last call.
+fn Post.take(mut p: Post, mut c: kafka.cluster.Cluster<Tag>) -> Vec<Ending> {
+    let all = std.mem.replace(mut p.failed, [])
+    for done in c.take_done() {
+        let how: Reply = match done.outcome {
+            .Answered { frame } => .Answered { frame: frame.clone(), api: done.api, version: done.version, correlation: done.correlation }
+            .Sent => continue
+            .Lost { refused, .. } => .Failed { error: refused.clone() ?? problem(.Disconnect, "") }
+        }
+        all.push(Ending { tag: done.tag.clone(), at: done.done_at, how })
+    }
+    all
+}
+
+fn read<R: kafka.wire.Message>(move how: Reply) -> R fails { kafka.Error } {
+    match move how {
+        .Answered { frame, api, version, correlation } => kafka.net.decode<R>(move frame, api, version, correlation) catch { _ => fail problem(.Schema, "The answer cannot be read") }
+        .Failed { error } => fail error
+    }
+}

@@ -1,0 +1,143 @@
+/// The group as the assignors see it: numbers in place of names, in the order of the names.
+namespace kafka.assign
+
+/// A partition of a topic of the group. Compares as its topic's name and its number do.
+@derive(Copy, Eq, Ord, Hash)
+struct At { topic: u64, partition: i32 }
+
+struct Group {
+    /// The ids of the members, sorted; a member is its place here.
+    ids: Vec<str>
+    /// Where each member was in the input.
+    input: Vec<u64>
+    instances: Vec<Option<str>>
+    /// The members in the order of Java's map of subscriptions.
+    walk: Vec<u64>
+    /// Every topic that a member wants, sorted; a topic is its place here.
+    topics: Vec<str>
+    numbers: std.Map<str, u64>
+    /// The partitions of each topic, sorted; none if there is no metadata for it.
+    partitions: Vec<Vec<i32>>
+    /// The topics that have partitions, in the order of Java's map of them.
+    known: Vec<u64>
+    /// The topics of each member as it listed them.
+    wants: Vec<Vec<u64>>
+    racks: Vec<Option<u32>>
+    /// The racks where each partition has replicas; empty if no member has a rack.
+    replicas: std.Map<At, Vec<u32>>
+}
+
+priv fn group_of(topics: [kafka.partition.Topic], members: [Member]) -> Group {
+    let sorted = [i for i in 0..members.len()]
+    sorted.sort_by { a, b => compare(members[a].id, members[b].id) }
+    let number_of: Vec<u64> = Vec.filled(members.len(), 0)
+    for n in 0..sorted.len() { number_of[sorted[n]] = n }
+
+    let subscriptions = walk<u64>()
+    for i in 0..members.len() { subscriptions.put(number_of[i], hash_of(members[i].id)) }
+    let order = subscriptions.order()
+
+    let wanted = walk<str>()
+    for m in order {
+        for topic in members[sorted[m]].subscription.topics { wanted.put(topic.clone(), hash_of(topic)) }
+    }
+    let names = wanted.order_by({ a, b => compare(a, b) == .Less })
+    let by_name = names.clone()
+    by_name.sort_by { a, b => compare(a, b) }
+    let numbers: std.Map<str, u64> = std.Map.new()
+    for n in 0..by_name.len() { numbers.insert(by_name[n].clone(), n) }
+
+    let racks: std.Map<str, u32> = std.Map.new()
+    let rack_of: Vec<Option<u32>> = []
+    for i in sorted {
+        let rack = members[i].subscription.rack ?? ""
+        rack_of.push(if rack.is_empty() { .None } else { .Some(number_for(mut racks, rack)) })
+    }
+
+    let partitions: Vec<Vec<i32>> = Vec.filled(by_name.len(), [])
+    let replicas: std.Map<At, Vec<u32>> = std.Map.new()
+    let with_racks = !racks.is_empty()
+    for topic in topics {
+        let .Some(t) = numbers.get_cloned(topic.name) else { continue }
+        partitions[t] = [p.id for p in topic.partitions]
+        partitions[t].sort()
+        if !with_racks { continue }
+        for p in topic.partitions {
+            let here: Vec<u32> = []
+            for node in p.replicas {
+                let .Some(rack) = node.rack else { continue }
+                let r = number_for(mut racks, rack)
+                if !here.contains(r) { here.push(r) }
+            }
+            replicas.insert(At { topic: t, partition: p.id }, move here)
+        }
+    }
+    let known = walk<u64>()
+    for name in names {
+        let t = numbers.get_cloned(name) ?? 0
+        if !partitions[t].is_empty() { known.put(t, hash_of(name)) }
+    }
+    Group {
+        ids: [members[i].id.clone() for i in sorted]
+        instances: [members[i].subscription.instance.clone() for i in sorted]
+        walk: order
+        wants: [[numbers.get_cloned(topic) ?? 0 for topic in members[i].subscription.topics] for i in sorted]
+        input: sorted
+        topics: by_name
+        numbers
+        partitions
+        known: known.order()
+        racks: rack_of
+        replicas
+    }
+}
+
+priv fn number_for(mut numbers: std.Map<str, u32>, name: str) -> u32 {
+    if numbers.get_cloned(name) is .Some(n) { return n }
+    let n = numbers.len().to_u32()
+    numbers.insert(name.clone(), n)
+    n
+}
+
+/// The order in which another of Java's maps walks the members that it got in this order.
+fn Group.walk_again(g: Group, members: [u64], move into: Walk<u64>) -> Vec<u64> {
+    for m in members { into.put(m, hash_of(g.ids[m])) }
+    into.order()
+}
+
+/// Whether racks can make a difference: a member shares one with a partition, and not all
+/// partitions are in the same racks.
+fn Group.racks_matter(g: Group, members: [u64], partitions: [At]) -> bool {
+    let all: std.Set<u32> = std.Set.new()
+    for at in partitions {
+        if g.replicas.get_view(at) is .Some(here) { for rack in here { let _ = all.insert(rack) } }
+    }
+    let shared = false
+    for m in members { if g.racks[m] is .Some(rack) && all.contains(rack) { shared = true } }
+    if !shared { return false }
+    for at in partitions { if g.replicas_of(at) != all.len() { return true } }
+    false
+}
+
+priv fn Group.replicas_of(g: Group, at: At) -> u64 {
+    if g.replicas.get_view(at) is .Some(here) { here.len() } else { 0 }
+}
+
+/// Whether the partition has a replica in the member's rack; true for a member without one.
+fn Group.near(g: Group, member: u64, at: At) -> bool {
+    let .Some(rack) = g.racks[member] else { return true }
+    if g.replicas.get_view(at) is .Some(here) { here.contains(rack) } else { false }
+}
+
+/// The answer for each member, in the order of the map that Java's assignors return.
+fn Group.answer(g: Group, order: [u64], held: Vec<Vec<At>>) -> Vec<Assigned> {
+    [
+        Assigned {
+            member: g.ids[m].clone()
+            assignment: Assignment { partitions: [TopicPartition { topic: g.topics[at.topic].clone(), partition: at.partition } for at in held[m]] }
+        } for m in g.walk_again(order, walk())
+    ]
+}
+
+/// Removes the first one, like Java's `List.remove`.
+priv fn drop_first(mut list: Vec<At>, at: At) { let _ = try { list.remove(list.index_of(at)?)? } }

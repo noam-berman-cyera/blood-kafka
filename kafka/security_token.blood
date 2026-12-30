@@ -1,0 +1,296 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// JSON web tokens: what a client checks in one, and the token without a signature for development.
+namespace kafka.security
+
+/// A claim as Java's client sees it: an object is empty text, and what is in a list is text.
+@derive(Eq)
+enum Claim { Text { text: str }, Number { text: str }, Texts { all: Vec<str> } }
+
+priv fn wrong_token(why: str) -> kafka.Error { kafka.Error { kind: .JwtValidator, message: why.clone() } }
+
+/// The text that a JSON value has where a text is expected.
+priv fn as_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => java_number(n.text),
+        .Str(s) => s.clone(),
+        .List | .Object => "",
+    }
+}
+
+/// A whole number stays as written. Another is written as Java writes a double.
+priv fn java_number(text: str) -> str {
+    if is_whole(text) { text.clone() } else { java_double(std.num.parse_f64(text) ?? 0.0) }
+}
+
+priv fn is_whole(number: str) -> bool { !number.contains(".") && !number.contains("e") && !number.contains("E") }
+
+/// The first JSON value in `text`. What follows it is not looked at, as in Java.
+priv fn json_value(text: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let first = std.json.Cursor.new(text).raw()?
+    std.json.decode_value_bytes(first, std.json.MAX_VALUE_DEPTH)?
+}
+
+/// The members of a part of a token. Of two with one name the last counts.
+priv fn claims_of(part: str) -> Map<str, Claim> fails { kafka.Error } {
+    let bytes = url_decode(part) ?? fail wrong_token("malformed Base64 URL encoded value")
+    let claims: Map<str, Claim> = Map.new()
+    let value = json_value(bytes) catch { _ => if is_blank(bytes) { return claims } else { fail wrong_token("malformed JSON") } }
+    let .Object { keys, values } = value else { return claims }
+    for i in 0..keys.len() {
+        claims.insert(keys[i].clone(), match values[i] {
+            .List(items) => .Texts([as_text(items[j]) for j in 0..items.len()]),
+            .Number(n) => .Number(java_number(n.text)),
+            other => .Text(as_text(other)),
+        })
+    }
+    claims
+}
+
+priv fn is_blank(bytes: [u8]) -> bool {
+    for b in bytes { if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return false } }
+    true
+}
+
+/// Java takes padding, right or none, and does not look at the bits that are left over.
+priv fn url_decode(part: str) -> Option<Vec<u8>> {
+    let end = part.len()
+    while end > 0 && part.byte(end - 1) == '=' { end -= 1 }
+    let padding = part.len() - end
+    if end % 4 == 1 || padding > 0 && (padding > 2 || part.len() % 4 != 0) { return .None }
+    (try std.enc.base64_decode_vec_with(part[..end], .UrlNoPad, .Lenient)).ok()
+}
+
+const THREE_PARTS: str = "Malformed JWT provided; expected three sections (header, payload, and signature)"
+
+/// The parts of a token between its dots.
+priv fn parts_of(token: str) -> Vec<str> fails { kafka.Error } {
+    let parts: Vec<str> = [part.trim() for part in token.trim().split(".")]
+    while parts.len() > 0 && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() { fail wrong_token(THREE_PARTS) }
+    parts
+}
+
+priv fn checked_text(name: str, value: str) -> str fails { kafka.Error } {
+    if value.is_empty() { fail wrong_token("$name value must be non-empty") }
+    let text = value.trim()
+    if text.is_empty() { fail wrong_token("$name value must not contain only whitespace") }
+    text
+}
+
+/// Seconds as Java's `longValue()` gives them, times 1000, with the overflow that Java lets pass.
+priv fn claim_ms(claims: Map<str, Claim>, name: str) -> Option<i64> fails { kafka.Error } {
+    match claims.lookup(name) {
+        .None => .None,
+        .Some(.Number(text)) => {
+            if !is_whole(text) { return .Some(saturated(std.num.parse_f64(text) ?? 0.0).wrapping_mul(1000)) }
+            let n: i64 = 0
+            let digits: [u8] = text
+            for d in digits { if d != '-' { n = n.wrapping_mul(10).wrapping_add((d - '0').to_i64()) } }
+            .Some((if text.starts_with("-") { 0i64.wrapping_sub(n) } else { n }).wrapping_mul(1000))
+        },
+        // Java throws a ClassCastException.
+        .Some(_) => fail wrong_token("$name value must be a number"),
+    }
+}
+
+priv fn saturated(x: f64) -> i64 {
+    if x >= 9223372036854775807.0 { return 9223372036854775807 }
+    if x <= -9223372036854775808.0 { return -9223372036854775807 - 1 }
+    x.to_i64()
+}
+
+/// Reads a token that was given to this client, and checks what a client can: the broker checks the
+/// signature. `scope_claim` and `sub_claim` are the names of these claims.
+pub fn read_token(token: str, scope_claim: str, sub_claim: str) -> Token fails { kafka.Error } {
+    let scope_name = checked_text(scope_claim, scope_claim)?
+    let sub_name = checked_text(sub_claim, sub_claim)?
+    let parts = parts_of(token)?
+    let claims = claims_of(parts[1]) catch { e => fail wrong_token("Could not validate the access token: ${e.message}") }
+    let scope: Vec<str> = []
+    let given: Vec<str> = match claims.lookup(scope_name) {
+        .Some(.Text(text)) => [text],
+        .Some(.Texts(all)) => all,
+        _ => [],
+    }
+    for one in given {
+        let text = checked_text(scope_name, one)?
+        if scope.contains(text) { fail wrong_token("$scope_name value must not contain duplicates - $text already present") }
+        scope.push(text)
+    }
+    let expires_ms = claim_ms(claims, "exp")? ?? fail wrong_token("exp value must be non-null")
+    let starts_ms = claim_ms(claims, "iat")?
+    if expires_ms < 0 { fail wrong_token("exp value must be non-negative; value given was \"$expires_ms\"") }
+    let principal = match claims.lookup(sub_name) {
+        .None => fail wrong_token("$sub_name value must be non-null"),
+        .Some(.Text(text)) => checked_text(sub_name, text)?,
+        // Java throws a ClassCastException.
+        .Some(_) => fail wrong_token("$sub_name value must be a text"),
+    }
+    if starts_ms is .Some(ms) && ms < 0 { fail wrong_token("iat value must be null or non-negative; value given was \"$ms\"") }
+    Token { value: token.clone(), principal, scope, expires_ms, starts_ms }
+}
+
+/// Text of a file that must hold a token whose first two parts are JSON.
+priv fn check_token_file(contents: str) -> str fails { kafka.Error } {
+    let text = contents.trim()
+    let parts = parts_of(text)?
+    let _ = claims_of(parts[0])?
+    let _ = claims_of(parts[1])?
+    text
+}
+
+/// `x` as Java's `Double.toString` writes it.
+priv fn java_double(x: f64) -> str {
+    if x == 0.0 { return if std.f64.to_bits(x) == 0 { "0.0" } else { "-0.0" } }
+    if x != x { return "NaN" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let size = if x < 0.0 { -x } else { x }
+    if size > 1.7976931348623157e308 { return "${sign}Infinity" }
+    let (digits, exponent) = shortest(size)
+    let out = sign
+    if exponent >= -3 && exponent < 7 {
+        if exponent < 0 {
+            out.push("0.")
+            for _ in 0..(-exponent - 1) { out.push("0") }
+            out.push(digits)
+            return out
+        }
+        let whole = (exponent + 1).to_u64()
+        while digits.len() < whole + 1 { digits.push("0") }
+        out.push("${digits[..whole]}.${digits[whole..]}")
+        return out
+    }
+    let rest = if digits.len() > 1 { digits[1..] } else { "0" }
+    out.push("${digits[..1]}.${rest}E$exponent")
+    out
+}
+
+/// The fewest digits that are `x` and no other number, and the power of ten of the first.
+priv fn shortest(x: f64) -> (str, i64) {
+    let text = ""
+    text.push_f64_shortest(x)
+    let end = text.find("e") ?? text.len()
+    let mantissa = text[..end].clone()
+    let power = if end < text.len() { text[end + 1..].clone() } else { "0" }
+    let exponent = std.num.parse_i64(power.replace("+", "")) ?? 0
+    let point = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits.byte(zeros) == '0' { zeros += 1 }
+    let last = digits.len()
+    while last > zeros + 1 && digits.byte(last - 1) == '0' { last -= 1 }
+    (digits[zeros..last].clone(), exponent + point.to_i64() - 1 - zeros.to_i64())
+}
+
+const UNSECURED: str = "unsecuredLogin"
+
+priv fn unsecured_error(why: str) -> kafka.Error { kafka.Error { kind: .OAuthBearerConfig, message: why.clone() } }
+
+/// Java escapes the quotes first and then every backslash, so a text with a quote is no JSON.
+priv fn unsecured_text(s: str) -> str { "\"${s.replace("\"", "\\\"").replace("\\", "\\\\")}\"" }
+
+/// The first character of `value` is the mark between the items. Java adds one empty item when it sees
+/// an empty one anywhere, and makes no JSON at all when there are only empty ones.
+priv fn list_json(value: str) -> str fails { kafka.Error } {
+    let first = if value.is_empty() { 0 } else { std.text.decode_char(value, 0).len }
+    if value.len() <= first { return "[]" }
+    let mark = value[..first].clone()
+    let text = value[first..].clone()
+    let items: Vec<str> = text.split(mark)
+    while items.len() > 0 && items[items.len() - 1].is_empty() { items.truncate(items.len() - 1) }
+    if items.is_empty() { fail kafka.Error { kind: .IllegalArgument, message: "Illegal JSON array: ,\"\"]" } }
+    let parts: Vec<str> = [unsecured_text(item) for item in items]
+    if text.starts_with(mark) || text.ends_with(mark) || text.contains("$mark$mark") { parts.push("\"\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn blank_or(value: Option<str>, otherwise: str) -> str {
+    let text = (value ?? "").trim()
+    if text.is_empty() { otherwise.clone() } else { text }
+}
+
+/// The token without a signature that Java makes when no login callback handler is set. It is for
+/// development only. None when the login module has no options.
+pub fn unsecured_token(options: Map<str, str>, now_ms: i64) -> Option<Token> fails { kafka.Error } {
+    if options.is_empty() { return .None }
+    let only_extensions = true
+    for name in options.keys_view() { only_extensions = only_extensions && name.starts_with("${UNSECURED}Extension_") }
+    if only_extensions { fail unsecured_error("Extensions provided in login context without a token") }
+    let sub = blank_or(options.lookup("${UNSECURED}PrincipalClaimName"), "sub")
+    let scope = blank_or(options.lookup("${UNSECURED}ScopeClaimName"), "scope")
+    let lifetime = options.lookup("${UNSECURED}LifetimeSeconds") ?? "3600"
+    let seconds = std.num.parse_i64(lifetime) catch { _ => fail unsecured_error("For input string: \"$lifetime\"") }
+    let now = now_ms.to_f64() / 1000.0
+    let json = "{\"exp\":${java_double(now + seconds.to_f64())},\"iat\":${java_double(now)}"
+    for name in options.keys_view() {
+        let value = options.lookup(name) ?? ""
+        for kind in ["String", "Number", "List"] {
+            let prefix = "$UNSECURED${kind}Claim_"
+            if !name.starts_with(prefix) || name.len() == prefix.len() { continue }
+            let claim = name[prefix.len()..]
+            if claim == "iat" || claim == "exp" { fail unsecured_error("Cannot explicitly set the '$claim' claim") }
+            let text = match kind {
+                "String" => unsecured_text(value),
+                "List" => list_json(value)?,
+                _ => java_double(std.num.parse_f64(value.trim()) catch { _ => fail unsecured_error("For input string: \"$value\"") }),
+            }
+            json.push(",${unsecured_text(claim)}:$text")
+        }
+    }
+    json.push("}")
+    let token = "${url_text("{\"alg\":\"none\"}")}.${url_text(json)}."
+    .Some(read_unsecured(token, json, sub, scope)?)
+}
+
+priv fn url_text(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn rounded_ms(claims: Map<str, Claim>, name: str) -> Option<i64> {
+    match claims.lookup(name) {
+        .Some(.Number(text)) => .Some(saturated(std.f64.floor((std.num.parse_f64(text) ?? 0.0) * 1000.0 + 0.5))),
+        _ => .None,
+    }
+}
+
+priv fn read_unsecured(token: str, json: str, sub: str, scope_name: str) -> Token fails { kafka.Error } {
+    let claims = claims_of(url_text(json)) catch { e => fail unsecured_error(e.message) }
+    let scope: Vec<str> = []
+    let given: Vec<str> = match claims.lookup(scope_name) {
+        .Some(.Text(text)) => [text],
+        .Some(.Texts(all)) => all,
+        .Some(.Number(text)) => fail unsecured_error("The '$scope_name' claim was not of type List: ${number_class(text)}"),
+        .None => [],
+    }
+    for one in given { if !one.trim().is_empty() && !scope.contains(one.trim()) { scope.push(one.trim()) } }
+    let principal = match claims.lookup(sub) {
+        .None => "",
+        .Some(.Text(text)) => text,
+        .Some(.Number(text)) => fail unsecured_error("The '$sub' claim was not of type String: ${number_class(text)}"),
+        .Some(.Texts) => fail unsecured_error("The '$sub' claim was not of type String: ArrayList"),
+    }
+    if principal.trim().is_empty() { fail unsecured_error("No principal name in JWT claim: $sub") }
+    Token {
+        value: token.clone()
+        principal
+        scope
+        expires_ms: rounded_ms(claims, "exp") ?? 0
+        starts_ms: rounded_ms(claims, "iat")
+    }
+}
+
+priv fn number_class(text: str) -> str {
+    if !is_whole(text) { return "Double" }
+    let n = std.num.parse_i64(text) catch { _ => return "BigInteger" }
+    if n > 2147483647 || n < -2147483648 { "Long" } else { "Integer" }
+}
+
+/// The extensions that the options of a login module name, those that start with `prefix`.
+priv fn extensions_of(options: Map<str, str>, prefix: str) -> Vec<(str, str)> fails { kafka.Error } {
+    let all: Vec<(str, str)> = []
+    for name in options.keys_view() {
+        if name.starts_with(prefix) { all.push((name[prefix.len()..].clone(), options.lookup(name) ?? "")) }
+    }
+    if extension_fault(all) is .Some(why) { fail config_error(why) }
+    all
+}

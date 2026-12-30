@@ -1,0 +1,12 @@
+/// The order of a Java hash map for code outside the assignors.
+namespace kafka.assign
+
+/// The keys, each with its Java hash, as a `java.util.HashMap` gives them back that got them one after the other.
+pub fn in_hash_order<K: std.Eq + std.Hash + std.Clone + std.Storable>(keys: [(K, u32)]) -> Vec<K> {
+    let w = walk<K>()
+    for (key, hash) in keys { w.put(key.clone(), hash) }
+    w.order_by { _, _ => true }
+}
+
+/// Java's `String.hashCode`.
+pub fn text_hash(text: str) -> u32 { hash_of(text) }

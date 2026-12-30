@@ -1,0 +1,203 @@
+/// Which partition of a topic a record goes to: by the hash of its key, in turn, or to one
+/// partition until enough bytes went there.
+/// The hash and the choice are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+namespace kafka.partition
+
+pub struct Node {
+    pub id: i32
+    pub rack: Option<str> = .None
+    /// A replica is offline when its broker is not among the live ones; its rack is then not known.
+    pub online: bool = true
+}
+
+pub struct Partition {
+    pub id: i32
+    pub leader: Option<Node> = .None
+    pub replicas: Vec<Node> = []
+}
+
+/// What a client knows about a topic from the metadata.
+pub struct Topic { pub name: str, pub partitions: Vec<Partition> = [] }
+
+/// The 32-bit murmur2 hash that every Kafka client uses for keys.
+@overflow(wrap)
+pub fn murmur2(data: [u8]) -> i32 {
+    let m: u32 = 0x5bd1e995
+    let hash = 0x9747b28cu32 ^ data.len().to_u32()
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        let k = std.bytes.load_u32_le(data, at) * m
+        hash = (hash * m) ^ ((k ^ (k >> 24)) * m)
+        at += 4
+    }
+    if at < data.len() {
+        for i in 0..data.len() - at { hash ^= data[at + i].to_u32() << (8 * i.to_u32()) }
+        hash *= m
+    }
+    hash = (hash ^ (hash >> 13)) * m
+    (hash ^ (hash >> 15)).to_i32()
+}
+
+/// Drops the sign bit, so this is not the absolute value.
+pub fn to_positive(n: i32) -> i32 { n & 0x7fff_ffff }
+
+pub fn for_key(key: [u8], partitions: u64) -> i32 { (to_positive(murmur2(key)).to_u64() % partitions).to_i32() }
+
+/// The partition of a record as `KafkaProducer` decides it without a partitioner of the user:
+/// the one it names, or that of its key. `.None` leaves the choice to `Sticky`.
+pub fn for_record(named: Option<i32>, key: Option<Vec<u8>>, ignore_keys: bool, topic: Topic) -> Option<i32> {
+    if named is .Some(_) { return named }
+    if ignore_keys { return .None }
+    let .Some(bytes) = key else { return .None }
+    .Some(for_key(bytes, topic.partitions.len()))
+}
+
+/// Java's `RoundRobinPartitioner`: the partitions that have a leader, one after the other.
+pub struct RoundRobin { priv next: std.Map<str, i32> }
+
+pub fn RoundRobin.new() -> RoundRobin { RoundRobin { next: std.Map.new() } }
+
+@overflow(wrap)
+pub fn RoundRobin.choose(mut r: RoundRobin, topic: Topic) -> i32 {
+    let turn = r.next.get_cloned(topic.name) ?? 0
+    r.next.insert(topic.name.clone(), turn + 1)
+    pick(topic, to_positive(turn), { _ => true }) ?? (to_positive(turn).to_u64() % topic.partitions.len()).to_i32()
+}
+
+/// The partition that `number` falls on among those with a leader that `takes` accepts.
+priv fn pick(topic: Topic, number: i32, takes: Node -> bool) -> Option<i32> {
+    let open: Vec<i32> = []
+    for p in topic.partitions {
+        if p.leader is .Some(leader) && takes(leader) { open.push(p.id) }
+    }
+    if open.is_empty() { .None } else { .Some(open[number.to_u64() % open.len()]) }
+}
+
+/// The records of one partition that wait to be sent.
+pub struct Queue {
+    pub partition: i32
+    pub leader: Option<Node>
+    pub batches: i32
+    /// How long the leader has had records ready for it that it did not take:
+    /// the time of the last batch that was ready for it, less the time of the last one sent to it.
+    pub leader_silent_ms: i64 = 0
+}
+
+/// Running totals of weights: a number below the last total falls on the first partition whose total is above it.
+priv struct Weights { priv totals: Vec<i32>, priv partitions: Vec<i32> }
+
+@overflow(wrap)
+priv fn weights_of(waiting: [Waiting]) -> Weights {
+    let most: i32 = 0
+    for w in waiting { most = std.num.max<i32>(most, w.batches) }
+    let totals: Vec<i32> = []
+    let sum: i32 = 0
+    for w in waiting {
+        sum += most + 1 - w.batches
+        totals.push(sum)
+    }
+    Weights { totals, partitions: [w.partition for w in waiting] }
+}
+
+priv fn Weights.at(w: Weights, number: i32) -> i32 {
+    let below = number % w.totals[w.totals.len() - 1]
+    w.partitions[w.totals.find_index({ total => total > below }) ?? w.totals.len() - 1]
+}
+
+priv struct Waiting { priv partition: i32, priv batches: i32, priv rack: Option<str> }
+
+/// The partition in use, and which choice it was: the same partition can be chosen twice in a row.
+@derive(Copy, Eq, Show)
+pub struct Chosen { pub partition: i32, priv turn: u64 }
+
+/// Java's `BuiltInPartitioner`, for the records of one topic without a key: they stay on one
+/// partition until about a batch of bytes went there. The next one is chosen at random, and less
+/// likely the more batches wait for it.
+pub struct Sticky {
+    priv batch_size: i32
+    /// Prefer partitions whose leader is in this rack.
+    priv rack: Option<str>
+    priv everywhere: Option<Weights>
+    priv in_rack: Option<Weights>
+    priv chosen: Option<Chosen>
+    priv bytes: i32
+    priv turn: u64
+}
+
+/// `rack` is `client.rack` with `partitioner.rack.aware`, and `.None` without.
+pub fn Sticky.new(batch_size: i32, move rack: Option<str>) -> Sticky fails { kafka.Error } {
+    if batch_size < 1 {
+        fail kafka.Error { kind: .IllegalArgument, message: "stickyBatchSize must be >= 1 but got $batch_size" }
+    }
+    Sticky { batch_size, rack, everywhere: .None, in_rack: .None, chosen: .None, bytes: 0, turn: 0 }
+}
+
+/// The partition for the next record. `draw` gives any 32-bit number, each as likely as the
+/// others, and is called only when a partition has to be chosen.
+pub fn Sticky.current(mut s: Sticky, topic: Topic, draw: () -> i32) -> Chosen {
+    if s.chosen is .Some(now) { return now }
+    s.choose(topic, draw)
+}
+
+pub fn Sticky.is_current(s: Sticky, chosen: Chosen) -> bool { s.chosen == .Some(chosen) }
+
+/// Counts bytes that were added to the partition in use. `may_move` is false while its last batch
+/// still has room, so that batches get full; twice the batch size moves on even then.
+@overflow(wrap)
+pub fn Sticky.added(mut s: Sticky, bytes: i32, may_move: bool, topic: Topic, draw: () -> i32) {
+    s.bytes += bytes
+    if (s.bytes >= s.batch_size && may_move) || s.bytes >= s.batch_size * 2 { let _ = s.choose(topic, draw) }
+}
+
+priv fn Sticky.choose(mut s: Sticky, topic: Topic, draw: () -> i32) -> Chosen {
+    s.turn += 1
+    let chosen = Chosen { partition: s.next(topic, to_positive(draw())), turn: s.turn }
+    s.chosen = .Some(chosen)
+    s.bytes = 0
+    chosen
+}
+
+priv fn Sticky.next(s: Sticky, topic: Topic, number: i32) -> i32 {
+    if s.in_rack is .Some(weights) { return weights.at(number) }
+    if s.everywhere is .Some(weights) { return weights.at(number) }
+    let near = if s.rack is .Some(_) { pick(topic, number, { leader => leader.rack == s.rack }) } else { Option<i32>.None }
+    // Without any leader Java takes the position in the list, not the partition's number.
+    near ?? pick(topic, number, { _ => true }) ?? (number.to_u64() % topic.partitions.len()).to_i32()
+}
+
+/// Weighs the partitions by what waits for them. `queues` has every partition that got a batch so
+/// far, in the order of `RecordAccumulator`'s map; `.None` turns the weights off, as Java does with
+/// `partitioner.adaptive.partitioning.enable=false` and until every partition got a batch.
+/// Partitions whose leader was silent for longer than `timeout_ms`, if that is above 0, are left out.
+pub fn Sticky.weigh(mut s: Sticky, queues: Option<Vec<Queue>>, timeout_ms: i64) {
+    s.everywhere = .None
+    s.in_rack = .None
+    let .Some(all) = queues else { return }
+    let waiting = waiting_in(all, timeout_ms)
+    if waiting.is_empty() || all.len() < 2 { return }
+    let first = waiting[0].batches
+    if waiting.len() == all.len() && !(waiting.find_index({ w => w.batches != first }) is .Some(_)) { return }
+    if s.rack is .Some(_) {
+        let near = waiting.filter { w => w.rack == s.rack }
+        if !near.is_empty() { s.in_rack = .Some(weights_of(near)) }
+    }
+    s.everywhere = .Some(weights_of(waiting))
+}
+
+priv fn waiting_in(queues: [Queue], timeout_ms: i64) -> Vec<Waiting> {
+    let waiting: Vec<Waiting> = []
+    // Java writes sizes into an array and steps back over a partition that it leaves out, but writes
+    // nothing for an empty queue: that one gets the size of the partition left out just before it.
+    let stale: i32 = 0
+    for q in queues {
+        let .Some(leader) = q.leader else { continue }
+        let batches = if q.batches == 0 { stale } else { q.batches }
+        if q.batches > 0 && timeout_ms > 0 && q.leader_silent_ms > timeout_ms {
+            stale = batches
+            continue
+        }
+        waiting.push(Waiting { partition: q.partition, batches, rack: leader.rack.clone() })
+        stale = 0
+    }
+    waiting
+}

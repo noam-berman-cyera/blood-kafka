@@ -1,0 +1,11 @@
+blood-kafka
+
+This product includes software derived from Apache Kafka 4.4.0
+Copyright 2026 The Apache Software Foundation.
+Licensed under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+The message definitions in kafka/definitions are copied from Apache Kafka without changes. The code in
+kafka/messages is generated from them. Rules, error texts and tables elsewhere are derived from
+Kafka's source and rewritten in Blood. Kafka's own licence and notice are in kafka/definitions.
+
+This project is not affiliated with or endorsed by the Apache Software Foundation.

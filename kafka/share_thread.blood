@@ -1,0 +1,164 @@
+/// A share consumer that runs: one thread owns its connections, and the user's thread waits here for
+/// what that brings.
+namespace kafka.share
+
+/// What both threads use, one at a time.
+linear struct Home {
+    core: Core
+    /// Ends the wait of the network's thread.
+    signal: Option<std.sync.InboxSignal>
+    /// Ends the wait of the user's.
+    news: std.sync.Sink<()>
+}
+
+/// The network's thread has read the notes when it gets there, so it only needs to wake up.
+fn Home.ring(h: Home) { if h.core.notes.len() > 0 && h.signal is .Some(s) { let _ = s.signal() } }
+
+fn Home.tell(h: Home) { if h.core.has_news() { let _ = h.news.try_send(()) } }
+
+fn release_home(move home: std.sync.Shared<std.sync.Mutex<Home>>) {
+    std.sync.Shared.release_mutex_with(move home, { move h => {
+        let Home { signal, news, .. } = move h
+        if move signal is .Some(s) { s.release() }
+        news.release()
+    } })
+}
+
+/// One thread uses it. Only a `Wakeup` may be given to another.
+pub linear struct Client {
+    priv home: std.sync.Shared<std.sync.Mutex<Home>>
+    priv news: std.sync.Channel<()>
+    priv worker: std.sys.Thread<()>
+}
+
+/// Lets any thread end a call that waits, or the next one that would.
+pub linear struct Wakeup { priv home: std.sync.Shared<std.sync.Mutex<Home>> }
+
+pub fn Wakeup.wakeup(w: Wakeup) {
+    std.sync.Shared.with_mutex(w.home, { mut h => {
+        h.core.wake()
+        h.tell()
+    } })
+}
+
+pub fn Wakeup.release(move w: Wakeup) {
+    let Wakeup { home } = move w
+    release_home(move home)
+}
+
+pub fn Client.live(given: Vec<(str, str)>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let s = kafka.config.read(.ShareConsumer, given, NOT_MADE)?
+    launch(s, kafka.net.Network.open<Tag>(connect(s), s, NOT_MADE)?)?
+}
+
+pub fn Client.in_memory(given: Vec<(str, str)>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
+    for one in given { all.push(one.clone()) }
+    let s = kafka.config.read(.ShareConsumer, all, NOT_MADE)?
+    launch(s, kafka.net.Network.in_memory<Tag>(connect(s), broker.share()))?
+}
+
+const NOT_MADE: str = "Failed to construct Kafka share consumer"
+
+fn connect(s: kafka.config.Settings) -> kafka.cluster.Cluster<Tag> {
+    let c = kafka.cluster.of_settings<Tag>(s, 100)
+    c.keeps_readings = true
+    c.topics = .Names { names: [], auto_create: s.bool("allow.auto.create.topics") }
+    c
+}
+
+linear struct Work { home: std.sync.Shared<std.sync.Mutex<Home>>, net: kafka.net.Network<Tag> }
+
+fn launch(s: kafka.config.Settings, move net: kafka.net.Network<Tag>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let news: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    let id = random_id()
+    let now = kafka.net.now_ms()
+    let home = std.sync.Shared.new_mutex<Home>(Home { core: Core.new(Options.of(s), Meters.of(s, id, wall_ms(), now), id, half(), now), signal: net.waker(), news: news.sink() })
+    match std.sys.Thread.spawn(Work { home: home.share(), net: move net }, { move w => serve(move w) }) {
+        .Ok(worker) => Client { home: move home, news: move news, worker: move worker }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            end(move arg)
+            release_home(move home)
+            news.release()
+            fail kafka.Error { kind: .Kafka, message: NOT_MADE, cause: "$error" }
+        }
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The network's thread, until the consumer is closed.
+fn serve(move w: Work) needs { kafka.Host, std.sys.Threads } {
+    while true {
+        let wait = std.sync.Shared.with_mutex(w.home, { mut h => {
+            let wait = h.core.turn(mut w.net.cluster, kafka.net.now_ms())
+            if wait is .Some(ms) { wait = .Some(std.num.min<i64>(ms, h.core.report(mut w.net.cluster, kafka.net.now_ms(), wall_ms()))) }
+            h.tell()
+            wait
+        } })
+        let .Some(ms) = wait else { break }
+        w.net.turn(ms)
+        std.sync.Shared.with_mutex(w.home, { mut h => {
+            h.core.hear(mut w.net.cluster, kafka.net.now_ms())
+            h.tell()
+        } })
+    }
+    end(move w)
+}
+
+fn end(move w: Work) needs { kafka.Host, std.sys.Threads } {
+    let Work { home, net } = move w
+    kafka.net.Network.close(move net)
+    release_home(move home)
+}
+
+pub fn Client.ask(c: Client, move ask: Ask) -> Answer fails { kafka.Error } {
+    let check: fn(Raw) -> Option<Origin> = if ask is .Poll { check, .. } { check } else { { _ => .None } }
+    let step = std.sync.Shared.with_mutex(c.home, { mut h => {
+        let first = h.core.begin(move ask, check, kafka.net.now_ms())
+        h.ring()
+        first
+    } })
+    while true {
+        match move step {
+            .Done { answer } => return answer
+            .Failed { error } => fail error
+            .Waiting { until } => {
+                let ms = std.num.min<i64>(std.num.max<i64>(until - kafka.net.now_ms(), 1), 3_600_000)
+                let _ = c.news.recv_timeout(ms.to_u64() * 1_000_000)
+                step = std.sync.Shared.with_mutex(c.home, { mut h => {
+                    let next = h.core.go_on(check, kafka.net.now_ms())
+                    h.ring()
+                    next
+                } })
+            }
+        }
+    }
+    .Done
+}
+
+pub fn Client.wakeup(c: Client) -> Wakeup { Wakeup { home: c.home.share() } }
+
+const CLOSE_MS: i64 = 30_000
+
+/// Closes the consumer if the user has not done it, and gives everything back.
+pub fn Client.release(move c: Client) {
+    let _ = c.ask(.Close { wait_ms: CLOSE_MS }) catch { _ => .Done }
+    let Client { home, news, worker } = move c
+    std.sys.Thread.join(move worker)
+    release_home(move home)
+    news.release()
+}
+
+/// An id as Java makes it for a member of a group: base 64 of a random UUID that does not start with a dash.
+fn random_id() -> str needs { std.sys.Random } {
+    while true {
+        let id = kafka.wire.Uuid { hi: (half() & 0xffffffffffff0fff) | 0x4000, lo: (half() & 0x3fffffffffffffff) | 0x8000000000000000 }
+        let text = "$id"
+        if !text.starts_with("-") { return text }
+    }
+    ""
+}
+
+fn half() -> u64 needs { std.sys.Random } { std.rand.below(u64.MAX) catch { _ => 1 } }

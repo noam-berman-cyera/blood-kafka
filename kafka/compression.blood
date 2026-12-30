@@ -1,0 +1,118 @@
+/// How the records of a batch are compressed, in the framing of the Java client.
+namespace kafka.records
+
+@derive(Copy, Eq, Show)
+pub enum Codec { None, Gzip, Snappy, Lz4, Zstd }
+
+pub fn Codec.id(c: Codec) -> i16 {
+    match c { .None => 0, .Gzip => 1, .Snappy => 2, .Lz4 => 3, .Zstd => 4 }
+}
+
+pub fn Codec.of(id: i16) -> Option<Codec> {
+    match id {
+        0 => .Some(.None)
+        1 => .Some(.Gzip)
+        2 => .Some(.Snappy)
+        3 => .Some(.Lz4)
+        4 => .Some(.Zstd)
+        _ => .None
+    }
+}
+
+pub fn Codec.name(c: Codec) -> str {
+    match c { .None => "none", .Gzip => "gzip", .Snappy => "snappy", .Lz4 => "lz4", .Zstd => "zstd" }
+}
+
+/// Only gzip has levels: Blood 0.0.26 has one strength of lz4 and of zstd.
+@derive(Copy, Eq, Show)
+pub struct Compression { pub codec: Codec = .None, pub gzip_level: i32 = -1 }
+
+/// No larger than an array in Java can be.
+priv const MOST_BYTES: u64 = 0x7fff_ffff
+
+// snappy-java: a magic, its version, the oldest version that can read it, then blocks behind their length.
+priv const SNAPPY_MAGIC: [u8; 16] = [0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0, 0, 0, 0, 1, 0, 0, 0, 1]
+priv const SNAPPY_BLOCK: u64 = 32_768
+
+pub fn compress(data: [u8], how: Compression) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match how.codec {
+        .None => return data.to_vec()
+        .Gzip => {
+            let level: u8 = if how.gzip_level < 0 { 6 } else { how.gzip_level.to_u8() }
+            let _ = std.compress.gzip.compress_level_into(data, level, mut out)
+        }
+        .Snappy => compress_snappy(data, mut out)
+        .Lz4 => {
+            let options = lz4.FrameOptions { block_size: .K64, content_size: false, content_checksum: false }
+            let scratch = lz4.CompressScratch.new()
+            let _ = lz4.compress_frame_with_scratch_into(data, options, mut scratch, mut out)
+        }
+        .Zstd => {
+            let encoder = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 21, checksum: false })
+            encoder.push(data, mut out)
+            // Fails only when a promised size was wrong, and none was promised.
+            encoder.finish(mut out) catch { _ => () }
+        }
+    }
+    out
+}
+
+priv fn compress_snappy(data: [u8], mut out: Vec<u8>) {
+    let made = std.bytes.Bytes.new()
+    made.push_bytes(SNAPPY_MAGIC)
+    let scratch = snappy.CompressScratch.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + SNAPPY_BLOCK, data.len())
+        let block: Vec<u8> = []
+        // Fails only for a block of 4 GiB.
+        let _ = snappy.compress_into(data[at..end], mut scratch, mut block) catch { _ => 0 }
+        made.push_u32_be(block.len().to_u32())
+        made.push_bytes(block)
+        at = end
+    }
+    out = std.bytes.Bytes.into_vec(move made)
+}
+
+/// `magic` is the format of the batch around the data.
+pub fn decompress(data: [u8], codec: Codec, magic: i8) -> Vec<u8> fails { Error } {
+    match codec {
+        .None => data.to_vec()
+        .Gzip => std.compress.gzip.decompress(data, MOST_BYTES) catch { e => fail .Compressed { codec, why: "$e" } }
+        .Snappy => decompress_snappy(data) catch { e => fail .Compressed { codec, why: "$e" } }
+        .Lz4 => {
+            let right = if magic == 0 { with_right_checksum(data) } else { data.to_vec() }
+            lz4.decompress_frame(right, MOST_BYTES) catch { e => fail .Compressed { codec, why: "$e" } }
+        }
+        .Zstd => std.compress.zstd.decompress(data, MOST_BYTES) catch { e => fail .Compressed { codec, why: "$e" } }
+    }
+}
+
+priv fn decompress_snappy(data: [u8]) -> Vec<u8> fails { snappy.Error } {
+    if data.len() < 16 || data[0..8] != SNAPPY_MAGIC[0..8] { return snappy.decompress(data, MOST_BYTES)? }
+    let out: Vec<u8> = []
+    let at: u64 = 16
+    while at < data.len() {
+        if data.len() - at < 4 { fail .Truncated }
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        // Streams may be joined, each with its own magic.
+        if size == 0x8253_4e41 { at += 16; continue }
+        at += 4
+        if size > data.len() - at { fail .Truncated }
+        let _ = snappy.decompress_into(data[at..at + size], MOST_BYTES, mut out)?
+        at += size
+    }
+    out
+}
+
+/// Old clients took the checksum of the lz4 header over the wrong bytes, and batches of format 0
+/// keep it that way. Java skips the check for them.
+priv fn with_right_checksum(data: [u8]) -> Vec<u8> {
+    let fixed = data.to_vec()
+    if data.len() < 7 { return fixed }
+    let end: u64 = if data[4] & 0x08 != 0 { 14 } else { 6 }
+    if data.len() <= end { return fixed }
+    fixed[end] = (lz4.xxh32(data[4..end], 0) >> 8 & 0xff).to_u8()
+    fixed
+}

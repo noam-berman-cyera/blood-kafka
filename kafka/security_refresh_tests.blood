@@ -1,0 +1,49 @@
+namespace kafka.security
+
+test "the next token is asked for when Java asks" {
+    provide { std.sys.SystemFs } {
+        let all = rows("security_tokens.txt", "refresh")?
+        assert all.len() == 400
+        for row in all {
+            let w = RefreshWindow {
+                factor: std.num.parse_f64(row[3])?
+                jitter: std.num.parse_f64(row[4])?
+                min_period_s: std.num.parse_i64(row[5])?
+                buffer_s: std.num.parse_i64(row[6])?
+            }
+            let starts: Option<i64> = if row[1] == "none" { .None } else { .Some(std.num.parse_i64(row[1])?) }
+            assert w.next_ms(starts, std.num.parse_i64(row[2])?, 1700000000123, std.num.parse_f64(row[7])?) == std.num.parse_i64(row[8])?
+        }
+    }
+}
+
+test "a failed request is repeated as Java repeats it" {
+    provide { std.sys.SystemFs } {
+        let all = rows("security_tokens.txt", "retry")?
+        assert all.len() == 12
+        for row in all {
+            let now: i64 = 1700000000123
+            let cost = std.num.parse_i64(row[3])?
+            let last = std.num.parse_i64(row[4])?
+            let attempts: i64 = 0
+            let waits: Vec<str> = []
+            let backoff = std.num.parse_i64(row[1])?
+            let most = std.num.parse_i64(row[2])?
+            match try { Attempts.new(backoff, most, now)? } {
+                .Err(e) => { assert e.message == row[7] },
+                .Ok(started) => {
+                    let r = move started
+                    loop {
+                        now += cost
+                        attempts += 1
+                        if attempts == last { break }
+                        let .Some(ms) = r.wait_ms(now) else { break }
+                        waits.push("$ms")
+                        now += ms
+                    }
+                },
+            }
+            assert "$attempts [${std.text.join(waits, ", ")}]" == "${row[5]} ${row[6]}"
+        }
+    }
+}

@@ -1,0 +1,134 @@
+/// A share session: the broker remembers which partitions a member reads from it, so a request names
+/// only what changed. The rules are derived from Apache Kafka 4.4.0 (Apache License 2.0),
+/// `ShareSessionHandler`, `ShareFetchRequest` and `ShareAcknowledgeRequest`.
+namespace kafka.share
+
+/// Ends a session.
+const FINAL_EPOCH: i32 = -1
+
+struct Session {
+    /// 0 starts a new one.
+    epoch: i32 = 0
+    /// What the broker knows of.
+    parts: std.OrderedMap<kafka.cluster.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
+}
+
+/// Who asks, and for how much.
+struct Asking { group_id: str, member_id: str, options: Options }
+
+/// What to say in the next request besides the partitions to read.
+struct Saying {
+    acks: Vec<(TopicIdPartition, Acks)> = []
+    /// Another node is asked for the records, so this one is only told news.
+    news_only: bool = false
+}
+
+/// Nothing when there is nothing to say. The partitions in `wanted` are the only ones that stay.
+fn Session.fetch(mut s: Session, who: Asking, wanted: [TopicIdPartition], what: Saying) -> Option<kafka.messages.ShareFetchRequest> {
+    let added: Vec<TopicIdPartition> = []
+    let removed: Vec<TopicIdPartition> = []
+    if s.epoch == 0 {
+        for tip in wanted { let _ = s.parts.insert(tip.tp(), tip.clone()) }
+        added = s.parts.entries().map({ e => e.1.clone() })
+    } else {
+        let next: std.OrderedMap<kafka.cluster.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
+        for tip in wanted { let _ = next.insert(tip.tp(), tip.clone()) }
+        let replaced: Vec<TopicIdPartition> = []
+        for (tp, before) in s.parts.entries() {
+            if next.get_cloned(tp) is .Some(now) {
+                if now == before {
+                    let _ = next.remove(tp)
+                } else {
+                    let _ = s.parts.insert(tp.clone(), now.clone())
+                    let _ = next.remove(tp)
+                    let _ = next.insert(tp.clone(), now.clone())
+                    replaced.push(before.clone())
+                }
+            } else {
+                let _ = s.parts.remove(tp)
+                removed.push(before.clone())
+            }
+        }
+        for (tp, tip) in next.entries() {
+            let _ = s.parts.insert(tp.clone(), tip.clone())
+            added.push(tip.clone())
+        }
+        removed.append_move(replaced)
+    }
+    // The broker acknowledges only for partitions that it is told of, so these are added and dropped at once.
+    for (tip, _) in what.acks { if s.parts.get_cloned(tip.tp()) != .Some(tip.clone()) && !removed.contains(tip) { removed.push(tip.clone()) } }
+    if added.len() == 0 && removed.len() == 0 && what.acks.len() == 0 && s.epoch != FINAL_EPOCH && (s.parts.is_empty() || what.news_only) { return .None }
+
+    let renews = what.acks.any({ a => a.1.has_renewal() })
+    let o = who.options
+    let q = kafka.messages.ShareFetchRequest {
+        group_id: .Some(who.group_id.clone()), member_id: .Some(who.member_id.clone()), share_session_epoch: s.epoch
+        share_acquire_mode: if o.acquire_mode == .RecordLimit { 1 } else { 0 }, is_renew_ack: renews
+        max_wait_ms: 0, min_bytes: 0, max_bytes: 0, max_records: 0, batch_size: 0
+    }
+    // Renewals and news must not wait for records.
+    if !renews && !what.news_only {
+        q.max_wait_ms = o.fetch_max_wait_ms
+        q.min_bytes = o.fetch_min_bytes
+        q.max_bytes = o.fetch_max_bytes
+        q.max_records = o.max_poll_records
+        q.batch_size = o.max_poll_records
+    }
+    if s.epoch != FINAL_EPOCH { for tip in added { let _ = fetch_place(mut q.topics, tip) } }
+    for (tip, acks) in in_java_order(what.acks) {
+        let (t, p) = fetch_place(mut q.topics, tip)
+        q.topics[t].partitions[p].acknowledgement_batches = acks.ranges().map({ r => kafka.messages.ShareFetchRequest.AcknowledgementBatch { first_offset: r.first, last_offset: r.last, acknowledge_types: r.types.clone() } })
+    }
+    let forgotten: std.OrderedMap<kafka.wire.Uuid, Vec<i32>> = std.OrderedMap.new()
+    for tip in removed {
+        let list = forgotten.get_cloned(tip.topic_id) ?? []
+        list.push(tip.partition)
+        let _ = forgotten.insert(tip.topic_id, list)
+    }
+    for id in kafka.assign.in_hash_order(forgotten.keys().map({ id => (id, uuid_hash(id)) })) {
+        q.forgotten_topics_data.push(kafka.messages.ShareFetchRequest.ForgottenTopic { topic_id: id, partitions: forgotten.get_cloned(id) ?? [] })
+    }
+    .Some(q)
+}
+
+fn in_java_order(acks: [(TopicIdPartition, Acks)]) -> Vec<(TopicIdPartition, Acks)> {
+    let all = Held {}
+    for (tip, one) in acks { all.add(tip, one) }
+    all.take_all()
+}
+
+fn fetch_place(mut topics: Vec<kafka.messages.ShareFetchRequest.FetchTopic>, tip: TopicIdPartition) -> (u64, u64) {
+    let t = topics.find_index({ x => x.topic_id == tip.topic_id }) ?? topics.len()
+    if t == topics.len() { topics.push(kafka.messages.ShareFetchRequest.FetchTopic { topic_id: tip.topic_id, partitions: [] }) }
+    let p = topics[t].partitions.find_index({ x => x.partition_index == tip.partition }) ?? topics[t].partitions.len()
+    if p == topics[t].partitions.len() { topics[t].partitions.push(kafka.messages.ShareFetchRequest.FetchPartition { partition_index: tip.partition, acknowledgement_batches: [] }) }
+    (t, p)
+}
+
+/// Nothing when the broker has no session to acknowledge in.
+fn Session.acknowledge(s: Session, who: Asking, acks: [(TopicIdPartition, Acks)]) -> Option<kafka.messages.ShareAcknowledgeRequest> {
+    if s.epoch == 0 { return .None }
+    let q = kafka.messages.ShareAcknowledgeRequest {
+        group_id: .Some(who.group_id.clone()), member_id: .Some(who.member_id.clone()), share_session_epoch: s.epoch
+        is_renew_ack: acks.any({ a => a.1.has_renewal() })
+    }
+    for (tip, one) in in_java_order(acks) {
+        let t = q.topics.find_index({ x => x.topic_id == tip.topic_id }) ?? q.topics.len()
+        if t == q.topics.len() { q.topics.push(kafka.messages.ShareAcknowledgeRequest.AcknowledgeTopic { topic_id: tip.topic_id, partitions: [] }) }
+        q.topics[t].partitions.push(kafka.messages.ShareAcknowledgeRequest.AcknowledgePartition {
+            partition_index: tip.partition
+            acknowledgement_batches: one.ranges().map({ r => kafka.messages.ShareAcknowledgeRequest.AcknowledgementBatch { first_offset: r.first, last_offset: r.last, acknowledge_types: r.types.clone() } })
+        })
+    }
+    .Some(q)
+}
+
+/// Takes in the error of a whole answer. Whether the answer counts.
+fn Session.hear(mut s: Session, code: i16, is_fetch: bool) -> bool {
+    if code == SESSION_NOT_FOUND || code == INVALID_SESSION_EPOCH || (code == SESSION_LIMIT && is_fetch) {
+        s.epoch = 0
+        return false
+    }
+    if s.epoch != FINAL_EPOCH { s.epoch = if s.epoch == i32.MAX { 1 } else { s.epoch + 1 } }
+    code == 0
+}

@@ -1,0 +1,56 @@
+/// Finding the configured addresses when a client starts.
+namespace kafka.net
+
+struct Search { addresses: Vec<(str, i32)>, limit_ms: i64, pause_ms: i64, until: Option<i64>, again_at: i64 }
+
+/// The connections of a client with these configs. `what` is what Java says when a client cannot be made.
+/// Without `bootstrap.resolve.timeout.ms` a name must be found now. Otherwise the search goes on in `turn`, and its
+/// failure ends every call from then on.
+pub fn Network.open<T: std.Storable>(move cluster: kafka.cluster.Cluster<T>, s: kafka.config.Settings, what: str) -> Network<T> needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let addresses = s.bootstrap().map({ a => (a.host.clone(), a.port.to_i32()) })
+    if s.text("client.dns.lookup") == "resolve_canonical_bootstrap_servers_only" {
+        fail kafka.config.not_made(what, kafka.Error { kind: .Config, message: "client.dns.lookup=resolve_canonical_bootstrap_servers_only needs the names of addresses, which Blood cannot look up" })
+    }
+    let limit_ms = s.long("bootstrap.resolve.timeout.ms")
+    if limit_ms == 0 {
+        let found = known(addresses)
+        if found.len() == 0 { fail kafka.config.not_made(what, kafka.Error { kind: .Config, message: "No resolvable bootstrap urls given in bootstrap.servers" }) }
+        cluster.metadata.start(found)
+    } else { cluster.metadata.start([]) }
+    let guard = Guard.of(s) catch { e => fail kafka.config.not_made(what, e) }
+    let net = Network.new<T>(move cluster, move guard)
+    if limit_ms > 0 { net.search = .Some(Search { addresses, limit_ms, pause_ms: s.long("retry.backoff.ms"), until: .None, again_at: 0 }) }
+    net
+}
+
+/// Those whose host has an address.
+fn known(addresses: [(str, i32)]) -> Vec<(str, i32)> needs { std.sys.Dns, std.Log } {
+    let out: Vec<(str, i32)> = []
+    for (host, port) in addresses {
+        let found = std.sys.Dns.resolve(host) catch { _ => Vec<str>.new() }
+        if found.len() > 0 { out.push((host.clone(), port)) } else { std.Log.warn("Couldn't resolve server $host:$port from bootstrap.servers as DNS resolution failed for $host") }
+    }
+    out
+}
+
+/// Tries again to find the configured addresses, if that is still to do.
+fn Network.look_up<T: std.Storable>(mut n: Network<T>) needs { std.sys.Dns, std.Log } {
+    let taken = n.search.take()
+    let .Some(search) = taken else { return }
+    let now = now_ms()
+    // The time starts with the first turn, not when the client was made.
+    let until = search.until ?? now + search.limit_ms
+    if now >= search.again_at {
+        let found = known(search.addresses)
+        if found.len() > 0 { return n.cluster.metadata.start(found) }
+        search.again_at = now + search.pause_ms
+    }
+    if now_ms() >= until {
+        let why = kafka.Error { kind: .BootstrapResolution, message: "Failed to resolve bootstrap servers after ${search.limit_ms}ms. Please check your bootstrap.servers configuration and DNS settings." }
+        n.cluster.lasting = .Some(why.clone())
+        n.cluster.refused = .Some(why)
+        return
+    }
+    search.until = .Some(until)
+    n.search = .Some(search)
+}

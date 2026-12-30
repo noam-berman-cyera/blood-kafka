@@ -1,0 +1,59 @@
+namespace kafka.security
+
+/// Certificates as `java/SecurityStores.java` prints them: the start of the SHA-256 of each, sorted.
+priv fn prints_of(certificates: Vec<Vec<u8>>) -> str {
+    let all: Vec<str> = []
+    for c in certificates {
+        let print = std.enc.hex_str(std.crypto.sha256(c))
+        all.push(print[..16].clone())
+    }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "the trusted certificates are those of Java" {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("/tmp/blood-kafka-stores")?
+        for file in rows("security_stores.txt", "file")? { std.sys.Fs.write(file[1], std.enc.hex_decode_vec(file[2])?)? }
+        let all = rows("security_stores.txt", "trust")?
+        assert all.len() == 142
+        for row in all {
+            let count = std.num.parse_u64(row[2])?
+            let end = 3 + 2 * count
+            let s = Settings { values: Map.new(), properties: Map.new() }
+            for i in 0..count {
+                let (name, value) = (row[3 + 2 * i].clone(), row[4 + 2 * i].clone())
+                if name == "text" { std.sys.Fs.write("/tmp/blood-kafka-stores/pem", std.bytes.of_str(value))? }
+                else if value != "none" { s.values.insert("ssl.truststore.$name", value.clone()) }
+            }
+            let got = match try { trusted(s)? } {
+                .Ok(.None) => "system",
+                .Ok(.Some(certificates)) => "ok ${prints_of(certificates)}",
+                .Err(e) => failure(e),
+            }
+            let what = "${row[1]} ${if count == 3 { row[8] } else { "" }}"
+            if row[end] == "system" || row[end] == "ok" && !row[end + 1].is_empty() && !row[1].starts_with("des ") {
+                assert "$what: $got" == "$what: ${std.text.join(row[end..].to_vec(), " ")}"
+            } else {
+                // Java starts with an empty trust store, and then no handshake can end well. Triple DES is not known here.
+                let kind = if row[end] == "ok" { "KafkaException" } else { row[end] }
+                let message = if row[end] == "ok" { "Failed to load SSL keystore ${row[6]} of type ${row[4]}" } else { row[end + 1] }
+                assert "$what: ${got.starts_with("$kind $message")} $got" == "$what: true $got"
+                // Our text goes on with the cause, which Java keeps in another exception.
+                for known in ["tampered", "password was incorrect", "No matching"] {
+                    if row[end] != "ok" && row[end + 2].contains(known) { assert "$what $got" == "$what $kind $message: ${row[end + 2][(row[end + 2].find(": ") ?? 0) + 2..]}" }
+                }
+            }
+        }
+    }
+}
+
+test "the certificate of a key is trusted, but not those above it" {
+    let store: Vec<u8> = std.enc.hex_decode_vec("feedfeed0000000200000001000000010001610000000000000000000000020102")?
+    for part in ["00000002", "0005582e35303900000003aabbcc", "0005582e35303900000002ddee"] { for b in std.enc.hex_decode_vec(part)? { store.push(b) } }
+    let sealed = std.enc.hex_decode_vec("0070")?
+    for b in std.bytes.of_str("Mighty Aphrodite") { sealed.push(b) }
+    for b in store { sealed.push(b) }
+    for b in std.crypto.sha1(sealed) { store.push(b) }
+    assert jks_certificates(store, .Some("p"))? == [std.enc.hex_decode_vec("aabbcc")?]
+}

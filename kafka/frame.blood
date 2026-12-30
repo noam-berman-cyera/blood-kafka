@@ -1,0 +1,115 @@
+/// What goes around a message on a connection: its length, its header, and the choice of its version.
+namespace kafka.net
+
+pub enum Error {
+    /// The connection could not be made, or broke.
+    Disconnected { why: str }
+    TimedOut { waited_ms: u64 }
+    /// The broker has no version of a request that this client also has.
+    UnsupportedVersion { why: str }
+    /// The broker sent something that is not an answer to what it was asked.
+    Protocol { why: str }
+}
+
+/// The versions of each request that a broker takes, from its answer to `ApiVersionsRequest`.
+pub struct Versions {
+    priv ranges: std.Map<i16, (i16, i16)>
+    /// What the whole cluster has agreed to use, and the number of that agreement.
+    pub features: Vec<(str, i16)>
+    pub features_epoch: i64
+}
+
+pub fn Versions.of(answer: kafka.messages.ApiVersionsResponse) -> Versions {
+    let ranges: std.Map<i16, (i16, i16)> = std.Map.new()
+    for one in answer.api_keys { let _ = ranges.insert(one.api_key, (one.min_version, one.max_version)) }
+    Versions { ranges, features: answer.finalized_features.map({ f => (f.name.clone(), f.max_version_level) }), features_epoch: answer.finalized_features_epoch }
+}
+
+/// The newest version of a request that the broker has.
+pub fn Versions.latest(v: Versions, key: i16) -> Option<i16> { if v.ranges.lookup(key) is .Some(range) { .Some(range.1) } else { .None } }
+
+pub fn Versions.has(v: Versions, key: i16) -> bool { v.ranges.contains(key) }
+
+/// The newest version that both sides have.
+pub fn Versions.newest(v: Versions, api: kafka.wire.Api, name: str) -> i16 fails { Error } {
+    v.newest_within(api, name, api.min, if api.unstable_last { api.max - 1 } else { api.max })?
+}
+
+/// The newest version that both sides have between `oldest` and `latest`: some fields exist only in some versions.
+pub fn Versions.newest_within(v: Versions, api: kafka.wire.Api, name: str, oldest: i16, latest: i16) -> i16 fails { Error } {
+    let range = v.ranges.get(api.key) catch { _ => fail .UnsupportedVersion { why: "The node does not support $name" } }
+    let top = std.num.min<i16>(range.1, latest)
+    if top < std.num.max<i16>(range.0, oldest) {
+        fail .UnsupportedVersion { why: "The node does not support $name with version in range [$oldest,$latest]. The supported range is [${range.0},${range.1}]." }
+    }
+    top
+}
+
+/// A request with its header, behind its length.
+pub fn encode<Q: kafka.wire.Request + kafka.wire.Message>(request: Q, version: i16, correlation: i32, client_id: str) -> Vec<u8> fails { kafka.wire.Error } {
+    let api = kafka.wire.Request.api(request)
+    let out = kafka.wire.Writer.new()
+    out.int32(0)
+    let header = kafka.messages.RequestHeader {
+        request_api_key: api.key
+        request_api_version: version
+        correlation_id: correlation
+        client_id: .Some(client_id.clone())
+    }
+    kafka.wire.Message.put(header, if version >= api.flexible { 2 } else { 1 }, mut out)?
+    kafka.wire.Message.put(request, version, mut out)?
+    let bytes = kafka.wire.Writer.into_vec(move out)
+    let size = bytes.len() - 4
+    for i in 0u64..4 { bytes[i] = (size >> (24 - 8 * i) & 0xff).to_u8() }
+    bytes
+}
+
+/// Whether the header of the answer has tagged fields. The answer to `ApiVersionsRequest` never
+/// does, because its version is not known before it is read.
+priv fn answer_header(api: kafka.wire.Api, version: i16) -> i16 { if version >= api.flexible && api.key != 18 { 1 } else { 0 } }
+
+/// Reads an answer without its length.
+pub fn decode<R: kafka.wire.Message>(move frame: Vec<u8>, api: kafka.wire.Api, version: i16, correlation: i32) -> R fails { Error, kafka.wire.Error } {
+    let source = kafka.wire.Reader.of(move frame)
+    let header = kafka.wire.Message.take<kafka.messages.ResponseHeader>(mut source, answer_header(api, version))?
+    if header.correlation_id != correlation {
+        fail Error.Protocol { why: "Correlation id for response (${header.correlation_id}) does not match request ($correlation)" }
+    }
+    kafka.wire.Message.take<R>(mut source, version)?
+}
+
+/// An answer with its header, as a broker sends it, without its length.
+pub fn encode_answer<R: kafka.wire.Message>(answer: R, api: kafka.wire.Api, version: i16, correlation: i32) -> Vec<u8> fails { kafka.wire.Error } {
+    let out = kafka.wire.Writer.new()
+    kafka.wire.Message.put(kafka.messages.ResponseHeader { correlation_id: correlation }, answer_header(api, version), mut out)?
+    kafka.wire.Message.put(answer, version, mut out)?
+    kafka.wire.Writer.into_vec(move out)
+}
+
+/// The length that goes before each frame.
+pub const PREFIX: u64 = 4
+
+/// Cuts what arrives on a connection into frames.
+pub struct Frames { priv held: std.bytes.Bytes, priv at: u64 }
+
+pub fn Frames.new() -> Frames { Frames { held: std.bytes.Bytes.new(), at: 0 } }
+
+pub fn Frames.push(mut f: Frames, data: [u8]) { f.held.push_bytes(data) }
+
+/// The next whole frame, without its length.
+pub fn Frames.next(mut f: Frames) -> Option<Vec<u8>> fails { Error } {
+    let data = f.held.view_of()
+    let left = data.len() - f.at
+    if left < 4 { return .None }
+    let size = std.bytes.load_u32_be(data, f.at).to_i32()
+    if size < 0 { fail .Protocol { why: "Invalid receive (size = $size)" } }
+    let whole = size.to_u64() + 4
+    if left < whole { return .None }
+    let frame = data[f.at + 4..f.at + whole].to_vec()
+    f.at += whole
+    if f.at == data.len() {
+        f.held = std.bytes.Bytes.new()
+        f.at = 0
+    }
+    .Some(frame)
+}

@@ -1,0 +1,255 @@
+/// The parts of the consumer that need neither a cluster nor a thread.
+namespace kafka.consumer_state_tests
+
+fn tp(topic: str, partition: i32) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: topic.clone(), partition } }
+
+fn shown(partitions: [kafka.cluster.TopicPartition]) -> str { std.text.join(partitions.to_vec().map({ p => "$p" }), " ") }
+
+fn leader(id: i32, epoch: i32) -> kafka.cluster.Leader { kafka.cluster.Leader { node: .Some(kafka.cluster.Node { id, host: "b$id", port: 1000 + id }), epoch: .Some(epoch) } }
+
+test "ways to get partitions cannot be mixed" {
+    let s = kafka.consumer.Positions.new(.Latest)
+    assert s.subscribe(["b", "a"])?
+    let mixed = try { s.assign([tp("a", 0)])? }
+    assert mixed is .Err(e) && "$e" == "IllegalStateException: Subscription to topics, partitions and pattern are mutually exclusive"
+    s.unsubscribe()
+    assert s.assign([tp("a", 0), tp("b", 0), tp("a", 1)])?
+    assert !s.assign([tp("b", 0), tp("a", 1), tp("a", 0)])?
+    std.test.assert_eq_str("partitions of a topic stay together", shown(s.assigned()), "a-0 a-1 b-0")
+    assert s.subscription().len() == 0
+    let mixed = try { s.subscribe(["a"])? }
+    assert mixed is .Err(_)
+}
+
+test "partitions that stay after a rebalance keep their position and pause" {
+    let s = kafka.consumer.Positions.new(.None)
+    let _ = s.subscribe(["a"])?
+    s.assign_from_group([tp("a", 0), tp("a", 1)])
+    s.seek_validated(tp("a", 0), kafka.consumer.Position { offset: 5 })?
+    s.pause(tp("a", 0), true)?
+    s.assign_from_group([tp("a", 0), tp("a", 2)])
+    assert s.position(tp("a", 0)) is .Some(p) && p.offset == 5
+    assert s.is_paused(tp("a", 0)) && !s.is_fetchable(tp("a", 0))
+    s.pause(tp("a", 0), false)?
+    assert s.is_fetchable(tp("a", 0))
+    s.mark_revoked([tp("a", 0)])
+    assert !s.is_fetchable(tp("a", 0))
+    std.test.assert_eq_str("", shown(s.initializing()), "a-2")
+    let gone = try { s.seek(tp("a", 1), kafka.consumer.Position { offset: 1 })? }
+    assert gone is .Err(e) && "$e" == "IllegalStateException: No current assignment for partition a-1"
+    let lost = try { s.reset_initializing(.None)? }
+    assert lost is .Err(e) && "$e" == "NoOffsetForPartitionException: Undefined offset with no reset policy for partitions: [a-2]"
+    s.mark_revoked([tp("a", 2)])
+    assert s.initializing().len() == 0
+}
+
+test "a reset counts only while it is still wanted" {
+    let s = kafka.consumer.Positions.new(.Earliest)
+    let _ = s.assign([tp("a", 0)])?
+    s.reset_initializing(.None)?
+    assert s.to_reset(100).map({ r => r.1 }) == [kafka.consumer.Reset.Earliest]
+    s.retry_at([tp("a", 0)], 200)
+    assert s.to_reset(199).len() == 0 && s.next_retry(100) == .Some(200)
+    s.request_reset(tp("a", 0), .Latest)?
+    s.reset_to(tp("a", 0), kafka.consumer.Position { offset: 1 }, .Earliest)
+    assert s.valid_position(tp("a", 0))?.is_none()
+    s.reset_to(tp("a", 0), kafka.consumer.Position { offset: 9 }, .Latest)
+    assert s.valid_position(tp("a", 0))? is .Some(p) && p.offset == 9
+}
+
+/// A partition at offset 10 of epoch 3 that waits for a check after a new leader came.
+fn unchecked(reset: kafka.consumer.Reset) -> (kafka.consumer.Positions, kafka.consumer.Position) fails { kafka.Error } {
+    let s = kafka.consumer.Positions.new(reset)
+    let _ = s.assign([tp("a", 0)])?
+    s.seek_validated(tp("a", 0), kafka.consumer.Position { offset: 10, epoch: .Some(3), leader: leader(1, 3) })?
+    assert !s.saw_leader(tp("a", 0), leader(1, 3), true)
+    assert s.saw_leader(tp("a", 0), leader(2, 4), true)
+    assert !s.is_fetchable(tp("a", 0))
+    let asked = s.position(tp("a", 0)) ?? kafka.consumer.Position { offset: -1 }
+    (s, asked)
+}
+
+test "a position beyond the log of a new leader goes back to where the logs part" {
+    let (s, asked) = unchecked(.Latest)?
+    assert s.checked(tp("a", 0), asked, 3, 7) is .None
+    assert s.valid_position(tp("a", 0))? is .Some(p) && p.offset == 7 && p.epoch == .Some(3)
+
+    let (s, asked) = unchecked(.Latest)?
+    assert s.checked(tp("a", 0), asked, 3, 10) is .None
+    assert s.valid_position(tp("a", 0))? is .Some(p) && p.offset == 10
+
+    let (s, asked) = unchecked(.Latest)?
+    assert s.checked(tp("a", 0), asked, -1, -1) is .None
+    assert s.to_reset(0).len() == 1
+
+    let (s, asked) = unchecked(.None)?
+    assert s.checked(tp("a", 0), asked, 3, 7) is .Some(t) && t.diverged is .Some(d) && d.offset == 7
+
+    // An answer to a check of an earlier position says nothing about this one.
+    let (s, _) = unchecked(.Latest)?
+    assert s.checked(tp("a", 0), kafka.consumer.Position { offset: 11 }, 3, 7) is .None
+    assert s.to_validate(0).len() == 1
+}
+
+test "a replica is preferred until its time, or until the leader changes" {
+    let s = kafka.consumer.Positions.new(.Latest)
+    let _ = s.assign([tp("a", 0)])?
+    s.prefer(tp("a", 0), 7, 100)
+    assert s.preferred(tp("a", 0), 100) == .Some(7)
+    assert s.preferred(tp("a", 0), 101).is_none()
+    s.seek_validated(tp("a", 0), kafka.consumer.Position { offset: 1, leader: leader(1, 1) })?
+    s.prefer(tp("a", 0), 7, 100)
+    let _ = s.saw_leader(tp("a", 0), leader(2, 2), true)
+    assert s.preferred(tp("a", 0), 50).is_none()
+}
+
+test "the lag goes to the last stable offset when only committed records are read" {
+    let s = kafka.consumer.Positions.new(.Latest)
+    let _ = s.assign([tp("a", 0)])?
+    s.seek_validated(tp("a", 0), kafka.consumer.Position { offset: 4 })?
+    assert s.lag(tp("a", 0), .ReadUncommitted)?.is_none()
+    assert s.ask_end(tp("a", 0)) && !s.ask_end(tp("a", 0))
+    s.saw_ends(tp("a", 0), kafka.consumer.Ends { high_watermark: .Some(10), last_stable: .Some(6) })
+    assert s.lag(tp("a", 0), .ReadUncommitted)? == .Some(6)
+    assert s.lag(tp("a", 0), .ReadCommitted)? == .Some(2)
+}
+
+const ID: kafka.wire.Uuid = kafka.wire.Uuid { hi: 1, lo: 1 }
+
+fn wanted(partitions: [(i32, i64)]) -> Vec<(kafka.cluster.TopicPartition, kafka.consumer.Wanted)> {
+    partitions.to_vec().map({ p => (tp("a", p.0), kafka.consumer.Wanted { topic_id: ID, offset: p.1, max_bytes: 100, leader_epoch: .None }) })
+}
+
+fn answer(session: i32, code: i16, partitions: [i32]) -> kafka.messages.FetchResponse {
+    let parts = partitions.to_vec().map({ i => kafka.messages.FetchResponse.PartitionData { partition_index: i } })
+    kafka.messages.FetchResponse { session_id: session, error_code: code, responses: if parts.len() == 0 { [] } else { [kafka.messages.FetchResponse.FetchableTopicResponse { topic_id: ID, partitions: parts }] } }
+}
+
+fn told(r: kafka.consumer.SessionRequest) -> str { "${r.id}/${r.epoch} send ${shown(r.send.map({ s => s.0.clone() }))} forget ${shown(r.forget.map({ s => s.tp.clone() }))}" }
+
+test "a fetch session sends only what changed" {
+    let s = kafka.consumer.Session.new()
+    std.test.assert_eq_str("", told(s.next(wanted([(0, 5), (1, 5)]))), "0/0 send a-0 a-1 forget ")
+    assert s.answered(answer(33, 0, [0, 1]), 17)
+    std.test.assert_eq_str("", told(s.next(wanted([(0, 8), (1, 5), (2, 0)]))), "33/1 send a-0 a-2 forget ")
+    assert s.answered(answer(33, 0, [0]), 17)
+    std.test.assert_eq_str("", told(s.next(wanted([(0, 8), (2, 0)]))), "33/2 send  forget a-1")
+    // A partition that is not in the session: the answer cannot be used.
+    assert !s.answered(answer(33, 0, [1]), 17)
+    std.test.assert_eq_str("", told(s.next(wanted([(0, 8)]))), "33/0 send a-0 forget ")
+    assert s.answered(answer(34, 0, [0]), 17)
+    let _ = s.next(wanted([(0, 8)]))
+    assert !s.answered(answer(0, 70, []), 17)
+    std.test.assert_eq_str("the broker forgot the session", told(s.next(wanted([(0, 8)]))), "0/0 send a-0 forget ")
+}
+
+/// Two transactions of producers 1 and 2, mixed: 0-1 by 1, 2-3 by 2, 4 ends 1, 5 ends 2, 6 by nobody.
+fn mixed(commits: (bool, bool)) -> Vec<u8> fails { kafka.records.Error } {
+    let out: Vec<u8> = []
+    for (producer, base) in [(1i64, 0i64), (2, 2)] {
+        let b = kafka.records.Building.new(kafka.records.Compression { codec: .None }, 10_000, 1.0, 0)
+        for i in 0i64..2 { let _ = b.append(1000, .None, .Some(std.bytes.of_str("p$producer-$i")), [])? }
+        let bytes = move kafka.records.Building.close(move b, kafka.records.Origin { producer_id: producer, epoch: 0, sequence: 0, transactional: true }, .CreateTime, 0).bytes
+        kafka.records.set_place(mut bytes, base, 2)
+        out.append_move(move bytes)
+    }
+    for (producer, base, commit) in [(1i64, 4i64, commits.0), (2, 5, commits.1)] {
+        let bytes = kafka.records.marker(producer, 0, commit, 1000)?
+        kafka.records.set_place(mut bytes, base, 2)
+        out.append_move(move bytes)
+    }
+    let b = kafka.records.Building.new(kafka.records.Compression { codec: .None }, 10_000, 1.0, 0)
+    let _ = b.append(1000, .None, .Some(std.bytes.of_str("plain")), [])?
+    let bytes = move kafka.records.Building.close(move b, kafka.records.Origin { producer_id: -1, epoch: -1, sequence: -1, transactional: false }, .CreateTime, 0).bytes
+    kafka.records.set_place(mut bytes, 6, 2)
+    out.append_move(move bytes)
+    out
+}
+
+fn fetched(records: Vec<u8>, aborted: [(i64, i64)]) -> kafka.consumer.Fetched {
+    kafka.consumer.Fetched.of(tp("a", 0), 0, kafka.messages.FetchResponse.PartitionData {
+        high_watermark: 7, last_stable_offset: 7, records: .Some(records.clone())
+        aborted_transactions: .Some(aborted.to_vec().map({ a => kafka.messages.FetchResponse.AbortedTransaction { producer_id: a.0, first_offset: a.1 } }))
+    })
+}
+
+fn values(records: [kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>]) -> str {
+    std.text.join(records.to_vec().map({ r => "${r.offset}:${kafka.wire.text_of(r.value.clone() ?? [])}" }), " ")
+}
+
+test "records of aborted transactions are left out only when committed ones are asked for" {
+    let committed = kafka.consumer.Reading { isolation: .ReadCommitted }
+    let f = fetched(mixed((true, false))?, [(2, 2)])
+    std.test.assert_eq_str("", values(f.take(100, committed)?), "0:p1-0 1:p1-1 6:plain")
+    assert f.offset == 7
+    let f = fetched(mixed((false, true))?, [(1, 0)])
+    std.test.assert_eq_str("", values(f.take(100, committed)?), "2:p2-0 3:p2-1 6:plain")
+    let f = fetched(mixed((false, true))?, [(1, 0)])
+    std.test.assert_eq_str("", values(f.take(100, kafka.consumer.Reading {})?), "0:p1-0 1:p1-1 2:p2-0 3:p2-1 6:plain")
+}
+
+test "a producer's records count again after its aborted transaction ended" {
+    let both = mixed((false, true))?
+    let later = mixed((true, true))?
+    let at = 0u64
+    for batch in kafka.records.batches(later)? {
+        let size = batch.size()
+        let bytes = later[at..at + size].to_vec()
+        at += size
+        kafka.records.set_place(mut bytes, batch.base_offset + 7, 2)
+        both.append_move(move bytes)
+    }
+    let f = fetched(both, [(1, 0)])
+    std.test.assert_eq_str("", values(f.take(100, kafka.consumer.Reading { isolation: .ReadCommitted })?), "2:p2-0 3:p2-1 6:plain 7:p1-0 8:p1-1 9:p2-0 10:p2-1 13:plain")
+}
+
+test "records come in portions, and those not used come again" {
+    let f = fetched(mixed((true, true))?, [])
+    std.test.assert_eq_str("", values(f.take(1, kafka.consumer.Reading {})?), "0:p1-0")
+    let more = f.take(2, kafka.consumer.Reading {})?
+    std.test.assert_eq_str("", values(more), "1:p1-1 2:p2-0")
+    let _ = more.remove(0)?
+    f.put_back(move more, kafka.consumer.OffsetAndMetadata { offset: 2, epoch: .Some(2) })
+    assert f.offset == 2
+    std.test.assert_eq_str("", values(f.take(100, kafka.consumer.Reading {})?), "2:p2-0 3:p2-1 6:plain")
+}
+
+test "a damaged batch fails after the records before it, and again at each try" {
+    let bytes = mixed((true, true))?
+    let at = bytes.len() - 2
+    bytes[at] = bytes[at] ^ 1
+    let f = fetched(bytes, [])
+    std.test.assert_eq_str("", values(f.take(100, kafka.consumer.Reading {})?), "0:p1-0 1:p1-1 2:p2-0 3:p2-1")
+    for _ in 0i32..2 {
+        let why = try { let _ = f.take(100, kafka.consumer.Reading {})?; "" } catch { e => "$e" }
+        std.test.assert_eq_str("", why, "KafkaException: Received exception when fetching the next record from a-0. If needed, please seek past the record to continue consumption.")
+    }
+    let f = fetched(bytes, [])
+    assert f.take(100, kafka.consumer.Reading { check_crcs: false })?.len() == 5
+}
+
+test "a search does not hurry a client that starts over from its first addresses" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let made = kafka.consumer.memory_settings([("group.id", "g")])?
+        let options = kafka.consumer.Options.of(made)?
+        let c = kafka.consumer.connect(made)
+        let core = kafka.consumer.Core.new(options, .None, kafka.consumer.Meters.of(made, options, 0, 0), "m", 1, 0)
+        core.ask(.Search { wanted: [(tp("t", 0), 5)], wait_ms: 60_000 }, kafka.consumer.Now { ms: 1000, wall: 1000 })
+        core.step(mut c, kafka.consumer.Now { ms: 1000, wall: 1000 })
+        let nobody = kafka.messages.MetadataResponse { brokers: [kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: 1, host: "b1", port: 1001 }] }
+        for _ in 0..3 {
+            let asked = c.metadata.ask(1000, false)
+            c.metadata.update(nobody, 13, asked, 1000, { _, _, _ => true })
+        }
+        c.metadata.restart()
+        core.step(mut c, kafka.consumer.Now { ms: 1000, wall: 1000 })
+        // The third answer in a row without anything new: 100 ms, twice as long, and again.
+        assert c.metadata.wait_ms(1000, 0.5) == 400
+        // What the brokers say after that is news, and the topic is still missing.
+        let asked = c.metadata.ask(2000, false)
+        c.metadata.update(nobody, 13, asked, 2000, { _, _, _ => true })
+        assert !c.metadata.is_wanted()
+        core.step(mut c, kafka.consumer.Now { ms: 2000, wall: 2000 })
+        assert c.metadata.is_wanted() && c.metadata.wait_ms(2000, 0.5) == 100
+    }
+}

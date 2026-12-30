@@ -1,0 +1,216 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// `sasl.jaas.config`: the login module of a client and its options, read as Java reads them.
+namespace kafka.security
+
+@derive(Copy, Eq, Show)
+pub enum ControlFlag { Required, Requisite, Sufficient, Optional }
+
+@derive(Eq)
+pub struct LoginModule {
+    pub name: str
+    pub flag: ControlFlag
+    pub options: Map<str, str>
+}
+
+pub const PLAIN_LOGIN_MODULE: str = "org.apache.kafka.common.security.plain.PlainLoginModule"
+pub const SCRAM_LOGIN_MODULE: str = "org.apache.kafka.common.security.scram.ScramLoginModule"
+pub const OAUTHBEARER_LOGIN_MODULE: str = "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule"
+
+pub const ALLOWED_LOGIN_MODULES: str = "org.apache.kafka.allowed.login.modules"
+pub const DISALLOWED_LOGIN_MODULES: str = "org.apache.kafka.disallowed.login.modules"
+const DISALLOWED_BY_DEFAULT: str = "com.sun.security.auth.module.JndiLoginModule,com.sun.security.auth.module.LdapLoginModule"
+
+priv fn illegal(message: str) -> kafka.Error { kafka.Error { kind: .IllegalArgument, message: message.clone() } }
+
+/// What Java's `StreamTokenizer` yields. A number has no text there, so it is a value to nobody.
+@derive(Eq)
+enum Lexeme { End, Text { text: str }, Number, Mark { c: u32 } }
+
+struct Lexemes { chars: Vec<u32>, at: u64 }
+
+priv fn next_char(mut t: Lexemes) -> Option<u32> {
+    if t.at >= t.chars.len() { return .None }
+    t.at += 1
+    .Some(t.chars[t.at - 1])
+}
+
+priv fn peek(t: Lexemes) -> Option<u32> { if t.at < t.chars.len() { .Some(t.chars[t.at]) } else { .None } }
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word(c: u32) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 160 || c == '-' || c == '_' || c == '$'
+}
+
+priv fn skip_line(mut t: Lexemes) {
+    while peek(t) is .Some(c) && c != '\n' && c != '\r' { t.at += 1 }
+}
+
+/// False when the text ends inside the comment.
+priv fn skip_block(mut t: Lexemes) -> bool {
+    let before: u32 = 0
+    while next_char(mut t) is .Some(c) {
+        if c == '/' && before == '*' { return true }
+        before = c
+    }
+    false
+}
+
+/// The character that `\` stands for with what follows it. Up to three octal digits are one character.
+priv fn unescape(mut t: Lexemes) -> u32 {
+    let c = next_char(mut t) ?? 0xffff
+    if c >= '0' && c <= '7' {
+        let value = c - '0'
+        let most: u64 = if c <= '3' { 2 } else { 1 }
+        for _ in 0..most {
+            let .Some(d) = peek(t) else { break }
+            if d < '0' || d > '7' { break }
+            t.at += 1
+            value = value * 8 + (d - '0')
+        }
+        return value
+    }
+    match c {
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        'v' => 11,
+        _ => c,
+    }
+}
+
+priv fn quoted(mut t: Lexemes, quote: u32) -> Lexeme {
+    let text = ""
+    while peek(t) is .Some(c) && c != '\n' && c != '\r' {
+        t.at += 1
+        if c == quote { break }
+        text.push_scalar(if c == '\\' { unescape(mut t) } else { c })
+    }
+    .Text(text)
+}
+
+priv fn skip_number(mut t: Lexemes) {
+    let dotted = false
+    while peek(t) is .Some(c) && (is_digit(c) || c == '.' && !dotted) {
+        dotted = dotted || c == '.'
+        t.at += 1
+    }
+}
+
+priv fn next_token(mut t: Lexemes) -> Lexeme {
+    loop {
+        let .Some(c) = next_char(mut t) else { return .End }
+        if c <= ' ' { continue }
+        if is_digit(c) || c == '.' {
+            t.at -= 1
+            skip_number(mut t)
+            return .Number
+        }
+        if c == '-' {
+            let .Some(d) = peek(t) else { return .Mark(c) }
+            if d != '.' && !is_digit(d) { return .Mark(c) }
+            skip_number(mut t)
+            return .Number
+        }
+        if is_word(c) {
+            let text = ""
+            text.push_scalar(c)
+            while peek(t) is .Some(d) && (is_word(d) || is_digit(d) || d == '.') {
+                text.push_scalar(d)
+                t.at += 1
+            }
+            return .Text(text)
+        }
+        if c == '"' || c == '\'' { return quoted(mut t, c) }
+        if c != '/' { return .Mark(c) }
+        // A lone `/` starts a comment too.
+        if peek(t) == .Some('*') {
+            t.at += 1
+            if !skip_block(mut t) { return .End }
+        } else { skip_line(mut t) }
+    }
+}
+
+priv fn text_of(token: Lexeme) -> Option<str> {
+    match token {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn flag_of(token: Lexeme) -> ControlFlag fails { kafka.Error } {
+    let .Text(text) = token else { fail illegal("Login module control flag is not available in the JAAS config") }
+    match std.text.ascii_upper_str(text) {
+        "REQUIRED" => .Required,
+        "REQUISITE" => .Requisite,
+        "SUFFICIENT" => .Sufficient,
+        "OPTIONAL" => .Optional,
+        _ => fail illegal("Invalid login module control flag '$text' in JAAS config"),
+    }
+}
+
+priv fn read_module(mut t: Lexemes, first: Lexeme) -> LoginModule fails { kafka.Error } {
+    let flag_token = next_token(mut t)
+    if flag_token is .End { fail illegal("Login module control flag not specified in JAAS config") }
+    let flag = flag_of(flag_token)?
+    let options: Map<str, str> = Map.new()
+    loop {
+        let key_token = next_token(mut t)
+        if key_token is .End { fail illegal("JAAS config entry not terminated by semi-colon") }
+        if key_token == .Mark(';') { break }
+        let key = text_of(key_token) ?? "null"
+        if next_token(mut t) != .Mark('=') { fail illegal("Value not specified for key '$key' in JAAS config") }
+        let .Text(value) = next_token(mut t) else { fail illegal("Value not specified for key '$key' in JAAS config") }
+        options.insert(key, value)
+    }
+    let name = text_of(first) ?? ""
+    if name.is_empty() { fail illegal("null") }
+    LoginModule { name, flag, options }
+}
+
+/// Every login module in `text`.
+pub fn parse_jaas(text: str) -> Vec<LoginModule> fails { kafka.Error } {
+    let t = Lexemes { chars: [], at: 0 }
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        t.chars.push(scalar)
+    }
+    let modules: Vec<LoginModule> = []
+    loop {
+        let first = next_token(mut t)
+        if first is .End { break }
+        modules.push(read_module(mut t, first)?)
+    }
+    if modules.is_empty() { fail illegal("Login module not specified in JAAS config") }
+    modules
+}
+
+priv fn lists(property: str, name: str) -> bool {
+    for one in property.split(",") { if one.trim() == name { return true } }
+    false
+}
+
+priv fn check_allowed(module: LoginModule, properties: Map<str, str>) fails { kafka.Error } {
+    let name = module.name.trim()
+    if properties.get_view(ALLOWED_LOGIN_MODULES) is .Some(allowed) {
+        if !lists(allowed, name) { fail illegal("$name is not allowed. Update System property '$ALLOWED_LOGIN_MODULES' to allow $name") }
+        return
+    }
+    if lists(properties.lookup(DISALLOWED_LOGIN_MODULES) ?? DISALLOWED_BY_DEFAULT, name) {
+        fail illegal("$name is not allowed. The system property '$DISALLOWED_LOGIN_MODULES' is deprecated. Use the $ALLOWED_LOGIN_MODULES to allow this module. e.g.,-D$ALLOWED_LOGIN_MODULES=$name")
+    }
+}
+
+/// The one login module of a client. `properties` are what Java takes from its system properties.
+pub fn login_module(jaas_config: Option<str>, properties: Map<str, str>) -> LoginModule fails { kafka.Error } {
+    let .Some(text) = jaas_config else {
+        fail illegal("Could not find a 'KafkaClient' entry in the JAAS configuration. System property 'java.security.auth.login.config' is not set")
+    }
+    let modules = parse_jaas(text)?
+    if modules.len() != 1 { fail illegal("JAAS config property contains ${modules.len()} login modules, should be 1 module") }
+    check_allowed(modules[0], properties)?
+    modules.pop() ?? fail illegal("JAAS config property does not contain any login modules")
+}

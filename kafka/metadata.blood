@@ -1,0 +1,299 @@
+/// What a client knows about the cluster, and when to ask for it again.
+namespace kafka.cluster
+
+@derive(Eq, Show)
+pub struct Node { pub id: i32, pub host: str, pub port: i32, pub rack: Option<str> = .None }
+
+@derive(Eq, Hash)
+pub struct TopicPartition { pub topic: str, pub partition: i32 }
+
+/// As Java prints it.
+impl Show for TopicPartition { fn show(tp: TopicPartition, mut out: str) { out.push("${tp.topic}-${tp.partition}") } }
+
+@derive(Eq, Show)
+pub struct Partition {
+    pub partition: i32
+    pub leader: Option<i32>
+    pub epoch: Option<i32>
+    pub replicas: Vec<i32>
+    pub isr: Vec<i32>
+    pub offline: Vec<i32>
+    pub error: i16
+}
+
+@derive(Eq, Show)
+pub struct Topic {
+    pub name: str
+    pub id: kafka.wire.Uuid
+    pub internal: bool
+    /// In the order of their numbers.
+    pub partitions: Vec<Partition>
+}
+
+pub struct Metadata {
+    pub cluster_id: Option<str>
+    pub nodes: Vec<Node>
+    pub controller: Option<i32>
+    pub topics: std.OrderedMap<str, Topic>
+    pub unauthorized: Vec<str>
+    pub invalid: Vec<str>
+    /// Goes up with every change, so that a caller can wait for the next one.
+    pub version: u64
+    /// The version that starting over left. It told nothing, so nobody who waits is woken for it.
+    pub restarted_at: u64
+    priv errors: std.Map<str, i16>
+    priv seen_epochs: std.Map<TopicPartition, i32>
+    priv bootstrap: Vec<Node>
+    priv refresh: kafka.Backoff
+    priv expire_ms: i64
+    priv last_refresh: i64
+    /// 0 until a broker has told something.
+    pub last_success: i64
+    priv failures: i64
+    /// Answers in a row that told nothing new.
+    priv repeats: i64
+    /// Which set of wanted topics a request was made for.
+    priv asked: u64
+    priv need_all: bool
+    priv need_new: bool
+}
+
+/// A request for metadata that is on its way.
+@derive(Copy, Eq, Show)
+pub struct Asked { priv asked: u64, pub only_new: bool }
+
+pub fn Metadata.new(refresh: kafka.Backoff, expire_ms: i64) -> Metadata {
+    Metadata {
+        cluster_id: .None, nodes: [], controller: .None, topics: std.OrderedMap.new(), unauthorized: [], invalid: [], version: 0, restarted_at: 0
+        errors: std.Map.new(), seen_epochs: std.Map.new(), bootstrap: [], refresh, expire_ms
+        last_refresh: 0, last_success: 0, failures: 0, repeats: 0, asked: 0, need_all: false, need_new: false
+    }
+}
+
+/// Starts from the configured addresses, which have no ids yet and get -1, -2 and so on.
+pub fn Metadata.start(mut m: Metadata, addresses: [(str, i32)]) {
+    m.bootstrap = []
+    let id: i32 = -1
+    for address in addresses {
+        m.bootstrap.push(Node { id, host: address.0.clone(), port: address.1 })
+        id -= 1
+    }
+    m.restart()
+}
+
+/// Forgets the cluster and starts from the configured addresses again.
+pub fn Metadata.restart(mut m: Metadata) {
+    m.need_all = true
+    m.version += 1
+    m.restarted_at = m.version
+    m.nodes = m.bootstrap.clone()
+    m.cluster_id = .None
+    m.controller = .None
+    m.topics = std.OrderedMap.new()
+    m.unauthorized = []
+    m.invalid = []
+}
+
+/// The configured addresses, as Java writes them in its log.
+pub fn Metadata.addresses(m: Metadata) -> str { "[${str.join(m.bootstrap.map({ n => "${n.host}:${n.port}" }), ", ")}]" }
+
+pub fn Metadata.is_wanted(m: Metadata) -> bool { m.need_all || m.need_new }
+
+/// Asks for everything again. `is_news` says that something changed, so waiting would only delay it.
+pub fn Metadata.want(mut m: Metadata, is_news: bool) {
+    m.need_all = true
+    if is_news { m.repeats = 0 }
+}
+
+/// Asks for topics that were not wanted before, without waiting.
+pub fn Metadata.want_new_topics(mut m: Metadata) {
+    m.last_refresh = 0
+    m.need_new = true
+    m.repeats = 0
+    m.asked += 1
+}
+
+/// How long until the next request, 0 when it is due.
+pub fn Metadata.wait_ms(mut m: Metadata, now: i64, dice: f64) -> i64 {
+    let expires = std.num.max<i64>(m.last_success + m.expire_ms - now, 0)
+    if expires == 0 { m.repeats = 0 }
+    let after_failure = m.last_refresh + m.refresh.delay(std.num.max<i64>(m.failures - 1, 0), dice) - now
+    let after_repeat = if m.repeats > 0 { m.last_refresh + m.refresh.delay(m.repeats - 1, dice) - now } else { m.last_refresh - now }
+    let allowed = std.num.max<i64>(std.num.max<i64>(after_failure, after_repeat), 0)
+    std.num.max<i64>(if m.is_wanted() { 0 } else { expires }, allowed)
+}
+
+/// What to ask for now: only the new topics when nothing else is due and there are any.
+pub fn Metadata.ask(m: Metadata, now: i64, has_new: bool) -> Asked {
+    Asked { asked: m.asked, only_new: has_new && !m.need_all && m.last_success + m.expire_ms > now }
+}
+
+pub fn Metadata.failed(mut m: Metadata, now: i64) {
+    m.last_refresh = now
+    m.failures += 1
+    m.repeats = 0
+}
+
+/// Takes an answer. `keep` says whether a topic is still wanted. `version` is the version of the answer.
+pub fn Metadata.update(mut m: Metadata, answer: kafka.messages.MetadataResponse, version: i16, asked: Asked, now: i64, keep: |str, bool, kafka.wire.Uuid| -> bool) {
+    m.need_new = asked.asked < m.asked
+    m.last_refresh = now
+    m.failures = 0
+    m.version += 1
+    if !asked.only_new {
+        m.need_all = false
+        m.last_success = now
+    }
+    m.repeats += 1
+
+    let before = std.mem.replace(mut m.topics, std.OrderedMap.new())
+    let unauthorized: Vec<str> = []
+    let invalid: Vec<str> = []
+    let errors: std.Map<str, i16> = std.Map.new()
+    let answered: std.Set<str> = std.Set.new()
+    for t in answer.topics {
+        // A topic asked for by id that does not exist comes without a name.
+        let .Some(name) = t.name else { continue }
+        let _ = answered.insert(name.clone())
+        if t.error_code != 0 { let _ = errors.insert(name.clone(), t.error_code) }
+        if !keep(name, t.is_internal, t.topic_id) { continue }
+        if t.error_code != 0 {
+            if is_stale_metadata(t.error_code) { m.need_all = true }
+            if t.error_code == INVALID_TOPIC { invalid.push(name.clone()) }
+            if t.error_code == TOPIC_AUTHORIZATION_FAILED { unauthorized.push(name.clone()) }
+            continue
+        }
+        let old = before.get(name) catch { _ => Topic { name: name.clone(), id: kafka.wire.NO_UUID, internal: false, partitions: [] } }
+        let is_other = t.topic_id != kafka.wire.NO_UUID && t.topic_id != old.id
+        let partitions: Vec<Partition> = []
+        for p in t.partitions {
+            // Before version 9 a broker could send an epoch from before a restart.
+            let epoch: Option<i32> = if version >= 9 && p.leader_epoch >= 0 { .Some(p.leader_epoch) } else { .None }
+            let fresh = Partition {
+                partition: p.partition_index
+                leader: if p.leader_id >= 0 { .Some(p.leader_id) } else { .None }
+                epoch
+                replicas: p.replica_nodes.clone(), isr: p.isr_nodes.clone(), offline: p.offline_replicas.clone()
+                error: p.error_code
+            }
+            if m.is_newer(name, p.partition_index, epoch, is_other) { partitions.push(fresh) } else {
+                for one in old.partitions { if one.partition == p.partition_index { partitions.push(one.clone()) } }
+            }
+            if is_stale_metadata(p.error_code) { m.need_all = true }
+        }
+        partitions.sort_by_key({ p => p.partition })
+        let _ = m.topics.insert(name.clone(), Topic { name: name.clone(), id: t.topic_id, internal: t.is_internal, partitions })
+    }
+    if asked.only_new {
+        for (name, topic) in before.entries() {
+            if !answered.contains(name) && keep(name, topic.internal, topic.id) { let _ = m.topics.insert(name.clone(), topic.clone()) }
+        }
+        for name in m.unauthorized { if !answered.contains(name) && keep(name, false, kafka.wire.NO_UUID) { unauthorized.push(name.clone()) } }
+        for name in m.invalid { if !answered.contains(name) && keep(name, false, kafka.wire.NO_UUID) { invalid.push(name.clone()) } }
+    }
+    m.unauthorized = unauthorized
+    m.invalid = invalid
+    m.errors = errors
+    m.cluster_id = answer.cluster_id.clone()
+    m.controller = if answer.controller_id >= 0 { .Some(answer.controller_id) } else { .None }
+    m.nodes = []
+    for b in answer.brokers { m.nodes.push(Node { id: b.node_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() }) }
+    let gone: Vec<TopicPartition> = []
+    for (tp, _) in m.seen_epochs.entries() { if !keep(tp.topic, false, kafka.wire.NO_UUID) { gone.push(tp.clone()) } }
+    for tp in gone { let _ = m.seen_epochs.remove(tp) }
+}
+
+priv const INVALID_TOPIC: i16 = 17
+priv const TOPIC_AUTHORIZATION_FAILED: i16 = 29
+
+/// Whether an answer may replace what is known of a partition. An answer can come from a broker that is behind.
+priv fn Metadata.is_newer(mut m: Metadata, topic: str, partition: i32, epoch: Option<i32>, is_other_topic: bool) -> bool {
+    let key = TopicPartition { topic: topic.clone(), partition }
+    let .Some(new) = epoch else {
+        let _ = m.seen_epochs.remove(key)
+        m.repeats = 0
+        return true
+    }
+    let seen: Option<i32> = try { .Some(m.seen_epochs.get(key)?) } catch { _ => .None }
+    if seen is .Some(old) && !is_other_topic {
+        if new < old { return false }
+        if new > old { m.repeats = 0 }
+    } else { m.repeats = 0 }
+    let _ = m.seen_epochs.insert(key, new)
+    true
+}
+
+/// Notes that a broker answered with a newer epoch, which means that the leader has moved.
+pub fn Metadata.saw_epoch(mut m: Metadata, tp: TopicPartition, epoch: i32) -> bool {
+    let old = m.seen_epochs.get(tp) ?? epoch
+    if epoch <= old { return false }
+    let _ = m.seen_epochs.insert(tp.clone(), epoch)
+    m.need_all = true
+    true
+}
+
+pub fn Metadata.last_epoch(m: Metadata, tp: TopicPartition) -> Option<i32> {
+    try { .Some(m.seen_epochs.get(tp)?) } catch { _ => .None }
+}
+
+/// Where a broker said that a partition has moved, without asking for metadata again.
+pub struct Moved { pub to: TopicPartition, pub leader: i32, pub epoch: i32 }
+
+pub fn Metadata.moved(mut m: Metadata, moves: [Moved], nodes: [Node]) -> Vec<TopicPartition> {
+    let known = nodes.to_vec()
+    for old in m.nodes { if !known.any({ n => n.id == old.id }) { known.push(old.clone()) } }
+    let done: Vec<TopicPartition> = []
+    for one in moves {
+        if one.leader < 0 || one.epoch < 0 || !known.any({ n => n.id == one.leader }) { continue }
+        if m.leader(one.to).epoch is .Some(now) && one.epoch <= now { continue }
+        let .Some(old) = m.partition(one.to) else { continue }
+        old.leader = .Some(one.leader)
+        old.epoch = .Some(one.epoch)
+        m.put_partition(one.to.topic, move old)
+        let _ = m.seen_epochs.insert(one.to.clone(), one.epoch)
+        done.push(one.to.clone())
+    }
+    if done.len() > 0 { m.nodes = known }
+    done
+}
+
+priv fn Metadata.put_partition(mut m: Metadata, topic: str, move p: Partition) {
+    let found = m.topics.remove(topic)
+    if move found is .Some(t) {
+        for i in 0..t.partitions.len() { if t.partitions[i].partition == p.partition { t.partitions[i] = p.clone() } }
+        let _ = m.topics.insert(topic.clone(), move t)
+    }
+}
+
+pub fn Metadata.topic(m: Metadata, name: str) -> Option<Topic> { try { .Some(m.topics.get(name)?.clone()) } catch { _ => .None } }
+
+pub fn Metadata.partition(m: Metadata, tp: TopicPartition) -> Option<Partition> {
+    let .Some(topic) = m.topic(tp.topic) else { return .None }
+    for p in topic.partitions { if p.partition == tp.partition { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn Metadata.node(m: Metadata, id: i32) -> Option<Node> {
+    for n in m.nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+@derive(Eq)
+pub struct Leader { pub node: Option<Node>, pub epoch: Option<i32> }
+
+/// The leader of a partition, unless a newer epoch than the known one was seen.
+pub fn Metadata.leader(m: Metadata, tp: TopicPartition) -> Leader {
+    let seen = m.last_epoch(tp)
+    let .Some(p) = m.partition(tp) else { return Leader { node: .None, epoch: seen } }
+    if seen is .Some(epoch) && (p.epoch ?? -1) != epoch { return Leader { node: .None, epoch: seen } }
+    let node: Option<Node> = if p.leader is .Some(id) { m.node(id) } else { .None }
+    Leader { node, epoch: p.epoch }
+}
+
+/// The error of a topic in the last answer.
+pub fn Metadata.error(m: Metadata, topic: str) -> i16 { m.errors.get(topic) ?? 0 }
+
+/// The errors that Java derives from `InvalidMetadataException`.
+pub fn is_stale_metadata(code: i16) -> bool {
+    match code { 3 | 5 | 6 | 9 | 13 | 56 | 72 | 74 | 80 | 83 | 84 | 100 | 103 => true, _ => false }
+}

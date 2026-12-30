@@ -1,0 +1,288 @@
+namespace kafka.security
+
+const CA_KEY: [u8; 32] = [7; 32]
+const LEAF_KEY: [u8; 32] = [9; 32]
+const DAY_NS: i64 = 86_400_000_000_000
+
+linear enum BrokerState {
+    Greeting { hs: tls.ServerHandshake }
+    Open { session: tls.Session }
+    Ended
+}
+
+/// The broker's side of a connection, in memory.
+linear struct Broker { state: BrokerState, received: std.bytes.Bytes, plain: std.bytes.Bytes, outgoing: std.bytes.Bytes }
+
+priv fn days(from: i64, to: i64) -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from * DAY_NS }, not_after: std.time.Timestamp { ns: to * DAY_NS } }
+}
+
+priv fn authority(key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "test ${key[0]}", key, serial: [1; 16], validity: days(0, 9000) })?
+}
+
+priv fn Broker.new(host: str, validity: tls.CertValidity) -> Broker fails { tls.CertWriteError, tls.ServerConfigError } {
+    let leaf = tls.cert_leaf_p256(host, validity, authority(CA_KEY)?, CA_KEY, LEAF_KEY, [2; 16])?
+    let id = tls.ServerIdentity.from_pem(tls.cert_pem(leaf), tls.p256_pkcs8_pem(LEAF_KEY)?, [host.clone()])?
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], fallback: .Some(0) })?
+    let hs = server.handshake([5; 32])
+    server.close()
+    Broker { state: .Greeting { hs: move hs }, received: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new() }
+}
+
+fn Broker.receive(mut b: Broker, bytes: [u8]) fails { tls.Error } {
+    b.received.push_bytes(bytes)
+    match std.mem.replace<BrokerState>(mut b.state, .Ended) {
+        .Ended => {}
+        .Greeting { hs } => match hs.step(mut b.received, mut b.outgoing)? {
+            .NeedMore { hs: next } => b.put(.Greeting { hs: move next })
+            .Established { session, peer: _ } => {
+                b.put(.Open { session: move session })
+                b.receive([])?
+            }
+        }
+        .Open { session } => {
+            let result = try { read_all(mut session, mut b.received, mut b.plain, mut b.outgoing)? }
+            b.put(.Open { session: move session })
+            if result is .Err(e) { fail e }
+        }
+    }
+}
+
+fn Broker.put(mut b: Broker, move state: BrokerState) { end_broker(std.mem.replace<BrokerState>(mut b.state, move state)) }
+
+fn Broker.take(mut b: Broker) -> Vec<u8> { std.mem.replace<std.bytes.Bytes>(mut b.outgoing, std.bytes.Bytes.new()).into_vec() }
+
+fn Broker.send(mut b: Broker, plain: [u8], is_last: bool) {
+    match std.mem.replace<BrokerState>(mut b.state, .Ended) {
+        .Open { session } => {
+            b.outgoing.reserve(tls.sealed_len(plain.len))
+            let _ = session.seal(plain, mut b.outgoing)
+            if is_last { session.close_notify_in_place(mut b.outgoing) }
+            b.put(.Open { session: move session })
+        }
+        other => b.put(move other)
+    }
+}
+
+priv fn end_broker(move state: BrokerState) {
+    match state {
+        .Greeting { hs } => { let _ = hs.abort() }
+        .Open { session } => session.abort()
+        .Ended => {}
+    }
+}
+
+fn Broker.drop(move b: Broker) {
+    let Broker { state, .. } = b
+    end_broker(move state)
+}
+
+priv fn pieces(bytes: Vec<u8>, size: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        out.push(bytes[at..end].to_vec())
+        at = end
+    }
+    out
+}
+
+/// Passes bytes in pieces of `size` both ways until neither side has any.
+priv fn talk(mut client: Tls, mut broker: Broker, size: u64) fails { kafka.Error } {
+    while true {
+        let up = client.take()
+        let refused = false
+        for piece in pieces(up, size) { broker.receive(piece) catch { _ => refused = true } }
+        let down = broker.take()
+        for piece in pieces(down, size) { client.receive(piece)? }
+        if refused || up.is_empty() && down.is_empty() { return }
+    }
+}
+
+priv fn settings_of(pairs: [(str, str)]) -> Settings {
+    let s = Settings { values: Map.new(), properties: Map.new() }
+    for (name, value) in pairs { s.values.insert(name.clone(), value.clone()) }
+    s
+}
+
+priv fn trust_in(ca: Vec<u8>) -> Settings fails { std.Malformed } {
+    settings_of([("ssl.truststore.type", "PEM"), ("ssl.truststore.certificates", std.text.from_utf8(tls.cert_pem(ca))?)])
+}
+
+/// A connection to `name`, whose broker has a certificate for `broker.test`, and what `work` says of it.
+priv fn connection(ca_key: [u8; 32], name: str, validity: tls.CertValidity, work: |mut Tls, mut Broker| -> Result<str, kafka.Error> from { work }) -> str
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed }
+{
+    let trust = Trust.new(trust_in(authority(ca_key)?)?)?
+    let broker = Broker.new("broker.test", validity)?
+    match try { trust.connect(name)? } {
+        .Ok(client) => {
+            let said = match work(mut client, mut broker) { .Ok(text) => text, .Err(e) => "$e" }
+            client.drop()
+            broker.drop()
+            said
+        }
+        .Err(e) => {
+            broker.drop()
+            fail e
+        }
+    }
+}
+
+priv fn meeting(ca_key: [u8; 32], name: str, validity: tls.CertValidity) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed } {
+    connection(ca_key, name, validity, |mut client, mut broker| {
+        let end = match try { talk(mut client, mut broker, 5000)? } {
+            .Ok(_) => if client.is_ready() { "ready" } else { "waiting" },
+            .Err(e) => "$e",
+        }
+        // The broker learns why.
+        match try { broker.receive(client.take())? } {
+            .Ok(_) => .Ok(end)
+            .Err(tls.Error.Alert { code, .. }) => .Ok("$end alert $code")
+            .Err(e) => .Ok("$end $e")
+        }
+    })?
+}
+
+test "a broker is known by its certificate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
+        assert meeting(CA_KEY, "broker.test", days(50, 200))? == "ready"
+        let failed = "SslAuthenticationException: SSL handshake failed: the certificate of the server"
+        assert meeting(CA_KEY, "other.test", days(50, 200))? == "$failed does not have the name that this client connects to alert 42"
+        assert meeting([8; 32], "broker.test", days(50, 200))? == "$failed is not signed by a trusted certificate alert 48"
+        assert meeting(CA_KEY, "broker.test", days(50, 60))? == "$failed has expired alert 45"
+        assert meeting(CA_KEY, "broker.test", days(150, 200))? == "$failed is not valid yet alert 45"
+    }
+}
+
+test "bytes pass in both directions, in any pieces, until the broker ends" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
+        for size in [1u64, 7, 16_000, 1_000_000] {
+            let said = connection(CA_KEY, "broker.test", days(50, 200), |mut client, mut broker| try {
+                assert !client.is_ready()
+                assert try { client.send([1])? } is .Err(_)
+                talk(mut client, mut broker, size)?
+                assert client.is_ready()
+                let long: Vec<u8> = [(i * 7 % 251).to_u8() for i in 0..70_000u64]
+                client.send(long)?
+                client.send([])?
+                talk(mut client, mut broker, size)?
+                assert broker.plain.view_of() == long[..]
+                broker.send(long, true)
+                talk(mut client, mut broker, size)?
+                assert client.read() == long
+                assert client.read().is_empty()
+                assert client.has_ended()
+                "done"
+            })?
+            assert said == "done"
+        }
+    }
+}
+
+test "the end of a client is a proper end for the broker" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
+        let trust = Trust.new(trust_in(authority(CA_KEY)?)?)?
+        let broker = Broker.new("broker.test", days(50, 200))?
+        let client = trust.connect("broker.test") catch { e => {
+            broker.drop()
+            fail e
+        } }
+        let met = try { talk(mut client, mut broker, 5000)? }
+        let last = client.close()
+        let read = try { broker.receive(last)? }
+        let is_ended = match std.mem.replace<BrokerState>(mut broker.state, .Ended) {
+            .Open { session } => {
+                let closed = session.peer_closed()
+                session.abort()
+                closed
+            }
+            other => {
+                end_broker(move other)
+                false
+            }
+        }
+        broker.drop()
+        assert met is .Ok(_)
+        assert read is .Ok(_)
+        assert is_ended
+    }
+}
+
+test "what a client does when the bytes are wrong" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
+        for (bytes, text) in [
+            ("0000000400000001", "SslAuthenticationException: SSL handshake failed: what came is not TLS"),
+            ("15030300020246", "SslAuthenticationException: SSL handshake failed: the server does not speak TLS 1.3, and this client speaks no other version"),
+            ("15030300020228", "SslAuthenticationException: SSL handshake failed: received fatal alert 40"),
+            ("15030300020100", "DisconnectException: SSL handshake status CLOSED during handshake UNWRAP"),
+        ] {
+            let answer = std.enc.hex_decode_vec(bytes)?
+            let said = connection(CA_KEY, "broker.test", days(50, 200), |mut client, mut _broker| try {
+                client.receive(answer)?
+                ""
+            })?
+            assert "$bytes $said" == "$bytes $text"
+        }
+        for has_data in [false, true] {
+            let said = connection(CA_KEY, "broker.test", days(50, 200), |mut client, mut broker| try {
+                talk(mut client, mut broker, 5000)?
+                if has_data {
+                    broker.send([1, 2], false)
+                    talk(mut client, mut broker, 5000)?
+                }
+                broker.send([3, 4], false)
+                let bytes = broker.take()
+                bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1
+                let why = match try { client.receive(bytes)? } { .Ok(_) => "", .Err(e) => "$e" }
+                "$why ${client.read()}"
+            })?
+            assert said == if has_data { "DisconnectException: the server broke a rule of TLS: BadRecordMac [1, 2]" } else { "SslAuthenticationException: Failed to process post-handshake messages: the server broke a rule of TLS: BadRecordMac []" }
+        }
+    }
+}
+
+test "a client with ssl configs that it cannot keep does not start" {
+    provide { std.sys.SystemFs, std.sys.TlsRoots.Empty } {
+        for (name, value, words) in [
+            ("ssl.enabled.protocols", "TLSv1.2", "It must have TLSv1.3. This client cannot do that"),
+            ("ssl.protocol", "TLSv9", "Java itself does not have it"),
+            ("ssl.cipher.suites", "TLS_AES_128_GCM_SHA256", "It leaves out TLS_AES_256_GCM_SHA384"),
+            ("ssl.endpoint.identification.algorithm", "", "Only https compares"),
+            ("ssl.provider", "BC", "It names a part of Java"),
+            ("ssl.engine.factory.class", "my.Factory", "Its value is the name of a Java class"),
+            ("ssl.trustmanager.algorithm", "x", "Java itself does not have it"),
+            ("ssl.keystore.key", "k", "InvalidConfigurationException: SSL private key can be specified only for PEM, but key store type is JKS."),
+            ("ssl.keystore.certificate.chain", "c", "InvalidConfigurationException: SSL certificate chain is specified, but private key is not specified"),
+            ("ssl.keystore.password", "p", "InvalidConfigurationException: SSL key store is not specified, but key store password is specified."),
+            ("ssl.keystore.location", "/x", "InvalidConfigurationException: SSL key store is specified, but key store password is not specified."),
+            ("ssl.client.id", "x", "KafkaException: The trust store has no certificate that this client can use"),
+        ] {
+            match try { Trust.new(settings_of([(name.clone(), value.clone())]))? } {
+                .Ok(_) => assert name == "refused"
+                .Err(e) => assert "$name $e".contains(words)
+            }
+        }
+        match try { Trust.new(settings_of([("ssl.keystore.type", "PEM"), ("ssl.keystore.location", "/x")]))? } {
+            .Ok(_) => assert false
+            .Err(e) => assert "$e" == "ConfigException: Invalid value /x for configuration ssl.keystore.location: TLS here has no certificate of the client. This client cannot do that"
+        }
+    }
+}
+
+test "without TLS the bytes stay as they are" {
+    let t = Tls.off()
+    let ready = t.is_ready()
+    let sent = try { t.send([1, 2])? }
+    let got = try { t.receive([3])? }
+    let (out, plain) = (t.take(), t.read())
+    let last = t.close()
+    assert ready && sent is .Ok(_) && got is .Ok(_)
+    assert (out, plain, last) == ([1u8, 2].to_vec(), [3u8].to_vec(), [])
+}

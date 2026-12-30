@@ -1,0 +1,172 @@
+/// What a share consumer records about itself, and tells the brokers that want to know.
+namespace kafka.share
+
+/// Something that Java's share consumer has a metric for. The state machines note it, and `Meters` records it.
+@derive(Copy)
+enum Fact {
+    /// The user called `poll` again after this time.
+    PolledAgain { after_ms: i64 }
+    /// A poll is over. `idle` is its part of the time since the one before it began.
+    Polled { idle: f64 }
+    Rebalanced
+    /// Acknowledgements on their way to a broker.
+    Acknowledged { count: u64 }
+    NotAcknowledged { count: u64 }
+    /// The user has everything of one answer.
+    Fetched { records: u64, bytes: u64 }
+    /// The network's side came around again.
+    Turned { after_ms: i64 }
+    NoteRead { waited_ms: i64 }
+    /// All notes that were there have been followed.
+    NotesFollowed { began: i64 }
+    ErrorRead { waited_ms: i64 }
+    ErrorsRead
+    RequestLeft { waited_ms: i64 }
+}
+
+struct Meters {
+    metrics: kafka.metrics.Metrics
+    links: kafka.metrics.Links
+    background: kafka.metrics.Set<kafka.metrics.Background>
+    beats: kafka.metrics.Set<kafka.metrics.Heartbeat>
+    polls: kafka.metrics.Set<kafka.metrics.SharePoll>
+    rebalances: kafka.metrics.Set<kafka.metrics.ShareRebalance>
+    fetches: kafka.metrics.Set<kafka.metrics.ShareFetch>
+    /// `None` when the user does not want it.
+    telemetry: Option<kafka.telemetry.Telemetry>
+}
+
+const PREFIX: str = "consumer-share"
+
+/// `started_at` is in milliseconds since 1970.
+fn Meters.new(client_id: str, windows: kafka.metrics.Windows, telemetry: Option<kafka.telemetry.Telemetry>, started_at: i64, now: i64) -> Meters {
+    let metrics = kafka.metrics.Metrics.new(client_id, windows, started_at, now)
+    let links = kafka.metrics.Links.open(mut metrics, "consumer", now)
+    let background = metrics.open<kafka.metrics.Background>(PREFIX, [], now)
+    let beats = metrics.open<kafka.metrics.Heartbeat>(PREFIX, [], now)
+    let polls = metrics.open<kafka.metrics.SharePoll>(PREFIX, [], now)
+    let rebalances = metrics.open<kafka.metrics.ShareRebalance>(PREFIX, [], now)
+    let fetches = metrics.open<kafka.metrics.ShareFetch>(PREFIX, [], now)
+    Meters { metrics, links, background, beats, polls, rebalances, fetches, telemetry: telemetry.clone() }
+}
+
+fn Meters.of(s: kafka.config.Settings, member_id: str, started_at: i64, now: i64) -> Meters {
+    let telemetry = kafka.telemetry.of_settings(s).map({ move t => {
+        t.label("group_member_id", member_id)
+        t
+    } })
+    Meters.new(s.text("client.id"), kafka.metrics.Windows { ms: s.long("metrics.sample.window.ms"), count: s.int("metrics.num.samples").to_i64() }, telemetry, started_at, now)
+}
+
+fn Meters.in_background(mut m: Meters, sensor: kafka.metrics.Background, value: i64, now: i64) { m.metrics.record(m.background, sensor, value.to_f64(), now) }
+
+fn Meters.take(mut m: Meters, facts: [Fact], now: i64) {
+    for fact in facts {
+        match fact {
+            .PolledAgain { after_ms } => m.metrics.record(m.polls, .TimeBetweenPoll, after_ms.to_f64(), now)
+            .Polled { idle } => m.metrics.record(m.polls, .PollIdleRatioAvg, idle, now)
+            .Rebalanced => m.metrics.record(m.rebalances, .RebalanceLatency, 0.0, now)
+            .Acknowledged { count } => m.metrics.record(m.fetches, .SentAcknowledgements, count.to_f64(), now)
+            .NotAcknowledged { count } => m.metrics.record(m.fetches, .FailedAcknowledgements, count.to_f64(), now)
+            .Fetched { records, bytes } => {
+                m.metrics.record(m.fetches, .RecordsFetched, records.to_f64(), now)
+                m.metrics.record(m.fetches, .BytesFetched, bytes.to_f64(), now)
+            }
+            .Turned { after_ms } => m.in_background(.TimeBetweenNetworkThreadPoll, after_ms, now)
+            .NoteRead { waited_ms } => m.in_background(.ApplicationEventQueueTime, waited_ms, now)
+            .NotesFollowed { began } => m.in_background(.ApplicationEventQueueProcessingTime, now - began, now)
+            .ErrorRead { waited_ms } => m.in_background(.BackgroundEventQueueTime, waited_ms, now)
+            // Taking them takes no time that could be measured.
+            .ErrorsRead => m.in_background(.BackgroundEventQueueProcessingTime, 0, now)
+            .RequestLeft { waited_ms } => m.in_background(.UnsentRequestsQueueTime, waited_ms, now)
+        }
+    }
+}
+
+/// Takes what happened on the connections.
+fn Meters.hear(mut m: Meters, readings: kafka.cluster.Readings, now: i64) {
+    m.links.record(mut m.metrics, readings)
+    for ms in kafka.metrics.throttles(readings) { m.metrics.record(m.fetches, .FetchThrottleTime, ms, now) }
+    for a in readings.answers {
+        if a.api == kafka.messages.ShareGroupHeartbeatRequest.API.key { m.metrics.record(m.beats, .HeartbeatLatency, a.ms.to_f64(), a.at) }
+        if a.api == kafka.messages.ShareFetchRequest.API.key {
+            m.metrics.record(m.fetches, .FetchLatency, a.ms.to_f64(), a.at)
+            m.links.record_latency(mut m.metrics, a.conn, a.ms, a.at)
+        }
+    }
+}
+
+/// How long ago that was, in whole seconds.
+priv fn seconds_since(at: Option<i64>, now: i64) -> f64 { if at is .Some(t) { ((now - t) / 1000).to_f64() } else { -1.0 } }
+
+/// How long there is nothing to tell the brokers.
+fn Meters.tell(mut m: Meters, mut c: kafka.cluster.Cluster<Tag>, now: i64, wall_ms: i64) -> i64 {
+    let taken = m.telemetry.take()
+    let .Some(telemetry) = taken else { return i64.MAX }
+    let wait = telemetry.step(mut m.metrics, mut c, now, wall_ms)
+    m.telemetry = .Some(telemetry)
+    wait
+}
+
+fn Meters.told(mut m: Meters, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    let taken = m.telemetry.take()
+    if move taken is .Some(telemetry) {
+        let _ = telemetry.hear(mut m.metrics, mut c, now)
+        m.telemetry = .Some(telemetry)
+    }
+}
+
+/// The last metrics go to the broker while the consumer closes.
+fn Meters.start_end(mut m: Meters) {
+    m.telemetry = m.telemetry.take().map({ move t => {
+        t.start_end()
+        t
+    } })
+}
+
+fn Meters.end(mut m: Meters) {
+    m.telemetry = m.telemetry.take().map({ move t => {
+        t.end()
+        t
+    } })
+}
+
+/// The id under which the brokers know this consumer's metrics.
+fn Meters.instance_id(m: Meters) -> Option<kafka.wire.Uuid> { if m.telemetry is .Some(t) { t.client_instance_id() } else { .None } }
+
+// What the core adds.
+
+fn Core.take_facts(mut k: Core) -> Vec<Fact> {
+    let out = std.mem.replace(mut k.facts, [])
+    for f in std.mem.replace(mut k.requests.facts, []) { out.push(f) }
+    for f in std.mem.replace(mut k.requests.buffer.facts, []) { out.push(f) }
+    for f in std.mem.replace(mut k.group.facts, []) { out.push(f) }
+    for f in std.mem.replace(mut k.post.facts, []) { out.push(f) }
+    out
+}
+
+/// Records what has happened since the last time.
+fn Core.measure(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    k.meters.take(k.take_facts(), now)
+    k.meters.hear(c.take_readings(), now)
+    k.meters.links.set_open(mut k.meters.metrics, c.open_connections(), now)
+    // An error gets its time here, where it came from.
+    while k.errors_at.len() < k.group.errors.len() { k.errors_at.push(now) }
+}
+
+/// Brings the metrics up to date that say how things are.
+fn Core.gauge(mut k: Core, now: i64) {
+    k.meters.take(k.take_facts(), now)
+    k.meters.in_background(.ApplicationEventQueueSize, k.notes.len().to_i64(), now)
+    k.meters.in_background(.BackgroundEventQueueSize, k.group.errors.len().to_i64(), now)
+    k.meters.in_background(.UnsentRequestsQueueSize, k.post.waiting.len().to_i64(), now)
+    k.meters.metrics.record(k.meters.polls, .LastPollSecondsAgo, seconds_since(k.polled_at, now), now)
+    k.meters.metrics.record(k.meters.beats, .LastHeartbeatSecondsAgo, seconds_since(k.group.beaten_at, now), now)
+}
+
+/// After a `turn`. Gives how long there is nothing to tell the brokers.
+fn Core.report(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64, wall_ms: i64) -> i64 {
+    k.measure(mut c, now)
+    k.gauge(now)
+    k.meters.tell(mut c, now, wall_ms)
+}

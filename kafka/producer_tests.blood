@@ -1,0 +1,256 @@
+namespace kafka.producer_tests
+
+struct World { p: kafka.producer.Producer<i32>, c: kafka.cluster.Cluster<kafka.producer.Tag>, b: kafka.memory.Broker, now: i64, ends: Vec<str> }
+
+fn world(options: kafka.producer.Options, partitions: i32) -> World { world_with(options, partitions, true) }
+
+fn world_with(options: kafka.producer.Options, partitions: i32, is_v2: bool) -> World {
+    let metadata = kafka.cluster.Metadata.new(options.retry, 300_000)
+    metadata.start([("memory", 9000)])
+    let c = kafka.cluster.Cluster.new<kafka.producer.Tag>(kafka.cluster.Options {
+        client_id: "p", reconnect: kafka.Backoff { first_ms: 50, most_ms: 1000 }, setup: kafka.Backoff { first_ms: 10_000, most_ms: 30_000 }
+        request_timeout_ms: options.request_timeout_ms, max_in_flight: options.max_in_flight, rebootstrap: true, rebootstrap_after_ms: 300_000, cluster_check: true, idle_ms: 540_000
+    }, move metadata, 7)
+    c.topics = .Names { names: [], auto_create: true }
+    let b = kafka.memory.Broker.new(2)
+    b.transaction_v2 = is_v2
+    b.create_topic("t", partitions)
+    let w = World { p: kafka.producer.Producer.new<i32>(options, 5), c, b, now: 1000, ends: [] }
+    let _ = w.p.use_topic("t", w.now)
+    w.run(100)
+    w
+}
+
+/// Lets `ms` pass, looking at the producer whenever it asked to be.
+fn World.run(mut w: World, ms: i64) {
+    let until = w.now + ms
+    while w.now <= until {
+        let wait = w.p.step(mut w.c, w.now)
+        let _ = w.c.start(w.now)
+        let _ = w.b.serve(mut w.c, w.now)
+        w.c.expire(w.now)
+        let done = w.c.take_done()
+        for one in done { w.p.handle(mut w.c, one, w.now) }
+        w.p.take_ends().drain_with({ move end => w.ends.push(match end.result {
+            .Ok(at) => "${end.waiter} at ${at.partition}:${at.offset}"
+            .Err(e) => "${end.waiter} ${e.kind}: ${e.message}"
+        }) })
+        if done.len() == 0 { w.now += std.num.min<i64>(std.num.max<i64>(wait, 1), 10) }
+    }
+}
+
+fn World.add(mut w: World, partition: Option<i32>, name: i32) fails { kafka.records.Error } {
+    let entry = kafka.producer.Entry { topic: "t", partition, timestamp: w.now, key: .None, value: .Some(std.bytes.of_str("value $name")), headers: [] }
+    let _ = w.p.add(entry, name, w.now)?
+}
+
+fn World.values(w: World, partition: u64) -> Vec<str> {
+    w.b.records("t", partition).map({ r => str.from_utf8_lossy(r.value ?? []) })
+}
+
+fn World.await(mut w: World, ticket: u64) -> str {
+    for _ in 0..500 {
+        if w.p.txn_result(ticket) is .Some(result) { return if result is .Some(e) { "${e.kind}: ${e.message}" } else { "done" } }
+        w.run(10)
+    }
+    "nothing ${w.b.seen.map({ s => "${s.0}v${s.1}" })}"
+}
+
+fn World.sequences(w: World, partition: u64) -> Vec<str> { w.b.origins("t", partition).map({ o => "${o.epoch}/${o.sequence}" }) }
+
+test "records of one partition arrive as one batch, in order" {
+    let w = world(kafka.producer.Options {}, 1)
+    for i in 0i32..3 { w.add(.Some(0), i)? }
+    w.run(50)
+    assert w.ends == ["0 at 0:0", "1 at 0:1", "2 at 0:2"]
+    assert w.values(0) == ["value 0", "value 1", "value 2"]
+    assert w.sequences(0) == ["0/0"]
+}
+
+test "order is kept and nothing is written twice when requests fail" {
+    let w = world(kafka.producer.Options { linger_ms: 0 }, 1)
+    let api = kafka.messages.ProduceRequest.API
+    w.b.fail_next(api, .Code { code: 7 })
+    w.b.fail_next(api, .HangUp)
+    w.b.fail_next(api, .Code { code: 19 })
+    for i in 0i32..5 {
+        w.add(.Some(0), i)?
+        w.run(20)
+    }
+    w.run(5000)
+    assert w.values(0) == ["value 0", "value 1", "value 2", "value 3", "value 4"]
+    assert w.ends == ["0 at 0:0", "1 at 0:1", "2 at 0:2", "3 at 0:3", "4 at 0:4"]
+}
+
+test "a batch that was written without an answer is not written again" {
+    let w = world(kafka.producer.Options { linger_ms: 0, request_timeout_ms: 1000 }, 1)
+    w.b.fail_next(kafka.messages.ProduceRequest.API, .NoAnswer)
+    w.add(.Some(0), 1)?
+    w.run(3000)
+    assert w.values(0) == ["value 1"]
+    assert w.ends == ["1 at 0:0"]
+}
+
+test "without idempotence and with one request at a time, order is kept too" {
+    let w = world(kafka.producer.Options { linger_ms: 0, idempotence: false, max_in_flight: 1 }, 1)
+    w.b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: 7 })
+    for i in 0i32..4 { w.add(.Some(0), i)? }
+    w.run(2000)
+    assert w.values(0) == ["value 0", "value 1", "value 2", "value 3"]
+    assert w.sequences(0)[0] == "-1/-1"
+}
+
+test "a record that cannot be sent in time fails with the words that Java uses" {
+    let w = world(kafka.producer.Options { linger_ms: 0, delivery_timeout_ms: 2000, request_timeout_ms: 1000 }, 1)
+    for _ in 0..100 { w.b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: 7 }) }
+    w.add(.Some(0), 1)?
+    w.run(2100)
+    assert w.ends.len() == 1
+    assert w.ends[0].starts_with("1 TimeoutException: Expiring 1 record(s) for t-0:200")
+    assert w.ends[0].ends_with(" ms has passed since batch creation. The request has not been sent, or no server response has been received yet.")
+}
+
+test "a batch that was given up leaves a gap, so the next ones get a new epoch" {
+    let w = world(kafka.producer.Options { linger_ms: 0, delivery_timeout_ms: 2000, request_timeout_ms: 1000 }, 1)
+    w.add(.Some(0), 0)?
+    w.run(100)
+    for _ in 0..100 { w.b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: 7 }) }
+    w.add(.Some(0), 1)?
+    w.run(2100)
+    w.b.forget_faults()
+    w.add(.Some(0), 2)?
+    w.run(1000)
+    assert w.values(0) == ["value 0", "value 2"]
+    assert w.sequences(0) == ["0/0", "1/0"]
+}
+
+test "a batch that is too large is split" {
+    let w = world(kafka.producer.Options { linger_ms: 5, batch_size: 300 }, 1)
+    w.b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: 10 })
+    for i in 0i32..8 { w.add(.Some(0), i)? }
+    w.run(2000)
+    let expected: Vec<str> = []
+    for i in 0i32..8 { expected.push("value $i") }
+    assert w.values(0) == expected
+    assert w.ends.len() == 8
+}
+
+test "a new leader is followed at once" {
+    let w = world(kafka.producer.Options { linger_ms: 0 }, 1)
+    w.b.move_leader("t", 0, 1)
+    w.add(.Some(0), 1)?
+    w.run(90)
+    assert w.ends == ["1 at 0:0"]
+}
+
+test "records without a key stay on one partition for a batch's worth" {
+    let w = world(kafka.producer.Options { batch_size: 1000 }, 4)
+    for i in 0i32..400 {
+        w.add(.None, i)?
+        w.run(1)
+    }
+    w.run(100)
+    assert w.ends.len() == 400
+    let used = 0i32
+    for p in 0u64..4 {
+        let batches = w.b.origins("t", p).len()
+        if batches > 0 { used += 1 }
+    }
+    assert used == 4
+}
+
+test "a refused partition fails its records and leaves the producer usable" {
+    let w = world(kafka.producer.Options { linger_ms: 0 }, 1)
+    w.b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: 29 })
+    w.add(.Some(0), 1)?
+    w.run(500)
+    w.add(.Some(0), 2)?
+    w.run(500)
+    std.test.assert_eq_str("", w.ends[0], "1 TopicAuthorizationException: Not authorized to access topics: [t]")
+    std.test.assert_eq_str("", w.ends[1], "2 at 0:0")
+}
+
+fn transactional() -> kafka.producer.Options { kafka.producer.Options { linger_ms: 0, transactional_id: .Some("x") } }
+
+fn started(is_v2: bool) -> World needs { std.test.Asserts } fails { kafka.Error } {
+    let w = world_with(transactional(), 2, is_v2)
+    let ticket = w.p.init_transactions()?
+    std.test.assert_eq_str("", w.await(ticket), "done")
+    w.p.see_features(true)
+    w
+}
+
+fn World.write(mut w: World, partition: i32, name: i32) fails { kafka.Error, kafka.records.Error } {
+    w.add(.Some(partition), name)?
+    w.p.join(kafka.cluster.TopicPartition { topic: "t", partition })?
+}
+
+test "a committed transaction is read and an aborted one is not" {
+    let w = started(true)?
+    w.p.begin()?
+    w.write(0, 1)?
+    w.write(1, 2)?
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    w.p.begin()?
+    w.write(0, 3)?
+    w.run(100)
+    std.test.assert_eq_str("", w.await(w.p.abort_transaction()?), "done")
+    w.p.begin()?
+    w.write(0, 4)?
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    assert w.values(0) == ["value 1", "value 4"]
+    assert w.values(1) == ["value 2"]
+    assert w.sequences(0) == ["0/0", "0/-1", "1/0", "1/-1", "2/0", "2/-1"]
+}
+
+test "offsets become visible with the transaction" {
+    let w = started(true)?
+    let offset = (kafka.cluster.TopicPartition { topic: "t", partition: 0 }, kafka.consumer.OffsetAndMetadata { offset: 42 })
+    w.p.begin()?
+    std.test.assert_eq_str("", w.await(w.p.send_offsets([offset.clone()], kafka.consumer.GroupMetadata { group_id: "g" })?), "done")
+    assert w.b.committed("g", "t", 0) == .None
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    assert w.b.committed("g", "t", 0) == .Some(42)
+}
+
+test "an empty transaction is not told to any broker" {
+    let w = started(true)?
+    w.p.begin()?
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    assert !w.b.seen.any({ s => s.0 == 26 })
+}
+
+test "a producer that was replaced is told so" {
+    let w = started(true)?
+    w.p.begin()?
+    w.b.fail_next(kafka.messages.EndTxnRequest.API, .Code { code: 90 })
+    w.write(0, 1)?
+    let answer = w.await(w.p.commit()?)
+    assert answer.starts_with("ProducerFencedException: ")
+    let next = try { w.p.begin()? }
+    assert next is .Err(e) && e.kind == .ProducerFenced
+}
+
+test "transactions on brokers with the first version" {
+    let w = started(false)?
+    w.p.begin()?
+    w.b.fail_next(kafka.messages.AddPartitionsToTxnRequest.API, .Code { code: 51 })
+    w.write(0, 1)?
+    w.write(1, 2)?
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    w.p.begin()?
+    w.write(0, 3)?
+    std.test.assert_eq_str("", w.await(w.p.commit()?), "done")
+    assert w.values(0) == ["value 1", "value 3"]
+    assert w.b.seen.any({ s => s == (26, 4) })
+    assert w.b.seen.any({ s => s.0 == 24 })
+}
+
+test "calls in the wrong order are refused with the words that Java uses" {
+    let w = started(true)?
+    let early = try { w.p.commit()? }
+    assert early is .Err(e) && e.message == "TransactionalId x: Invalid transition attempted from state READY to state COMMITTING_TRANSACTION"
+    w.p.begin()?
+    let twice = try { w.p.begin()? }
+    assert twice is .Err(e) && e.message == "TransactionalId x: Invalid transition attempted from state IN_TRANSACTION to state IN_TRANSACTION"
+}

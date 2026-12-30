@@ -1,0 +1,134 @@
+/// The numbers that a client keeps about itself: Java's statistics, with the same windows. It has no
+/// lock and reads no clock. It belongs to the state of its client, whose lock protects it too.
+namespace kafka.metrics
+
+/// What becomes of the values of the last windows.
+@derive(Copy, Eq, Show)
+pub enum Fold { Avg, Max, Min, Sum, Count }
+
+/// `Hour` also has windows of an hour of its own.
+@derive(Copy, Eq, Show)
+pub enum Per { Second, Nanosecond, Hour }
+
+@derive(Copy, Eq, Show)
+pub enum Stat {
+    /// The values of the last windows as one.
+    Recent(Fold)
+    /// The same, divided by the time that they took.
+    Rate(Fold, Per)
+    /// A sum per second that does not take the time before the first value into account.
+    SimpleRate
+    /// The sum of all values since the start.
+    Total
+    /// How many values there were since the start.
+    Times
+    /// The last value. The others are the same for whole numbers and for text.
+    Last
+    Whole
+    Text
+}
+
+/// `metrics.sample.window.ms` and `metrics.num.samples`.
+@derive(Copy)
+pub struct Windows { pub ms: i64 = 30_000, pub count: i64 = 2 }
+
+@derive(Copy)
+priv struct Sample { value: f64, count: i64, from_ms: i64, last_ms: i64 }
+
+/// The values that one metric has got.
+pub struct Series {
+    pub stat: Stat
+    priv samples: Vec<Sample>
+    priv current: u64
+    priv total: f64
+}
+
+pub fn Series.new(stat: Stat) -> Series { Series { stat, samples: [], current: 0, total: 0.0 } }
+
+const HOUR_MS: i64 = 3_600_000
+
+priv fn Series.fold(s: Series) -> Option<Fold> {
+    match s.stat {
+        .Recent(fold) => .Some(fold)
+        .Rate(fold, _) => .Some(fold)
+        .SimpleRate => .Some(.Sum)
+        _ => .None
+    }
+}
+
+priv fn Series.window_ms(s: Series, w: Windows) -> i64 { if s.stat is .Rate(_, .Hour) { HOUR_MS } else { w.ms } }
+
+priv fn start_of(fold: Fold) -> f64 {
+    match fold {
+        .Max => std.f64.NEG_INFINITY
+        .Min => std.f64.MAX
+        _ => 0.0
+    }
+}
+
+priv fn fresh(fold: Fold, now: i64) -> Sample { Sample { value: start_of(fold), count: 0, from_ms: now, last_ms: now } }
+
+priv fn join(fold: Fold, a: f64, b: f64) -> f64 {
+    match fold {
+        .Max => std.f64.maximum(a, b)
+        .Min => std.f64.minimum(a, b)
+        _ => a + b
+    }
+}
+
+pub fn Series.record(mut s: Series, value: f64, w: Windows, now: i64) {
+    let .Some(fold) = s.fold() else {
+        s.total = match s.stat {
+            .Total => s.total + value
+            .Times => s.total + 1.0
+            _ => value
+        }
+        return
+    }
+    if s.samples.len() == 0 { s.samples.push(fresh(fold, now)) }
+    if now - s.samples[s.current].from_ms >= s.window_ms(w) {
+        // One more than is asked for, so that a full number of windows is left while the newest fills.
+        s.current = (s.current + 1) % (w.count.to_u64() + 1)
+        if s.current >= s.samples.len() { s.samples.push(fresh(fold, now)) } else { s.samples[s.current] = fresh(fold, now) }
+    }
+    let at = s.samples[s.current]
+    s.samples[s.current] = Sample { value: join(fold, at.value, if fold == .Count { 1.0 } else { value }), count: at.count + 1, from_ms: at.from_ms, last_ms: now }
+}
+
+/// What the metric says now. Forgets the windows that are too old.
+pub fn Series.measure(mut s: Series, w: Windows, now: i64) -> f64 {
+    let .Some(fold) = s.fold() else { return s.total }
+    let window_ms = s.window_ms(w)
+    // Java starts the first window of a rate when somebody first looks at it.
+    if s.samples.len() == 0 && !(s.stat is .Recent(_)) { s.samples.push(fresh(fold, now)) }
+    for i in 0u64..s.samples.len() { if now - s.samples[i].last_ms >= w.count * window_ms { s.samples[i] = fresh(fold, now) } }
+    let value = start_of(fold)
+    let count: i64 = 0
+    let oldest = now
+    for sample in s.samples {
+        value = join(fold, value, sample.value)
+        count += sample.count
+        oldest = std.num.min<i64>(oldest, sample.from_ms)
+    }
+    if fold == .Avg { value = value / count.to_f64() }
+    if count == 0 && fold != .Sum && fold != .Count { value = std.f64.NAN }
+    match s.stat {
+        .Rate(_, per) => value / in_units(elapsed_ms(now - oldest, window_ms, w.count - 1), per)
+        .SimpleRate => value / in_units(std.num.max<i64>(now - oldest, window_ms), .Second)
+        _ => value
+    }
+}
+
+/// A rate is not divided by less than all windows but one, so that it does not start far too high.
+priv fn elapsed_ms(elapsed: i64, window_ms: i64, least: i64) -> i64 {
+    let full = if window_ms > 0 { elapsed / window_ms } else { least }
+    std.num.max<i64>(if full < least { elapsed + (least - full) * window_ms } else { elapsed }, 1)
+}
+
+priv fn in_units(ms: i64, per: Per) -> f64 {
+    match per {
+        .Second => ms.to_f64() / 1000.0
+        .Nanosecond => ms.to_f64() * 1000.0 * 1000.0
+        .Hour => ms.to_f64() / (60.0 * 60.0 * 1000.0)
+    }
+}

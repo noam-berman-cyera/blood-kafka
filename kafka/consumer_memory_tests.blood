@@ -1,0 +1,119 @@
+namespace kafka.consumer_memory_tests
+
+fn tp(partition: i32) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: "orders", partition } }
+
+test "a consumer reads what a producer wrote, seeks and tells where it is" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex({ mut b => b.create_topic("orders", 2) })
+    let none: Vec<(str, str)> = []
+    let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest")]
+    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+        provide { kafka.Producer.Memory(broker, none), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            for i in 0i32..5 { kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(i % 2), key: .Some(std.bytes.of_str("k$i")), value: .Some(std.bytes.of_str("v$i")) })?.get()? }
+            kafka.Consumer.assign([tp(0), tp(1)])?
+            let seen: Vec<str> = []
+            while seen.len() < 5 { for r in kafka.Consumer.poll<str, str>(1000)?.records { seen.push("${r.partition}/${r.offset} ${r.key}=${r.value}") } }
+            seen.sort()
+            assert seen == ["0/0 k0=v0", "0/1 k2=v2", "0/2 k4=v4", "1/0 k1=v1", "1/1 k3=v3"]
+            assert kafka.Consumer.position(tp(0), .None)? == 3
+            kafka.Consumer.seek(tp(0), 1)?
+            assert kafka.Consumer.poll<str, str>(1000)?.records.map({ r => r.value.clone() }) == ["v2", "v4"]
+            assert kafka.Consumer.end_offsets([tp(0), tp(1)], .None)?.map({ e => e.1 }) == [3, 2]
+            assert kafka.Consumer.beginning_offsets([tp(1)], .None)?.map({ e => e.1 }) == [0]
+            kafka.Consumer.close(.None, .Default)?
+            let again = try { kafka.Consumer.state()? }
+            assert again is .Err(e) && e.message == "This consumer has already been closed."
+        }
+    }
+}
+
+test "a refused consumer says why and tries again with pauses" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex({ mut b => {
+        b.create_topic("orders", 1)
+        b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" })
+    } })
+    let started = std.sync.wait_clock_ns()
+    let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest"), ("metadata.recovery.rebootstrap.trigger.ms", "100")]
+    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+        provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            for _ in 0i32..3 {
+                let why = try { let _ = kafka.Consumer.end_offsets([tp(0)], .Some(1000))?; "" } catch { e => "$e" }
+                std.test.assert_eq_str("", why, "SaslAuthenticationException: no")
+            }
+        }
+    }
+    let took_ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    let looks = std.sync.Shared.with_mutex(broker, { mut b => b.looks })
+    // The client looks twice in a round, and has a round every reconnect.backoff.ms, which is 50, and a few around each attempt.
+    assert looks <= (took_ms / 50 + 30) * 2
+}
+
+test "calls end in time when no broker can be reached, also while the client starts over" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex({ mut b => {
+        b.create_topic("orders", 1)
+        b.refuses = .Some(kafka.Error { kind: .Disconnect, message: "" })
+    } })
+    let settings: Vec<(str, str)> = [("metadata.recovery.rebootstrap.trigger.ms", "50"), ("default.api.timeout.ms", "500")]
+    let started = std.sync.wait_clock_ns()
+    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+        provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            let _ = try { let _ = kafka.Consumer.end_offsets([tp(0)], .None)? }
+            let _ = try { let _ = kafka.Consumer.partitions_for("orders", .None)? }
+        }
+    }
+    let took_ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    let looks = std.sync.Shared.with_mutex(broker, { mut b => b.looks })
+    assert took_ms < 5000
+    assert looks <= (took_ms / 50 + 30) * 2
+}
+
+layer Shouts: kafka.consumer.Interceptors {
+    fn consume(move records: Vec<kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>) -> Vec<kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> {
+        records.map({ r => {
+            let copy = r.clone()
+            copy.value = .Some(std.bytes.of_str("${kafka.wire.text_of(r.value.clone() ?? [])}!"))
+            copy
+        } })
+    }
+}
+
+fn say(partition: i32, value: Vec<u8>) needs { kafka.Producer } fails { kafka.Error } {
+    let _ = kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(partition), value: .Some(value.clone()) })?.get()?;
+}
+
+test "a record that cannot be read stops the consumer there until it seeks past it" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex({ mut b => b.create_topic("orders", 1) })
+    let none: Vec<(str, str)> = []
+    let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest")]
+    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+        provide { kafka.Producer.Memory(broker, none), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None } {
+            say(0, [0, 0, 0, 7])?
+            say(0, std.bytes.of_str("seven"))?
+            say(0, [0, 0, 0, 9])?
+            provide { kafka.consumer.Interceptors.None } {
+                kafka.Consumer.assign([tp(0)])?
+                let seen: Vec<i32> = []
+                while seen.len() < 1 { for r in kafka.Consumer.poll<Option<Vec<u8>>, i32>(1000)?.records { seen.push(r.value) } }
+                assert seen == [7]
+                assert kafka.Consumer.position(tp(0), .None)? == 1
+                for _ in 0i32..2 {
+                    let why = try { let _ = kafka.Consumer.poll<Option<Vec<u8>>, i32>(1000)?; "" } catch { e => "$e" }
+                    std.test.assert_eq_str("", why, "RecordDeserializationException: Error deserializing VALUE for partition orders-0 at offset 1. If needed, please seek past the record to continue consumption.")
+                }
+                kafka.Consumer.seek(tp(0), 2)?
+                assert kafka.Consumer.poll<Option<Vec<u8>>, i32>(1000)?.records.map({ r => r.value }) == [9]
+            }
+            provide { Shouts } {
+                kafka.Consumer.seek(tp(0), 1)?
+                assert kafka.Consumer.poll<Option<Vec<u8>>, str>(1000)?.records.map({ r => r.value.clone() })[0] == "seven!"
+            }
+        }
+    }
+}

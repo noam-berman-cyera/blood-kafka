@@ -1,0 +1,133 @@
+/// Plays the runs that `java/Telemetry.java` printed: after every step the state, the times and the bytes of a
+/// request must be those of the Java client.
+namespace kafka.telemetry_tests
+
+/// The recordings run on a clock of their own, which is this far behind the one that Java used.
+const BEHIND: i64 = 1_600_000_000_000
+
+struct Run { t: kafka.telemetry.Telemetry, m: kafka.metrics.Metrics, links: kafka.metrics.Links }
+
+fn number(text: str) -> i64 { std.num.parse_i64(text) catch { _ => i64.MIN } }
+
+fn start(cells: [str]) -> Run fails { kafka.Error } {
+    let wall = number(cells[1])
+    let given: Vec<(str, str)> = [("bootstrap.servers", "h:1"), ("client.id", "c1")]
+    if cells.len() > 2 && cells[2] != "" { given.push(("transactional.id", cells[2].clone())) }
+    if cells.len() > 3 && cells[3] != "" { given.push(("client.rack", cells[3].clone())) }
+    let t = kafka.telemetry.of_settings(kafka.config.Settings.producer(given)?) ?? kafka.telemetry.Telemetry.new([])
+    let m = kafka.metrics.Metrics.new("c1", kafka.metrics.Windows {}, wall, wall - BEHIND)
+    let links = kafka.metrics.Links.open(mut m, "producer", wall - BEHIND)
+    Run { t, m, links }
+}
+
+fn sensor(name: str) -> kafka.metrics.Network {
+    match name {
+        "BytesSent" => .BytesSent
+        "BytesReceived" => .BytesReceived
+        "RequestsSent" => .RequestsSent
+        "ResponsesReceived" => .ResponsesReceived
+        "SelectTime" => .SelectTime
+        _ => .IoTime
+    }
+}
+
+fn guest(name: str) -> kafka.metrics.Name { kafka.metrics.Name { name: name.clone(), group: "My-Group", tags: [("App-Tag", "ü-$name")] } }
+
+fn Run.note(mut r: Run, what: kafka.metrics.Network, value: f64, now: i64) {
+    r.links.record(mut r.m, kafka.cluster.Readings { all: [kafka.cluster.Reading { what, conn: 7, value, at: now }] })
+}
+
+/// A sum over the metrics, because their order means nothing.
+fn hash(payload: Vec<u8>) -> i64 fails { kafka.wire.Error } {
+    let sum: u64 = 0
+    let source = kafka.wire.Reader.of(payload.clone())
+    while source.left() > 0 {
+        assert source.unsigned_varint()? == 10
+        let size = source.unsigned_varint()?.to_u64()
+        let h: u64 = 1
+        for b in source.raw(size)? { h = h.wrapping_mul(31).wrapping_add(b.to_u64()) }
+        sum = sum.wrapping_add(h)
+    }
+    sum.to_i64()
+}
+
+fn say(asked: Option<kafka.telemetry.Ask>) -> str fails { kafka.wire.Error, kafka.records.Error } {
+    let .Some(ask) = asked else { return " nothing" }
+    match ask {
+        .Subscription { request } => " subscription ${request.client_instance_id}"
+        .Push { request } => {
+            let codec = kafka.records.Codec.of(request.compression_type.to_i16()) ?? .None
+            let payload = kafka.records.decompress(request.metrics, codec, 2)?
+            " push ${request.client_instance_id} ${request.subscription_id} ${request.terminating} ${request.compression_type} ${payload.len()} ${hash(payload)?}"
+        }
+    }
+}
+
+fn Run.step(mut r: Run, cells: [str]) -> str fails { kafka.wire.Error, kafka.records.Error } {
+    let wall = number(cells[1])
+    let now = wall - BEHIND
+    let said = ""
+    match cells[0] {
+        "record" => {
+            let value = number(cells[3]).to_f64()
+            r.note(sensor(cells[2]), value, now)
+            if cells.len() > 4 { r.m.record_registered(guest(cells[4]), value, now) }
+        }
+        "node" => r.note(.ConnectionsCreated, 1.0, now)
+        "guest" => {
+            let stat: kafka.metrics.Stat = match cells[3] { "Total" => .Total, "Last" => .Last, "Times" => .Times, _ => .Whole }
+            r.m.register(guest(cells[2]), stat, now)
+            if stat == .Whole { r.m.record_registered(guest(cells[2]), number(cells[4]).to_f64(), now) }
+        }
+        "leave" => r.m.unregister(guest(cells[2]))
+        "label" => r.t.label("group_member_id", cells[2])
+        "ask" => said = say(r.t.ask(mut r.m, now, wall))?
+        "subscribed" => {
+            let half = number(cells[3]).to_u64()
+            let accepts: Vec<i8> = []
+            for one in cells[7].split(",") { if one != "" { accepts.push(number(one).to_i8()) } }
+            r.t.subscribed(mut r.m, kafka.messages.GetTelemetrySubscriptionsResponse {
+                error_code: number(cells[2]).to_i16(), client_instance_id: kafka.wire.Uuid { hi: half, lo: half }, subscription_id: number(cells[4]).to_i32()
+                push_interval_ms: number(cells[5]).to_i32(), delta_temporality: cells[6] == "true", accepted_compression_types: accepts
+                requested_metrics: if cells[8] == "" { [] } else { cells[8].split(",") }
+            }, now, number(cells[9]).to_f64() / 8.0)
+        }
+        "pushed" => r.t.pushed(number(cells[2]).to_i16(), now)
+        "failed" => r.t.failed(cells[2] == "true", now)
+        _ => r.t.start_end()
+    }
+    let state = match r.t.state {
+        .SubscriptionNeeded => "SUBSCRIPTION_NEEDED"
+        .SubscriptionInProgress => "SUBSCRIPTION_IN_PROGRESS"
+        .PushNeeded => "PUSH_NEEDED"
+        .PushInProgress => "PUSH_IN_PROGRESS"
+        .TerminatingPushNeeded => "TERMINATING_PUSH_NEEDED"
+        .TerminatingPushInProgress => "TERMINATING_PUSH_IN_PROGRESS"
+        .Terminated => "TERMINATED"
+    }
+    let wait = r.t.wait_ms(now, 30_000)
+    let last = if r.t.last_ms == 0 { 0 } else { r.t.last_ms + BEHIND }
+    "$state $wait ${r.t.is_enabled} ${r.t.interval_ms} $last$said"
+}
+
+test "the telemetry does and says what Java's does" {
+    provide { std.sys.SystemFs } {
+        let run: Option<Run> = .None
+        let steps = 0u64
+        for line in std.sys.Fs.read_text("kafka/testdata/telemetry.txt")?.lines() {
+            let halves = line.split("\t=\t")
+            let cells = halves[0].split("\t")
+            if cells[0] == "run" {
+                run = .Some(start(cells)?)
+                continue
+            }
+            let taken = std.mem.replace(mut run, .None)
+            let .Some(r) = taken else { assert false }
+            let got = r.step(cells)?
+            steps += 1
+            std.test.assert_eq_str(line, got, halves[1])
+            run = .Some(r)
+        }
+        assert steps == 3647
+    }
+}

@@ -1,0 +1,105 @@
+namespace kafka_compare
+
+/// Sends records of every sort and prints where each one is, as `partition offset key value`. The
+/// records of the aborted transaction are not printed: a reader must not see them.
+pub fn produce(port: u16, topic: str) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
+    create(port, topic, 3)?
+    for codec in ["none", "gzip", "snappy", "lz4", "zstd"].to_vec() {
+        provide { kafka.Producer.Live([("bootstrap.servers", "localhost:$port"), ("compression.type", codec.clone()), ("batch.size", "2000")]) } {
+            let inbox = kafka.Producer.inbox()
+            for i in 0u64..400 {
+                let key: Option<Vec<u8>> = if i % 2 == 0 { .Some(std.bytes.of_str("$codec-$i")) } else { .None }
+                kafka.Producer.send_into(kafka.Record { topic: topic.clone(), key, value: .Some(std.bytes.of_str("$codec value $i")) }, inbox, i)?
+            }
+            for _ in 0..400 {
+                let .Some(next) = kafka.Producer.next_delivery(inbox, 30_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
+                let at = next.result?
+                std.sys.Stdio.write_out("${at.partition} ${at.offset} ${if next.tag % 2 == 0 { "$codec-${next.tag}" } else { "null" }} $codec value ${next.tag}\n")?
+            }
+        }
+    }
+    provide { kafka.Producer.Live([("bootstrap.servers", "localhost:$port"), ("transactional.id", "made-by-blood")]) } {
+        kafka.Producer.init_transactions()?
+        for round in 0..4 {
+            kafka.Producer.begin_transaction()?
+            let one = kafka.Producer.send(kafka.Record { topic: topic.clone(), partition: .Some(round.to_i32() % 3), value: .Some(std.bytes.of_str("transaction $round")) })?
+            if round % 2 == 0 {
+                let at = one.get()?
+                kafka.Producer.commit_transaction()?
+                std.sys.Stdio.write_out("${at.partition} ${at.offset} null transaction $round\n")?
+            } else {
+                let _ = one.get()?
+                kafka.Producer.abort_transaction()?
+            }
+        }
+    }
+}
+
+fn create(port: u16, name: str, partitions: i32) needs { std.sys.Net, std.sys.Dns } fails { kafka.net.Error, kafka.Error } {
+    let link = kafka.net.Link.open("localhost", port, "compare", 5000)?
+    defer kafka.net.Link.close(move link)
+    let made = link.call<kafka.messages.CreateTopicsRequest, kafka.messages.CreateTopicsResponse>(kafka.messages.CreateTopicsRequest {
+        topics: [kafka.messages.CreateTopicsRequest.CreatableTopic { name: name.clone(), num_partitions: partitions, replication_factor: 1 }]
+        timeout_ms: 5000
+    }, "CREATE_TOPICS")?
+    let code = made.topics[0].error_code
+    if code != 0 { fail kafka.Error { kind: .Kafka, message: "create $name: ${kafka.code_name(code)}" } }
+}
+
+/// Sends numbered records for some seconds, whatever happens to the broker meanwhile, and prints those that were written.
+pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
+    // With configs from a file the topic is there already, because `create` connects without any.
+    if more.len() == 0 { create(port, topic, 1)? }
+    let settings = more.clone()
+    settings.push(("bootstrap.servers", "localhost:$port"))
+    provide { kafka.Producer.Live(settings), Printed } {
+        let inbox = kafka.Producer.inbox()
+        let sent = 0u64
+        let until = kafka.net.now_ms() + seconds * 1000
+        while kafka.net.now_ms() < until {
+            kafka.Producer.send_into(kafka.record(topic, (), "$sent")?, inbox, sent)?
+            sent += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let failed = 0u64
+        for _ in 0..sent {
+            let .Some(next) = kafka.Producer.next_delivery(inbox, 130_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
+            match next.result {
+                .Ok(at) => std.sys.Stdio.write_out("0 ${at.offset} null ${next.tag}\n")?
+                .Err(e) => { failed += 1; std.sys.Stdio.eprintln("${next.tag}: $e") }
+            }
+        }
+        std.sys.Stdio.eprintln("sent $sent, failed $failed")
+    }
+}
+
+/// Reads a topic as the only member of a group for some seconds, and prints its records like `../java/ReadAll.java`.
+pub fn follow(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, std.sys.IoError } {
+    let settings = more.clone()
+    for one in [("bootstrap.servers", "localhost:$port"), ("group.id", "$topic-group"), ("auto.offset.reset", "earliest")] { settings.push((one.0.clone(), one.1.clone())) }
+    provide { Printed, kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?) } { provide { kafka.Consumer.Live(settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        kafka.Consumer.subscribe([topic.clone()])?
+        let until = kafka.net.now_ms() + seconds * 1000
+        while kafka.net.now_ms() < until {
+            for r in kafka.Consumer.poll<Option<str>, str>(200)?.records { std.sys.Stdio.write_out("${r.partition} ${r.offset} ${r.key ?? "null"} ${r.value}\n")? }
+        }
+        kafka.Consumer.close(.None, .Default)?
+    } }
+}
+
+/// Prints the log, so that a script can see what happened to the connections.
+layer Printed: std.Log needs { std.sys.Stdio, std.Log } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level != .Trace && level != .Debug }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) { std.sys.Stdio.eprintln("$level $msg") }
+    ..
+}
+
+/// The lines `name=value` of a file.
+pub fn configs_in(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let at = line.find("=") catch { _ => continue }
+        out.push((line[..at].clone(), line[at + 1..].clone()))
+    }
+    out
+}

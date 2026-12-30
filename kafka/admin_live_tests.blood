@@ -1,0 +1,54 @@
+/// The admin client as programs use it, with its thread, over a cluster in memory.
+namespace kafka.admin_live_tests
+
+test "a program manages topics, and a producer beside it uses them" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(3))
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []), kafka.Producer.Memory(broker, [("max.block.ms", "300")]) } {
+        let made = kafka.admin.create_topics([kafka.admin.NewTopic { name: "orders", partitions: .Some(2) }])
+        assert made.get_cloned("orders") is .Some(.Ok(.Ok(topic))) && topic.partitions == 2
+        let again = kafka.admin.create_topics([kafka.admin.NewTopic { name: "orders" }])
+        assert again.get_cloned("orders") is .Some(.Err(e)) && e.kind == .TopicExists && e.message == "Topic 'orders' already exists."
+        assert kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(1), value: .Some([1]) })?.get()?.offset == 0
+
+        let wider: std.OrderedMap<str, kafka.admin.NewPartitions> = std.OrderedMap.new()
+        wider.insert("orders", kafka.admin.NewPartitions { total: 5 })
+        assert kafka.admin.create_partitions(wider).get_cloned("orders") is .Some(.Ok(_))
+        assert kafka.admin.describe_topics(["orders"]).get_cloned("orders") is .Some(.Ok(described)) && described.partitions.len() == 5
+        assert kafka.admin.describe_cluster()?.nodes.len() == 3
+
+        assert kafka.admin.delete_topics(["orders"]).get_cloned("orders") is .Some(.Ok(_))
+        assert kafka.admin.list_topics()?.len() == 0
+        assert kafka.admin.delete_topics(["orders"]).get_cloned("orders") is .Some(.Err(gone)) && gone.kind == .UnknownTopicOrPartition
+    }
+}
+
+test "an admin client counts its requests by node, and pushes what it has counted" {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.telemetry = .Some(kafka.messages.GetTelemetrySubscriptionsResponse { subscription_id: 5, push_interval_ms: 20, telemetry_max_bytes: 1_000_000, requested_metrics: [""], accepted_compression_types: [0i8] }) })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, [("enable.metrics.push", "true")]) } {
+        assert kafka.admin.client_instance_id(5000)? == .Some(kafka.wire.Uuid { hi: 0, lo: 1 })
+        let _ = kafka.admin.list_topics()?
+        for _ in 0i32..500 {
+            if std.sync.Shared.with_mutex(broker, { mut b => b.pushes.len() }) >= 2 { break }
+            let _ = std.sync.Latch.new(1).wait_timeout(std.time.millis(10))
+        }
+        assert std.sync.Shared.with_mutex(broker, { mut b => b.pushes.len() }) >= 2
+        let sent = 0.0
+        let slowest: Vec<f64> = []
+        for (name, value) in kafka.admin.metrics() {
+            if value is .Number(x) {
+                if name.group == "admin-client-metrics" && name.name == "request-total" { sent = x }
+                if name.group == "admin-client-node-metrics" && name.name == "request-latency-max" { slowest.push(x) }
+            }
+        }
+        assert sent >= 5.0
+        assert slowest.len() == 2 && slowest.all({ ms => ms >= 0.0 && ms < 60000.0 })
+    }
+    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []) } {
+        assert (try kafka.admin.client_instance_id(0)) is .Err(off) && off.kind == .IllegalState
+        assert (try kafka.admin.client_instance_id(-1)) is .Err(wrong) && wrong.kind == .IllegalArgument
+    }
+}

@@ -1,0 +1,141 @@
+/// Kafka's message definition files, read into types.
+namespace kafka_gen
+
+@derive(Show)
+pub enum Failed {
+    File { path: str, why: str }
+    Definition { message: str, why: str }
+}
+
+/// Versions from `lo` to `hi`, both included. Empty when `lo` is above `hi`.
+@derive(Copy, Eq, Show)
+pub struct Versions { pub lo: i64, pub hi: i64 }
+
+pub const NO_VERSIONS: Versions = Versions { lo: 0, hi: -1 }
+priv const LAST: i64 = 32767
+
+pub fn Versions.and(a: Versions, b: Versions) -> Versions {
+    let both = Versions { lo: std.num.max(a.lo, b.lo), hi: std.num.min(a.hi, b.hi) }
+    if both.is_empty() { NO_VERSIONS } else { both }
+}
+
+pub fn Versions.is_empty(v: Versions) -> bool { v.lo > v.hi }
+
+pub fn Versions.covers(a: Versions, b: Versions) -> bool { a.and(b) == b }
+
+@derive(Eq, Show)
+pub enum Kind { Bool, Int8, Int16, Uint16, Int32, Uint32, Int64, Float64, Uuid, String, Bytes, Struct { name: str } }
+
+pub struct Field {
+    pub name: str
+    pub kind: Kind
+    pub array: bool
+    pub versions: Versions
+    pub nullable: Versions
+    pub tagged: Versions
+    pub tag: u64
+    pub ignorable: bool
+    pub flexible: Versions
+    pub default: Option<str>
+    pub about: str
+}
+
+pub struct Struct { pub name: str, pub versions: Versions, pub fields: Vec<Field> }
+
+pub struct Definition {
+    pub name: str
+    pub key: Option<i64>
+    pub request: bool
+    pub valid: Versions
+    pub flexible: Versions
+    pub unstable_last: bool
+    /// The message itself comes last, after every struct it is made of.
+    pub structs: Vec<Struct>
+}
+
+/// Reads one definition file. Its comments are whole lines or follow a value.
+pub fn Definition.parse(text: str) -> Definition fails { Failed } {
+    let plain: Vec<str> = []
+    for line in text.lines() { plain.push(without_comment(line)) }
+    let root = std.json.Value.parse(std.text.join(plain, "\n")) catch { e => fail .Definition { message: "?", why: "$e" } }
+    let name = text_of(root, "name") ?? ""
+    let valid = versions_of(name, root, "validVersions")? ?? NO_VERSIONS
+    let flexible = versions_of(name, root, "flexibleVersions")? ?? NO_VERSIONS
+    let structs: Vec<Struct> = []
+    if root.get_view("commonStructs") is .Some(shared) {
+        for i in 0..shared.len() {
+            let .Some(one) = shared.at_view(i) else { continue }
+            let own = "$name.${text_of(one, "name") ?? ""}"
+            let versions = (versions_of(name, one, "versions")? ?? valid).and(valid)
+            read_struct(name, own, one, versions, flexible, mut structs)?
+        }
+    }
+    read_struct(name, name, root, valid, flexible, mut structs)?
+    let key: Option<i64> = if root.get_view("apiKey") is .Some(k) { k.as_i64() } else { .None }
+    Definition { name, key, request: text_of(root, "type") == .Some("request"), valid, flexible, unstable_last: flag(root, "latestVersionUnstable"), structs }
+}
+
+priv fn read_struct(message: str, name: str, from_json: std.json.Value, versions: Versions, flexible: Versions, mut structs: Vec<Struct>) fails { Failed } {
+    let fields: Vec<Field> = []
+    if from_json.get_view("fields") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            let f = read_field(message, one, flexible)?
+            let inside = f.versions.and(versions)
+            if f.kind is .Struct { name: own } && one.get_view("fields") is .Some(_) { read_struct(message, own, one, inside, flexible, mut structs)? }
+            fields.push(f)
+        }
+    }
+    structs.push(Struct { name: name.clone(), versions, fields })
+}
+
+priv fn read_field(message: str, j: std.json.Value, flexible: Versions) -> Field fails { Failed } {
+    let name = text_of(j, "name") ?? ""
+    let written = text_of(j, "type") ?? ""
+    let array = written.starts_with("[]")
+    let base: str = if array { written[2..].clone() } else { written.clone() }
+    let versions = versions_of(message, j, "versions")? ?? NO_VERSIONS
+    let tagged = versions_of(message, j, "taggedVersions")? ?? NO_VERSIONS
+    let nullable = versions_of(message, j, "nullableVersions")? ?? NO_VERSIONS
+    if !tagged.is_empty() && tagged != versions { fail .Definition { message: message.clone(), why: "$name is tagged in only some of its versions" } }
+    let kind = kind_of(message, base)
+    if kind is .Struct { .. } && !array && !nullable.is_empty() && (nullable != versions || !tagged.is_empty()) {
+        fail .Definition { message: message.clone(), why: "$name is a struct that may be null in only some versions, or that has a tag" }
+    }
+    let default: Option<str> = if j.get_view("default") is .Some(d) { if d.is_str() { d.as_str() } else { .Some(d.encode()) } } else { .None }
+    let tag: u64 = if j.get_view("tag") is .Some(t) { t.as_u64() ?? 0 } else { 0 }
+    Field { name, kind, array, versions, nullable, tagged, tag, ignorable: flag(j, "ignorable"), flexible: versions_of(message, j, "flexibleVersions")? ?? flexible, default, about: text_of(j, "about") ?? "" }
+}
+
+priv fn kind_of(message: str, name: str) -> Kind {
+    match name {
+        "bool" => .Bool, "int8" => .Int8, "int16" => .Int16, "uint16" => .Uint16, "int32" => .Int32, "uint32" => .Uint32
+        "int64" => .Int64, "float64" => .Float64, "uuid" => .Uuid, "string" => .String, "bytes" | "records" => .Bytes
+        _ => .Struct { name: "$message.$name" }
+    }
+}
+
+priv fn without_comment(line: str) -> str {
+    let start = line.trim()
+    if start.starts_with("//") { return "" }
+    let at = line.find(" // ") ?? line.len()
+    // A quote after the slashes means they are inside a text, such as a URL.
+    if at < line.len() && !line[at..].contains("\"") { line[..at].clone() } else { line.clone() }
+}
+
+priv fn text_of(j: std.json.Value, key: str) -> Option<str> { if j.get_view(key) is .Some(v) { v.as_str() } else { .None } }
+priv fn flag(j: std.json.Value, key: str) -> bool { if j.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn versions_of(message: str, j: std.json.Value, key: str) -> Option<Versions> fails { Failed } {
+    let .Some(text) = text_of(j, key) else { return .None }
+    let refused = Failed.Definition { message: message.clone(), why: "$key is `$text`" }
+    if text == "none" { return .Some(NO_VERSIONS) }
+    if text.ends_with("+") {
+        let lo = std.num.parse_i64(text[..text.len() - 1]) catch { _ => fail refused }
+        return .Some(Versions { lo, hi: LAST })
+    }
+    let ends = text.split("-")
+    let lo = std.num.parse_i64(ends[0]) catch { _ => fail refused }
+    let hi = if ends.len() > 1 { std.num.parse_i64(ends[1]) catch { _ => fail refused } } else { lo }
+    .Some(Versions { lo, hi })
+}

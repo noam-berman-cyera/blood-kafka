@@ -1,0 +1,59 @@
+/// What a share consumer is told at start. The defaults are Java's.
+namespace kafka.share
+
+/// `share.acquire.mode`: whether the broker gives whole batches, or never more than `max.poll.records`.
+@derive(Copy, Eq, Show)
+pub enum AcquireMode { BatchOptimized, RecordLimit }
+
+/// The settings that the state machine reads. The rest belongs to the connections.
+pub struct Options {
+    pub group_id: str
+    pub client_rack: str = ""
+    /// `share.acknowledgement.mode=explicit`: every record has to be acknowledged before the next poll.
+    pub is_explicit: bool = false
+    pub acquire_mode: AcquireMode = .BatchOptimized
+    pub max_poll_records: i32 = 500
+    pub max_poll_interval_ms: i64 = 300_000
+    pub fetch_min_bytes: i32 = 1
+    pub fetch_max_bytes: i32 = 52_428_800
+    pub fetch_max_wait_ms: i32 = 500
+    pub check_crcs: bool = true
+    pub default_api_timeout_ms: i64 = 60_000
+    pub request_timeout_ms: i64 = 30_000
+    pub retry: kafka.Backoff = kafka.Backoff { first_ms: 100, most_ms: 1_000 }
+    pub reconnect_backoff_ms: i64 = 50
+    pub auto_create_topics: bool = true
+}
+
+pub fn Options.of(s: kafka.config.Settings) -> Options {
+    Options {
+        group_id: s.opt_text("group.id") ?? "", client_rack: s.text("client.rack")
+        is_explicit: s.upper("share.acknowledgement.mode") == "EXPLICIT"
+        acquire_mode: if s.upper("share.acquire.mode") == "RECORD_LIMIT" { .RecordLimit } else { .BatchOptimized }
+        max_poll_records: s.int("max.poll.records"), max_poll_interval_ms: s.int("max.poll.interval.ms").to_i64()
+        fetch_min_bytes: s.int("fetch.min.bytes"), fetch_max_bytes: s.int("fetch.max.bytes"), fetch_max_wait_ms: s.int("fetch.max.wait.ms")
+        check_crcs: s.bool("check.crcs"), default_api_timeout_ms: s.int("default.api.timeout.ms").to_i64(), request_timeout_ms: s.int("request.timeout.ms").to_i64()
+        retry: kafka.Backoff { first_ms: s.long("retry.backoff.ms"), most_ms: s.long("retry.backoff.max.ms") }
+        reconnect_backoff_ms: s.long("reconnect.backoff.ms"), auto_create_topics: s.bool("allow.auto.create.topics")
+    }
+}
+
+priv fn problem(kind: kafka.Kind, message: str) -> kafka.Error { kafka.Error { kind, message: message.clone() } }
+
+/// What a broker means by this code, or nothing for 0.
+priv fn broker_error(code: i16) -> Option<kafka.Error> { kafka.error_of(code) }
+
+priv fn error_of_code(code: i16) -> kafka.Error { kafka.error_of(code) ?? problem(.Kafka, "") }
+
+/// `a + b` that stops at the largest number, as Java's timers do.
+priv fn plus(a: i64, b: i64) -> i64 { if b > 0 && a > i64.MAX - b { i64.MAX } else { a + b } }
+
+const NETWORK_EXCEPTION: i16 = 13
+const NOT_LEADER: i16 = 6
+const FENCED_LEADER_EPOCH: i16 = 74
+const UNKNOWN_TOPIC: i16 = 3
+const UNKNOWN_TOPIC_ID: i16 = 100
+const TIMED_OUT: i16 = 7
+const SESSION_NOT_FOUND: i16 = 122
+const INVALID_SESSION_EPOCH: i16 = 123
+const SESSION_LIMIT: i16 = 133

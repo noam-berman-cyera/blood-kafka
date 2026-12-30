@@ -1,0 +1,205 @@
+/// From the bytes that a broker returned for a partition to records. The rules are derived from
+/// Apache Kafka 4.4.0 (Apache License 2.0), `CompletedFetch`.
+namespace kafka.consumer
+
+/// A record as a consumer gets it. `K` and `V` are bytes until a deserializer read them.
+pub struct ConsumerRecord<K, V> {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub timestamp: i64
+    pub stamp: kafka.records.Stamp
+    /// In bytes; -1 for a null.
+    pub key_size: i32
+    pub value_size: i32
+    pub key: K
+    pub value: V
+    pub headers: Vec<kafka.records.Header>
+    pub leader_epoch: Option<i32>
+}
+
+/// What to check and to leave out while reading.
+@derive(Copy, Eq)
+pub struct Reading { pub check_crcs: bool = true, pub isolation: Isolation = .ReadUncommitted }
+
+/// The answer for one partition, read as far as the user got.
+pub struct Fetched {
+    pub tp: kafka.cluster.TopicPartition
+    pub error: i16 = 0
+    /// The offset to go on at.
+    pub offset: i64
+    /// The leader epoch of the last batch that was read.
+    pub epoch: Option<i32> = .None
+    pub ends: Ends = Ends {}
+    pub preferred: Option<i32> = .None
+    pub is_ready: bool = false
+    pub is_done: bool = false
+    /// All batches were read; records may still wait.
+    pub is_exhausted: bool = false
+    /// Whether the user got any of it.
+    pub gave: bool = false
+    priv data: Vec<u8> = []
+    priv at: u64 = 0
+    /// The last offset of the batch in hand, plus 1.
+    priv batch_end: Option<i64> = .None
+    /// Backwards, so that the next one is taken from the end.
+    priv waiting: Vec<Waiting> = []
+    /// Aborted transactions as (first offset, producer), the first one at the end.
+    priv aborted: Vec<(i64, i64)> = []
+    priv aborting: Vec<i64> = []
+    priv broken: Option<kafka.Error> = .None
+    /// The answer that it came with, and what the user got of it.
+    answer: u64 = 0
+    got: Amount = Amount {}
+    /// Offset and size of what the last `take` gave.
+    priv given: Vec<(i64, u64)> = []
+}
+
+/// A record and its size in the batch.
+priv struct Waiting { record: ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>, size: u64 }
+
+pub fn Fetched.of(move tp: kafka.cluster.TopicPartition, offset: i64, move p: kafka.messages.FetchResponse.PartitionData) -> Fetched {
+    let aborted: Vec<(i64, i64)> = []
+    for a in p.aborted_transactions ?? [] { aborted.push((a.first_offset, a.producer_id)) }
+    aborted.sort_by({ a, b => b.0.cmp(a.0) })
+    Fetched {
+        tp: move tp, error: p.error_code, offset, aborted
+        ends: Ends { high_watermark: some(p.high_watermark), log_start: some(p.log_start_offset), last_stable: some(p.last_stable_offset) }
+        preferred: if p.preferred_read_replica >= 0 { .Some(p.preferred_read_replica) } else { .None }
+        data: p.records ?? []
+    }
+}
+
+priv fn some(n: i64) -> Option<i64> { if n >= 0 { .Some(n) } else { .None } }
+
+pub fn Fetched.size(f: Fetched) -> u64 { f.data.len() }
+
+/// Whether the bytes hold no complete batch although there are some.
+pub fn Fetched.is_stuck(f: Fetched) -> bool fails { kafka.Error } {
+    if f.data.len() == 0 { return false }
+    let at = 0u64
+    let first = kafka.records.next_batch(f.data, mut at) catch { e => fail problem(.CorruptRecord, why(e)) }
+    first is .None
+}
+
+priv fn why(e: kafka.records.Error) -> str {
+    match e {
+        .Corrupt { what } | .Invalid { what } => what.clone()
+        .Compressed { why, .. } => why.clone()
+    }
+}
+
+/// Up to `most` records from the present position. A failure after some records waits for the next call.
+pub fn Fetched.take(mut f: Fetched, most: u64, how: Reading) -> Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> fails { kafka.Error } {
+    if f.broken is .Some(e) { fail f.stopped(e) }
+    let out: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> = []
+    if f.is_done { return out }
+    f.given = []
+    while out.len() < most {
+        let next = try { f.next(how)? }
+        match move next {
+            .Ok(found) => {
+                let .Some(one) = move found else { break }
+                let Waiting { record, size } = move one
+                f.offset = record.offset + 1
+                f.got.records += 1
+                f.got.bytes += size
+                f.given.push((record.offset, size))
+                f.gave = true
+                out.push(move record)
+            }
+            .Err(e) => {
+                f.broken = .Some(e.clone())
+                if out.len() == 0 { fail f.stopped(e) }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn Fetched.stopped(f: Fetched, cause: kafka.Error) -> kafka.Error {
+    problem(.Kafka, "Received exception when fetching the next record from ${f.tp}. If needed, please seek past the record to continue consumption.")
+}
+
+priv fn Fetched.next(mut f: Fetched, how: Reading) -> Option<Waiting> fails { kafka.Error } {
+    while true {
+        while f.waiting.len() > 0 {
+            let one = f.waiting.pop() catch { _ => break }
+            f.epoch = one.record.leader_epoch
+            if one.record.offset >= f.offset { return .Some(move one) }
+        }
+        let found = kafka.records.next_batch(f.data, mut f.at) catch { e => fail problem(.CorruptRecord, why(e)) }
+        let .Some(batch) = move found else {
+            if f.batch_end is .Some(end) { f.offset = end }
+            f.is_exhausted = true
+            return .None
+        }
+        f.batch_end = .Some(batch.last_offset + 1)
+        f.epoch = if batch.leader_epoch == -1 { .None } else { .Some(batch.leader_epoch) }
+        if how.check_crcs {
+            batch.verify() catch { e => fail problem(.Kafka, if batch.magic >= 2 {
+                "Record batch for partition ${f.tp} at offset ${batch.base_offset} is invalid, cause: ${why(e)}"
+            } else {
+                "Record for partition ${f.tp} at offset ${batch.base_offset} is invalid, cause: ${why(e)}"
+            }) }
+        }
+        let producer = batch.origin.producer_id
+        let records = batch.records() catch { e => fail problem(.Kafka, why(e)) }
+        if how.isolation == .ReadCommitted && producer >= 0 {
+            while f.aborted.len() > 0 && f.aborted[f.aborted.len() - 1].0 <= batch.last_offset {
+                let (_, who) = f.aborted.pop() catch { _ => break }
+                if !f.aborting.contains(who) { f.aborting.push(who) }
+            }
+            if batch.control && records.len() > 0 && is_abort(records[0]) {
+                f.aborting.retain({ p => p != producer })
+            } else if batch.origin.transactional && f.aborting.contains(producer) {
+                f.offset = batch.last_offset + 1
+                continue
+            }
+        }
+        if batch.control {
+            for r in records { if r.offset >= f.offset { f.offset = r.offset + 1 } }
+            continue
+        }
+        f.waiting = f.plain(batch, move records)
+    }
+    .None
+}
+
+/// A control record's key is a version and a type; type 0 ends an aborted transaction.
+priv fn is_abort(r: kafka.records.Record) -> bool {
+    if r.key is .Some(key) { key.len() >= 4 && key[2] == 0 && key[3] == 0 } else { false }
+}
+
+priv fn Fetched.plain(f: Fetched, batch: kafka.records.Batch, move records: Vec<kafka.records.Record>) -> Vec<Waiting> {
+    let left = move records
+    let out: Vec<Waiting> = Vec.with_capacity<Waiting>(left.len())
+    while left.len() > 0 {
+        let r = left.pop() catch { _ => break }
+        out.push(Waiting { size: r.size, record: ConsumerRecord {
+            topic: f.tp.topic.clone(), partition: f.tp.partition, offset: r.offset, timestamp: r.timestamp, stamp: batch.stamp
+            key_size: size_of(r.key), value_size: size_of(r.value), key: r.key, value: r.value, headers: r.headers, leader_epoch: f.epoch
+        } })
+    }
+    out
+}
+
+priv fn size_of(bytes: Option<Vec<u8>>) -> i32 { if bytes is .Some(b) { b.len().to_i32() } else { -1 } }
+
+/// Records that were taken but not used go back: `records` is what `take` gave last, or its end.
+pub fn Fetched.put_back(mut f: Fetched, move records: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>, start: OffsetAndMetadata) {
+    let left = move records
+    if left.len() == 0 { return }
+    f.offset = start.offset
+    f.epoch = start.epoch
+    f.is_exhausted = false
+    f.is_done = false
+    while left.len() > 0 {
+        let record = left.pop() catch { _ => break }
+        let size = if f.given.find_index({ g => g.0 == record.offset }) is .Some(i) { f.given[i].1 } else { 0 }
+        f.got.records -= 1
+        f.got.bytes -= size
+        f.waiting.push(Waiting { record, size })
+    }
+}

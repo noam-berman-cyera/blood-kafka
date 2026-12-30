@@ -1,0 +1,83 @@
+/// One connection that waits for each answer. For tools and tests; the clients use `cluster`.
+namespace kafka.net
+
+pub linear struct Link {
+    priv fd: std.os.Fd
+    priv frames: Frames
+    priv versions: Versions
+    priv client_id: str
+    priv correlation: i32
+}
+
+pub const SOFTWARE: str = "apache-kafka-java"
+pub const SOFTWARE_VERSION: str = "4.4.0"
+
+/// Connects and asks which versions the broker has.
+pub fn Link.open(host: str, port: u16, client_id: str, timeout_ms: u64) -> Link needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let fd = dial(host, port, timeout_ms)?
+    let link = Link { fd: move fd, frames: Frames.new(), versions: Versions { ranges: std.Map.new(), features: [], features_epoch: -1 }, client_id: client_id.clone(), correlation: 0 }
+    match try { greet(mut link)? } {
+        .Ok(versions) => {
+            link.versions = move versions
+            link
+        }
+        .Err(e) => {
+            Link.close(move link)
+            fail e
+        }
+    }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn dial(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let found = std.sys.Dns.resolve(host) catch { e => fail .Disconnected { why: "$e" } }
+    let why = "No resolvable bootstrap urls"
+    for text in found {
+        let ip = std.sys.IpAddr.parse(text) catch { _ => continue }
+        match try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000 * 1_000_000).to_i64() }))? } {
+            .Ok(fd) => return move fd
+            .Err(e) => why = "$e"
+        }
+    }
+    fail .Disconnected { why }
+}
+
+priv fn greet(mut link: Link) -> Versions needs { std.sys.Net } fails { Error } {
+    let request = kafka.messages.ApiVersionsRequest { client_software_name: SOFTWARE, client_software_version: SOFTWARE_VERSION }
+    let answer = exchange<kafka.messages.ApiVersionsRequest, kafka.messages.ApiVersionsResponse>(mut link, request, kafka.messages.ApiVersionsRequest.API.max)?
+    if answer.error_code != 0 { fail .UnsupportedVersion { why: "The broker refused ApiVersionsRequest with error ${answer.error_code}" } }
+    Versions.of(answer)
+}
+
+/// Sends a request in the newest version that both sides have, and waits for the answer.
+pub fn Link.call<Q: kafka.wire.Request + kafka.wire.Message, R: kafka.wire.Message>(mut link: Link, request: Q, name: str) -> R needs { std.sys.Net } fails { Error } {
+    let version = link.versions.newest(kafka.wire.Request.api(request), name)?
+    exchange<Q, R>(mut link, request, version)?
+}
+
+priv fn exchange<Q: kafka.wire.Request + kafka.wire.Message, R: kafka.wire.Message>(mut link: Link, request: Q, version: i16) -> R needs { std.sys.Net } fails { Error } {
+    let correlation = link.correlation
+    link.correlation += 1
+    let bytes = encode(request, version, correlation, link.client_id) catch { e => fail .Protocol { why: "$e" } }
+    std.sys.Net.send(link.fd, bytes) catch { e => fail .Disconnected { why: "$e" } }
+    while true {
+        if link.frames.next()? is .Some(frame) {
+            return try { decode<R>(move frame, kafka.wire.Request.api(request), version, correlation)? } catch {
+                Error.Protocol { why } => fail Error.Protocol { why }
+                Error.Disconnected { why } => fail Error.Disconnected { why }
+                Error.TimedOut { waited_ms } => fail Error.TimedOut { waited_ms }
+                Error.UnsupportedVersion { why } => fail Error.UnsupportedVersion { why }
+                e => fail Error.Protocol { why: "$e" }
+            }
+        }
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(link.fd, mut into, 65_536) catch { e => fail .Disconnected { why: "$e" } }
+        if n == 0 { fail .Disconnected { why: "The broker closed the connection" } }
+        link.frames.push(into.view_of())
+    }
+    fail .Disconnected { why: "" }
+}

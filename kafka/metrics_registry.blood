@@ -1,0 +1,183 @@
+/// The metrics of one client. A client opens a set of sensors once and then records by the name of a
+/// sensor, which is a place in a list: no text is built for a recording.
+namespace kafka.metrics
+
+/// The name of a metric. As in Java, the description does not make two names different.
+pub struct Name {
+    pub name: str
+    pub group: str
+    pub description: str = ""
+    pub tags: Vec<(str, str)> = []
+}
+
+impl Eq for Name {
+    fn eq(a: Name, b: Name) -> bool {
+        a.name == b.name && a.group == b.group && a.tags.len() == b.tags.len() && a.tags.all({ t => b.tags.contains(t) })
+    }
+}
+
+/// As Java prints a `MetricName`.
+impl Show for Name {
+    fn show(n: Name, mut out: str) {
+        out.push("MetricName [name=${n.name}, group=${n.group}, description=${n.description}, tags={")
+        for i in 0u64..n.tags.len() { out.push("${if i > 0 { ", " } else { "" }}${n.tags[i].0}=${n.tags[i].1}") }
+        out.push("}]")
+    }
+}
+
+/// What a metric said when it was asked.
+pub enum Value { Number(f64), Whole(i64), Text(str) }
+
+impl Show for Value {
+    fn show(v: Value, mut out: str) {
+        match v {
+            .Number(n) => out.push("$n")
+            .Whole(n) => out.push("$n")
+            .Text(text) => out.push(text)
+        }
+    }
+}
+
+/// One line of the tables of metrics. The whole name of the group is a prefix and `group`.
+pub struct Line { pub name: str, pub group: str, pub stat: Stat, pub about: str }
+
+/// An enum of sensors: a value that is recorded with one of them goes to all of its metrics.
+pub trait Sensors { fn metrics(s: Self) -> Vec<Line>; }
+
+/// A set of sensors that a registry holds.
+pub struct Set<S> { priv first: u64 }
+
+pub struct Metric {
+    pub name: Name
+    pub series: Series
+    pub text: str = ""
+    /// What the telemetry last told of it.
+    pub told: Told = Told {}
+}
+
+/// Since when a metric counts, as far as the telemetry knows, and what it said the last time.
+@derive(Copy)
+pub struct Told { pub since: Option<i64> = .None, pub last: Option<(i64, f64)> = .None }
+
+pub struct Metrics {
+    pub windows: Windows
+    /// The metrics of each sensor.
+    pub sensors: Vec<Vec<Metric>>
+    /// Metrics of the application, which only the telemetry tells of.
+    pub guests: Vec<Metric>
+    /// What to add to a time on the clock of the recordings to get milliseconds since 1970.
+    pub wall_offset: i64
+    priv client_id: str
+    priv common: Set<Client>
+    /// Places of closed sets, and how many sensors each had.
+    priv free: Vec<(u64, u64)>
+}
+
+const COMMIT_ID: str = "1156b2752aaa28ea"
+
+/// `started_at` is in milliseconds since 1970, `now` on the clock that all recordings use.
+pub fn Metrics.new(client_id: str, windows: Windows, started_at: i64, now: i64) -> Metrics {
+    let m = Metrics { windows, sensors: [], guests: [], wall_offset: started_at - now, client_id: client_id.clone(), common: Set { first: 0 }, free: [] }
+    m.common = m.open<Client>("", [], now)
+    m.say(m.common.first + std.EnumTag.tag(Client.Version), kafka.net.SOFTWARE_VERSION)
+    m.say(m.common.first + std.EnumTag.tag(Client.CommitId), COMMIT_ID)
+    m.record_at(m.common.first + std.EnumTag.tag(Client.StartTimeMs), started_at.to_f64(), now)
+    m
+}
+
+priv fn Metrics.say(mut m: Metrics, sensor: u64, text: str) { for metric in mut m.sensors[sensor] { metric.text = text.clone() } }
+
+/// Adds the metrics of a table, with the tag `client-id` and these.
+pub fn Metrics.open<S: Sensors + std.Variants>(mut m: Metrics, prefix: str, tags: [(str, str)], now: i64) -> Set<S> {
+    let all: Vec<(str, str)> = [("client-id", m.client_id.clone())]
+    for tag in tags { all.push(tag.clone()) }
+    let made: Vec<Vec<Metric>> = []
+    for sensor in std.Variants.values<S>() {
+        made.push(Sensors.metrics(sensor).map({ line => Metric {
+            name: Name { name: line.name.clone(), group: "$prefix${line.group}", description: line.about.clone(), tags: all.clone() }
+            series: Series.new(line.stat), told: Told { since: .Some(now) }
+        } }))
+    }
+    let first = m.sensors.len()
+    if m.free.find_index({ f => f.1 == made.len() }) is .Some(i) {
+        first = m.free[i].0
+        let _ = try m.free.swap_remove(i)
+        let at = first
+        made.drain_with({ move metrics => {
+            m.sensors[at] = metrics
+            at += 1
+        } })
+    } else { m.sensors.append_move(move made) }
+    Set { first }
+}
+
+/// Takes the metrics of a set away.
+pub fn Metrics.close<S: Sensors + std.Variants>(mut m: Metrics, move set: Set<S>) {
+    let count = std.Variants.count<S>()
+    for i in 0u64..count { m.sensors[set.first + i] = [] }
+    m.free.push((set.first, count))
+}
+
+pub fn Metrics.record<S: Sensors + std.EnumTag>(mut m: Metrics, set: Set<S>, sensor: S, value: f64, now: i64) {
+    m.record_at(set.first + std.EnumTag.tag(sensor), value, now)
+}
+
+priv fn Metrics.record_at(mut m: Metrics, sensor: u64, value: f64, now: i64) {
+    let windows = m.windows
+    for metric in mut m.sensors[sensor] { metric.series.record(value, windows, now) }
+}
+
+/// Takes away the metrics that `keeps` does not want, as a client does that closes.
+pub fn Metrics.retain(mut m: Metrics, keeps: |Name| -> bool) {
+    for i in 0u64..m.sensors.len() {
+        let left: Vec<Metric> = []
+        for metric in m.sensors[i] { if keeps(metric.name) { left.push(metric.clone()) } }
+        m.sensors[i] = left
+    }
+}
+
+/// Every metric with its value now.
+pub fn Metrics.snapshot(mut m: Metrics, now: i64) -> Vec<(Name, Value)> {
+    m.count(now)
+    let out: Vec<(Name, Value)> = []
+    let windows = m.windows
+    for sensor in mut m.sensors { for metric in mut sensor { out.push((metric.name.clone(), metric.value(windows, now))) } }
+    out
+}
+
+/// Brings the number of metrics up to date, which is a metric too.
+pub fn Metrics.count(mut m: Metrics, now: i64) {
+    let count = 0u64
+    for sensor in m.sensors { count += sensor.len() }
+    m.record_at(m.common.first + std.EnumTag.tag(Client.Count), count.to_f64(), now)
+}
+
+/// Adds a metric of the application, which goes to the brokers with the telemetry and nowhere else. It takes
+/// the place of an earlier one with the same name. As in Java, a name that the client itself has is left alone.
+pub fn Metrics.register(mut m: Metrics, name: Name, stat: Stat, now: i64) {
+    if m.sensors.any({ s => s.any({ metric => metric.name == name }) }) { return }
+    m.guests.retain({ metric => metric.name != name })
+    m.guests.push(Metric { name: name.clone(), series: Series.new(stat), told: Told { since: .Some(now) } })
+}
+
+/// Records a value of a metric of the application.
+pub fn Metrics.record_registered(mut m: Metrics, name: Name, value: f64, now: i64) {
+    let windows = m.windows
+    for metric in mut m.guests { if metric.name == name { metric.series.record(value, windows, now) } }
+}
+
+pub fn Metrics.unregister(mut m: Metrics, name: Name) { m.guests.retain({ metric => metric.name != name }) }
+
+/// Makes the telemetry start over, as if every metric were new.
+pub fn Metrics.forget_told(mut m: Metrics) {
+    for sensor in mut m.sensors { for metric in mut sensor { metric.told = Told {} } }
+    for metric in mut m.guests { metric.told = Told {} }
+}
+
+pub fn Metric.value(mut m: Metric, windows: Windows, now: i64) -> Value {
+    match m.series.stat {
+        .Text => .Text(m.text.clone())
+        .Whole => .Whole(m.series.measure(windows, now).to_i64())
+        _ => .Number(m.series.measure(windows, now))
+    }
+}

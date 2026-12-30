@@ -1,0 +1,460 @@
+/// Members of a group against a coordinator that is played here, on a clock of its own.
+namespace kafka.consumer_group_tests
+
+/// Where an answer goes: which member's connection, and to what question.
+@derive(Copy)
+struct Asked { side: u64, conn: i32, version: i16, correlation: i32 }
+
+struct Member { id: str, protocols: Vec<kafka.messages.JoinGroupRequest.JoinGroupRequestProtocol>, asked: Option<Asked>, owned: Vec<i32>, epoch: i32 }
+
+/// The brokers: topics from the cluster in memory, and one group. Topic "t" has four partitions.
+struct Brokers {
+    base: kafka.memory.Broker
+    members: Vec<Member> = []
+    generation: i32 = 0
+    is_joining: bool = false
+    given: std.Map<str, Vec<u8>>
+    next_id: i32 = 0
+    out: Vec<(Asked, Vec<u8>)> = []
+    /// What came to the coordinator, in one line each.
+    seen: Vec<str> = []
+    committed: std.Map<i32, i64>
+    fetches: Vec<(Asked, Vec<u8>)> = []
+    /// The next heartbeat ends with this error.
+    beat_error: i16 = 0
+    /// How often the coordinator of the new protocol is not ready yet.
+    loading: i32 = 0
+}
+
+const PARTITIONS: i32 = 4
+
+fn brokers() -> Brokers {
+    let base = kafka.memory.Broker.new(1)
+    base.create_topic("t", PARTITIONS)
+    Brokers { base: move base, given: std.Map.new(), committed: std.Map.new() }
+}
+
+fn read<Q: kafka.wire.Request + kafka.wire.Message>(frame: Vec<u8>, api: kafka.wire.Api, version: i16) -> Q fails { kafka.wire.Error } {
+    let source = kafka.wire.Reader.of(frame.clone())
+    let _ = kafka.wire.Message.take<kafka.messages.RequestHeader>(mut source, if version >= api.flexible { 2 } else { 1 })?
+    kafka.wire.Message.take<Q>(mut source, version)?
+}
+
+fn Brokers.reply<R: kafka.wire.Message>(mut b: Brokers, to: Asked, answer: R, api: kafka.wire.Api) fails { kafka.wire.Error } {
+    b.out.push((to, kafka.net.encode_answer(answer, api, to.version, to.correlation)?))
+}
+
+fn versions() -> kafka.messages.ApiVersionsResponse {
+    let apis = [kafka.messages.FetchRequest.API, kafka.messages.ListOffsetsRequest.API, kafka.messages.MetadataRequest.API, kafka.messages.FindCoordinatorRequest.API
+        kafka.messages.JoinGroupRequest.API, kafka.messages.SyncGroupRequest.API, kafka.messages.HeartbeatRequest.API, kafka.messages.LeaveGroupRequest.API
+        kafka.messages.OffsetCommitRequest.API, kafka.messages.OffsetFetchRequest.API, kafka.messages.ConsumerGroupHeartbeatRequest.API, kafka.messages.ApiVersionsRequest.API].to_vec()
+    kafka.messages.ApiVersionsResponse { api_keys: apis.map({ a => kafka.messages.ApiVersionsResponse.ApiVersion { api_key: a.key, min_version: a.min, max_version: a.max } }) }
+}
+
+fn Brokers.take(mut b: Brokers, side: u64, conn: i32, frame: Vec<u8>, now: i64) fails { kafka.wire.Error } {
+    let api = std.bytes.load_u16_be(frame, 0).to_i16()
+    let to = Asked { side, conn, version: std.bytes.load_u16_be(frame, 2).to_i16(), correlation: std.bytes.load_u32_be(frame, 4).to_i32() }
+    match api {
+        18 => b.reply(to, versions(), kafka.messages.ApiVersionsRequest.API)?
+        11 => b.join(to, read<kafka.messages.JoinGroupRequest>(frame, kafka.messages.JoinGroupRequest.API, to.version)?)?
+        14 => b.sync(to, read<kafka.messages.SyncGroupRequest>(frame, kafka.messages.SyncGroupRequest.API, to.version)?)?
+        12 => {
+            let q = read<kafka.messages.HeartbeatRequest>(frame, kafka.messages.HeartbeatRequest.API, to.version)?
+            let code: i16 = if b.beat_error != 0 { std.mem.replace(mut b.beat_error, 0) } else if !b.members.any({ m => m.id == q.member_id }) { 25 } else if q.generation_id != b.generation { 22 } else if b.is_joining { 27 } else { 0 }
+            b.reply(to, kafka.messages.HeartbeatResponse { error_code: code }, kafka.messages.HeartbeatRequest.API)?
+        }
+        13 => {
+            let q = read<kafka.messages.LeaveGroupRequest>(frame, kafka.messages.LeaveGroupRequest.API, to.version)?
+            for one in q.members {
+                b.seen.push("leave ${one.member_id}: ${one.reason ?? ""}")
+                b.members.retain({ m => m.id != one.member_id })
+            }
+            b.reply(to, kafka.messages.LeaveGroupResponse { members: q.members.map({ m => kafka.messages.LeaveGroupResponse.MemberResponse { member_id: m.member_id.clone() } }) }, kafka.messages.LeaveGroupRequest.API)?
+            b.is_joining = b.members.len() > 0
+            b.settle()?
+        }
+        8 => {
+            let q = read<kafka.messages.OffsetCommitRequest>(frame, kafka.messages.OffsetCommitRequest.API, to.version)?
+            let answer = kafka.messages.OffsetCommitResponse {}
+            for t in q.topics {
+                for p in t.partitions { let _ = b.committed.insert(p.partition_index, p.committed_offset) }
+                answer.topics.push(kafka.messages.OffsetCommitResponse.OffsetCommitResponseTopic { name: t.name.clone(), topic_id: t.topic_id, partitions: t.partitions.map({ p => kafka.messages.OffsetCommitResponse.OffsetCommitResponsePartition { partition_index: p.partition_index } }) })
+            }
+            b.reply(to, answer, kafka.messages.OffsetCommitRequest.API)?
+        }
+        9 => {
+            let q = read<kafka.messages.OffsetFetchRequest>(frame, kafka.messages.OffsetFetchRequest.API, to.version)?
+            let answer = kafka.messages.OffsetFetchResponse {}
+            for g in q.groups {
+                let topics: Vec<kafka.messages.OffsetFetchResponse.OffsetFetchResponseTopics> = []
+                for t in g.topics.clone() ?? [] {
+                    let parts = t.partition_indexes.map({ p => kafka.messages.OffsetFetchResponse.OffsetFetchResponsePartitions { partition_index: p, committed_offset: b.committed.lookup(p) ?? -1 } })
+                    topics.push(kafka.messages.OffsetFetchResponse.OffsetFetchResponseTopics { name: t.name.clone(), topic_id: t.topic_id, partitions: parts })
+                }
+                answer.groups.push(kafka.messages.OffsetFetchResponse.OffsetFetchResponseGroup { group_id: g.group_id.clone(), topics })
+            }
+            b.reply(to, answer, kafka.messages.OffsetFetchRequest.API)?
+        }
+        68 => b.beat(to, read<kafka.messages.ConsumerGroupHeartbeatRequest>(frame, kafka.messages.ConsumerGroupHeartbeatRequest.API, to.version)?)?
+        1 => {
+            // There are no records, and a real broker waits for some. The end of a session does not wait.
+            b.fetches.push((to, frame.clone()))
+            if read<kafka.messages.FetchRequest>(frame, kafka.messages.FetchRequest.API, to.version)?.session_epoch != -1 { return }
+            for (who, one) in b.fetches { if who.side == side { if b.base.answer(0, one, now) is .Answer { frame: back } { b.out.push((who, back.clone())) } } }
+            b.fetches.retain({ f => f.0.side != side })
+        }
+        _ => if b.base.answer(0, frame, now) is .Answer { frame: back } { b.out.push((to, back.clone())) }
+    }
+}
+
+fn Brokers.join(mut b: Brokers, to: Asked, q: kafka.messages.JoinGroupRequest) fails { kafka.wire.Error } {
+    if q.member_id == "" {
+        b.next_id += 1
+        return b.reply(to, kafka.messages.JoinGroupResponse { error_code: 79, member_id: "m${b.next_id}" }, kafka.messages.JoinGroupRequest.API)?
+    }
+    b.seen.push("join ${q.member_id}: ${q.reason ?? ""}")
+    b.members.retain({ m => m.id != q.member_id })
+    b.members.push(Member { id: q.member_id.clone(), protocols: q.protocols.clone(), asked: .Some(to), owned: [], epoch: 0 })
+    b.is_joining = true
+    b.settle()?
+}
+
+/// Ends the first half of a rebalance once every member has joined again.
+fn Brokers.settle(mut b: Brokers) fails { kafka.wire.Error } {
+    if !b.is_joining || b.members.any({ m => m.asked.is_none() }) { return }
+    b.members.sort_by({ x, y => x.id.cmp(y.id) })
+    b.generation += 1
+    b.is_joining = false
+    b.given = std.Map.new()
+    let first = b.members[0].id.clone()
+    let name = b.members[0].protocols[0].name.clone()
+    let all = b.members.map({ m => kafka.messages.JoinGroupResponse.JoinGroupResponseMember { member_id: m.id.clone(), metadata: m.protocols[0].metadata.clone() } })
+    for i in 0u64..b.members.len() {
+        let to = std.mem.replace(mut b.members[i].asked, .None) ?? continue
+        let id = b.members[i].id.clone()
+        b.reply(to, kafka.messages.JoinGroupResponse {
+            generation_id: b.generation, protocol_type: .Some("consumer"), protocol_name: .Some(name.clone()), leader: first.clone(), member_id: id.clone(), members: if id == first { all.clone() } else { [] }
+        }, kafka.messages.JoinGroupRequest.API)?
+    }
+}
+
+fn Brokers.sync(mut b: Brokers, to: Asked, q: kafka.messages.SyncGroupRequest) fails { kafka.wire.Error } {
+    let .Some(i) = b.members.find_index({ m => m.id == q.member_id }) else { return b.reply(to, kafka.messages.SyncGroupResponse { error_code: 25 }, kafka.messages.SyncGroupRequest.API)? }
+    if b.is_joining { return b.reply(to, kafka.messages.SyncGroupResponse { error_code: 27 }, kafka.messages.SyncGroupRequest.API)? }
+    b.members[i].asked = .Some(to)
+    for a in q.assignments { let _ = b.given.insert(a.member_id.clone(), a.assignment.clone()) }
+    if b.given.len() == 0 { return }
+    for i in 0u64..b.members.len() {
+        let who = std.mem.replace(mut b.members[i].asked, .None) ?? continue
+        b.reply(who, kafka.messages.SyncGroupResponse { protocol_type: q.protocol_type.clone(), protocol_name: q.protocol_name.clone(), assignment: b.given.lookup(b.members[i].id) ?? [] }, kafka.messages.SyncGroupRequest.API)?
+    }
+}
+
+/// The new protocol: every member gets each second partition, but only once nobody else has it.
+fn Brokers.beat(mut b: Brokers, to: Asked, q: kafka.messages.ConsumerGroupHeartbeatRequest) fails { kafka.wire.Error } {
+    let api = kafka.messages.ConsumerGroupHeartbeatRequest.API
+    if b.loading > 0 {
+        b.loading -= 1
+        return b.reply(to, kafka.messages.ConsumerGroupHeartbeatResponse { error_code: 14 }, api)?
+    }
+    if b.beat_error != 0 && q.member_epoch > 0 {
+        b.members.retain({ m => m.id != q.member_id })
+        return b.reply(to, kafka.messages.ConsumerGroupHeartbeatResponse { error_code: std.mem.replace(mut b.beat_error, 0) }, api)?
+    }
+    if q.member_epoch <= 0 {
+        b.seen.push("epoch ${q.member_epoch}")
+        b.members.retain({ m => m.id != q.member_id })
+        b.generation += 1
+        if q.member_epoch < 0 { return b.reply(to, kafka.messages.ConsumerGroupHeartbeatResponse { member_id: .Some(q.member_id.clone()), member_epoch: q.member_epoch }, api)? }
+        b.members.push(Member { id: q.member_id.clone(), protocols: [], asked: .None, owned: [], epoch: 0 })
+    }
+    let .Some(i) = b.members.find_index({ m => m.id == q.member_id }) else { return b.reply(to, kafka.messages.ConsumerGroupHeartbeatResponse { error_code: 25 }, api)? }
+    if q.topic_partitions is .Some(have) {
+        b.members[i].owned = []
+        for t in have { for p in t.partitions { b.members[i].owned.push(p) } }
+    }
+    let target: Vec<i32> = []
+    for p in 0..PARTITIONS { if p.to_u64() % b.members.len() == i { target.push(p) } }
+    let has_extra = b.members[i].owned.any({ p => !target.contains(p) })
+    let free = target.filter({ p => !b.members.any({ m => m.id != q.member_id && m.owned.contains(p) }) })
+    if !has_extra {
+        b.members[i].epoch = b.generation
+        // They count as given from now on, whether or not the member has said so.
+        b.members[i].owned = free.clone()
+    }
+    let topic = kafka.messages.ConsumerGroupHeartbeatResponse.TopicPartitions { topic_id: kafka.wire.Uuid { hi: 77, lo: 1 }, partitions: free }
+    b.reply(to, kafka.messages.ConsumerGroupHeartbeatResponse {
+        member_id: .Some(q.member_id.clone()), member_epoch: b.members[i].epoch, heartbeat_interval_ms: 100
+        assignment: .Some(kafka.messages.ConsumerGroupHeartbeatResponse.Assignment { topic_partitions: [topic] })
+    }, api)?
+}
+
+/// One consumer and what its user saw.
+struct Side { cluster: kafka.cluster.Cluster<kafka.consumer.Tag>, core: kafka.consumer.Core, is_waiting: bool = false, is_over: bool = false, told: Vec<str> = [] }
+
+fn side(settings: [(str, str)], n: u64) -> Side needs { kafka.assign.Assignors } fails { kafka.Error } {
+    let all: Vec<(str, str)> = [("group.id", "g")]
+    for one in settings { all.push(one.clone()) }
+    // The brokers decide it in the new protocol.
+    if !settings.any({ one => one.0 == "group.protocol" }) { all.push(("heartbeat.interval.ms", "100")) }
+    let made = kafka.consumer.memory_settings(all)?
+    let options = kafka.consumer.Options.of(made)?
+    Side { cluster: kafka.consumer.connect(made), core: kafka.consumer.Core.new(options, kafka.assign.common_protocol(kafka.assign.Assignors.offers())?, kafka.consumer.Meters.of(made, options, 0, 0), "new$n", n + 1, 0) }
+}
+
+fn Side.ask(mut s: Side, move ask: kafka.consumer.Ask, now: i64) { s.core.ask(move ask, kafka.consumer.Now { ms: now, wall: now }) }
+
+fn short(partitions: [kafka.cluster.TopicPartition]) -> str { "[${std.text.join(partitions.to_vec().map({ p => "${p.partition}" }), " ")}]" }
+
+/// Answers the consumer as a program with a listener that agrees to everything, and polls again. Whether there was anything to answer.
+fn Side.serve(mut s: Side, now: i64) -> bool needs { kafka.assign.Assignors } {
+    let answers = s.core.take_answers()
+    for answer in answers {
+        match answer {
+            .Callback { what } => {
+                let line: str = match what {
+                    .Assigned { partitions } => "assigned ${short(partitions)}"
+                    .Revoked { partitions } => "revoked ${short(partitions)}"
+                    .Lost { partitions } => "lost ${short(partitions)}"
+                    .Committed { .. } => ""
+                }
+                if line != "" { s.told.push(line) }
+                s.ask(.Returned { error: .None }, now)
+            }
+            .Assign { what } => s.ask(.Given { answer: what.run() }, now)
+            .Failed { error } => {
+                s.told.push("$error")
+                s.is_waiting = false
+            }
+            _ => s.is_waiting = false
+        }
+    }
+    answers.len() > 0
+}
+
+struct World { brokers: Brokers, sides: Vec<Side>, now: i64 = 1000, poll_ms: i64 = 50, has_mail: bool = false }
+
+/// Lets everybody work for some time. Those that are not closed poll all along. Nobody is looked at
+/// before the time it asked for, so one that forgets to ask for it is found out.
+fn World.pass(mut w: World, ms: i64) needs { kafka.assign.Assignors } fails { kafka.wire.Error } {
+    let end = w.now + ms
+    while w.now < end {
+        let wait = end - w.now
+        for i in 0u64..w.sides.len() { wait = std.num.min<i64>(wait, w.turn(i)?) }
+        // What one says can reach another that has had its turn.
+        w.now += if w.has_mail { 0 } else { wait }
+        w.has_mail = false
+    }
+}
+
+/// One turn of a member as its thread takes it. Answers how long it sleeps then.
+fn World.turn(mut w: World, i: u64) -> i64 needs { kafka.assign.Assignors } fails { kafka.wire.Error } {
+    if !w.sides[i].is_waiting && !w.sides[i].is_over && !w.sides[i].core.is_closed() {
+        w.sides[i].ask(.Poll { wait_ms: w.poll_ms }, w.now)
+        w.sides[i].is_waiting = true
+    }
+    let now = kafka.consumer.Now { ms: w.now, wall: w.now }
+    w.sides[i].core.step(mut w.sides[i].cluster, now)
+    let wait = w.sides[i].core.wait_ms(w.now)
+    if w.sides[i].serve(w.now) { wait = 0 }
+    wait = std.num.min<i64>(wait, w.sides[i].cluster.start(w.now))
+    for step in w.sides[i].cluster.take_steps() {
+        wait = 0
+        match step {
+            .Connect { conn, .. } => w.sides[i].cluster.connected(conn, w.now)
+            .Close { .. } => {}
+            .Write { conn, bytes } => {
+                w.sides[i].cluster.sent(conn, w.now)
+                w.brokers.take(i, conn, bytes[4..].to_vec(), w.now)?
+            }
+        }
+    }
+    for (to, frame) in std.mem.replace(mut w.brokers.out, []) {
+        w.has_mail = true
+        w.sides[to.side].cluster.received(to.conn, frame.clone(), w.now)
+        w.sides[to.side].core.answered(mut w.sides[to.side].cluster, now)
+    }
+    w.sides[i].cluster.expire(w.now)
+    w.sides[i].core.answered(mut w.sides[i].cluster, now)
+    wait
+}
+
+/// What a member was told since the last look.
+fn World.news(mut w: World, i: u64) -> str { std.text.join(std.mem.replace(mut w.sides[i].told, []), ", ") }
+
+fn World.held(w: World, i: u64) -> str { short(w.sides[i].core.positions.assigned()) }
+
+fn World.enter(mut w: World, settings: [(str, str)]) needs { kafka.assign.Assignors } fails { kafka.Error } {
+    let s = side(settings, w.sides.len())?
+    s.ask(.Subscribe { topics: ["t"], has_listener: true }, w.now)
+    s.is_waiting = true
+    w.sides.push(move s)
+}
+
+fn World.leave(mut w: World, i: u64) needs { kafka.assign.Assignors } fails { kafka.wire.Error } {
+    w.sides[i].is_over = true
+    w.pass(100)?
+    w.sides[i].ask(.Close { wait_ms: 1000, how: .Default }, w.now)
+    w.pass(200)?
+}
+
+fn world() -> World { World { brokers: brokers(), sides: [] } }
+
+test "eager members give everything back when another one joins or leaves" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([])?
+        w.pass(1000)?
+        std.test.assert_eq_str("alone", w.news(0), "assigned [0 1 2 3]")
+        w.enter([])?
+        w.pass(1000)?
+        std.test.assert_eq_str("first", w.news(0), "revoked [0 1 2 3], assigned [0 1]")
+        std.test.assert_eq_str("second", w.news(1), "assigned [2 3]")
+        w.leave(1)?
+        assert w.sides[1].core.is_closed()
+        std.test.assert_eq_str("closed", w.news(1), "revoked [2 3]")
+        w.pass(1000)?
+        std.test.assert_eq_str("alone again", w.news(0), "revoked [0 1], assigned [0 1 2 3]")
+        std.test.assert_eq_str("", w.brokers.seen[w.brokers.seen.len() - 2], "leave m2: the consumer is being closed")
+        std.test.assert_eq_str("", w.brokers.seen[w.brokers.seen.len() - 1], "join m1: group is already rebalancing")
+    }
+}
+
+test "cooperative members give back only what moves" {
+    provide { kafka.assign.Assignors.Of([.CooperativeSticky]) } {
+        let w = world()
+        w.enter([("partition.assignment.strategy", "org.apache.kafka.clients.consumer.CooperativeStickyAssignor")])?
+        w.pass(1000)?
+        std.test.assert_eq_str("alone", w.news(0), "assigned [0 1 2 3]")
+        w.enter([("partition.assignment.strategy", "org.apache.kafka.clients.consumer.CooperativeStickyAssignor")])?
+        w.pass(2000)?
+        std.test.assert_eq_str("first", w.news(0), "revoked [2 3], assigned [], assigned []")
+        std.test.assert_eq_str("second", w.news(1), "assigned [], assigned [2 3]")
+        std.test.assert_eq_str("", w.held(0), "[0 1]")
+    }
+}
+
+test "a member that the coordinator forgot loses its partitions and joins as a new one" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([])?
+        w.pass(1000)?
+        let _ = w.news(0)
+        w.brokers.beat_error = 25
+        w.brokers.members = []
+        w.pass(1000)?
+        std.test.assert_eq_str("", w.news(0), "lost [0 1 2 3], assigned [0 1 2 3]")
+    }
+}
+
+test "what was read is committed when partitions are given back" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([])?
+        w.pass(1000)?
+        w.sides[0].core.positions.pause(kafka.cluster.TopicPartition { topic: "t", partition: 3 }, true)?
+        w.sides[0].core.positions.seek_validated(kafka.cluster.TopicPartition { topic: "t", partition: 3 }, kafka.consumer.Position { offset: 7 })?
+        w.enter([])?
+        w.pass(1000)?
+        assert w.brokers.committed.lookup(3) == .Some(7)
+    }
+}
+
+test "in the new protocol a partition moves after its owner let go of it" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([("group.protocol", "consumer")])?
+        w.pass(1000)?
+        std.test.assert_eq_str("alone", w.news(0), "assigned [0 1 2 3]")
+        w.enter([("group.protocol", "consumer")])?
+        w.pass(1000)?
+        std.test.assert_eq_str("first", w.news(0), "revoked [1 3], assigned []")
+        std.test.assert_eq_str("held by the second", w.held(1), "[1 3]")
+        let _ = w.news(1)
+        w.leave(1)?
+        std.test.assert_eq_str("closed", w.news(1), "revoked [1 3]")
+        w.pass(500)?
+        std.test.assert_eq_str("alone again", w.news(0), "assigned [1 3]")
+        std.test.assert_eq_str("", std.text.join(w.brokers.seen, ", "), "epoch 0, epoch 0, epoch -1")
+    }
+}
+
+test "a fenced member of the new protocol loses its partitions and joins again" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([("group.protocol", "consumer")])?
+        w.pass(1000)?
+        let _ = w.news(0)
+        w.brokers.beat_error = 110
+        w.pass(1000)?
+        std.test.assert_eq_str("", w.news(0), "lost [0 1 2 3], assigned [0 1 2 3]")
+    }
+}
+
+test "a member of the new protocol that joins or gives up partitions does not wait to say so" {
+    let slow: Vec<(str, str)> = [("group.protocol", "consumer"), ("retry.backoff.ms", "1000"), ("retry.backoff.max.ms", "1000")]
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.brokers.loading = 3
+        w.enter(slow)?
+        w.pass(300)?
+        assert w.brokers.loading == 0 && w.sides[0].core.modern_generation().id == 1
+        w.pass(1500)?
+        std.test.assert_eq_str("", w.held(0), "[0 1 2 3]")
+        let _ = w.news(0)
+        // A member that is in has nothing urgent to say: it keeps the pause.
+        w.brokers.loading = 1
+        w.pass(300)?
+        assert w.brokers.loading == 0
+        w.enter(slow)?
+        w.pass(400)?
+        std.test.assert_eq_str("", w.news(0), "")
+        w.pass(1200)?
+        std.test.assert_eq_str("", w.news(0), "revoked [1 3], assigned []")
+    }
+}
+
+test "a member whose instance id was taken fails once, then joins again within one poll" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let w = world()
+        w.enter([("group.instance.id", "i")])?
+        w.pass(1000)?
+        let _ = w.news(0)
+        w.brokers.beat_error = 82
+        w.brokers.members = []
+        w.poll_ms = 10_000
+        w.pass(1000)?
+        std.test.assert_eq_str("", w.news(0), "FencedInstanceIdException: The broker rejected this static consumer since another consumer with the same group.instance.id has registered with a different member.id., lost [0 1 2 3], assigned [0 1 2 3]")
+    }
+}
+
+/// Numbers of one member, "-" for a metric that it does not have.
+fn World.numbers(mut w: World, i: u64, names: [str]) -> str {
+    w.sides[i].core.gauge(w.now)
+    let all = w.sides[i].core.meters.metrics.snapshot(w.now)
+    let out: Vec<str> = []
+    for name in names {
+        let found: Vec<str> = all.filter({ one => one.0.name == name }).map({ one => "${one.1}".replace(".0", "") })
+        out.push(if found.len() == 0 { "-" } else { std.text.join(found, "/") })
+    }
+    std.text.join(out, " ")
+}
+
+test "a member counts what happens to its group" {
+    provide { kafka.assign.Assignors.Of([.Range]) } {
+        let names = ["rebalance-total", "failed-rebalance-total", "assigned-partitions", "last-rebalance-seconds-ago", "join-total", "sync-total"]
+        for protocol in ["classic", "consumer"].to_vec() {
+            let is_classic = protocol == "classic"
+            let settings: Vec<(str, str)> = if is_classic { [] } else { [("group.protocol", "consumer")] }
+            let w = world()
+            w.enter(settings)?
+            w.pass(3000)?
+            // The first answer to a classic member only gives it an id, which Java counts as a failure and not as a join.
+            std.test.assert_eq_str(protocol, w.numbers(0, names), if is_classic { "1 1 4 3 1 1" } else { "1 0 4 3 - -" })
+            w.enter(settings)?
+            w.pass(1000)?
+            std.test.assert_eq_str(protocol, w.numbers(0, names), if is_classic { "2 1 2 0 2 2" } else { "2 0 2 0 - -" })
+            std.test.assert_eq_str(protocol, w.numbers(1, names), if is_classic { "1 1 2 0 1 1" } else { "2 0 2 0 - -" })
+        }
+    }
+}

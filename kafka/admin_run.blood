@@ -1,0 +1,522 @@
+/// The loop on which every operation runs. An operation says where each of its keys belongs, how to
+/// ask a node about some keys, and what an answer means for each of them. The loop finds leaders
+/// and coordinators, keeps one request per node on the way, waits and tries again, and stops when
+/// time is out.
+namespace kafka.admin
+
+/// Where a key of an operation belongs.
+pub enum Spot {
+    At { place: Place }
+    Leader { tp: kafka.cluster.TopicPartition }
+    Group { id: str }
+    Transaction { id: str }
+    /// A key that cannot be asked for.
+    Nowhere { error: kafka.Error }
+}
+
+pub struct Job {
+    /// Java's name of the operation, for messages.
+    pub name: str
+    /// Java's name of its request, if Java names both.
+    pub api: str = ""
+    pub deadline: i64
+    /// Whether controllers can be asked too.
+    pub on_controllers: bool = false
+    /// Whether a request can hold only one key.
+    pub one_by_one: bool = false
+    /// Whether to go on looking for a topic that does not exist.
+    pub waits_for_topics: bool = true
+    /// Whether an operation with one result is tried again after any error in an answer that may
+    /// pass, and not only when the controller has moved.
+    pub retries_errors: bool = false
+    /// Whether keys can also be asked for with an older request, if a node or an answer refuses the newer one.
+    pub has_old_way: bool = false
+}
+
+/// A request and the versions of it that say what the operation wants.
+pub struct Rpc { pub api: kafka.wire.Api, pub name: str, pub oldest: i16, pub latest: i16 }
+
+pub fn Rpc.of(api: kafka.wire.Api, name: str) -> Rpc {
+    Rpc { api, name: name.clone(), oldest: api.min, latest: if api.unstable_last { api.max - 1 } else { api.max } }
+}
+
+pub fn Rpc.from_version(r: Rpc, oldest: i16) -> Rpc { Rpc { api: r.api, name: r.name.clone(), oldest: std.num.max<i16>(r.oldest, oldest), latest: r.latest } }
+
+pub fn Rpc.to_version(r: Rpc, latest: i16) -> Rpc { Rpc { api: r.api, name: r.name.clone(), oldest: r.oldest, latest: std.num.min<i16>(r.latest, latest) } }
+
+/// The node that waits for a request.
+/// With `is_old`, it waits for the older of the two requests of the operation.
+pub struct Peer { pub node: kafka.cluster.Node, pub is_old: bool = false, pub timeout_ms: i32, pub versions: Option<kafka.net.Versions> }
+
+pub fn Peer.version(p: Peer, rpc: Rpc) -> i16 fails { kafka.Error } {
+    let .Some(versions) = p.versions else { return rpc.latest }
+    versions.newest_within(rpc.api, rpc.name, rpc.oldest, rpc.latest) catch { e => fail error_of_net(e) }
+}
+
+/// Makes a request in the newest version that the node has. `make` can refuse a version.
+pub fn Peer.ask<Q: kafka.wire.Request + kafka.wire.Message>(p: Peer, rpc: Rpc, make: i16 -> Result<Q, kafka.Error>) -> Body fails { kafka.Error } {
+    let version = p.version(rpc)?
+    let request = make(version)?
+    let out = kafka.wire.Writer.new()
+    kafka.wire.Message.put(request, version, mut out) catch {
+        kafka.wire.Error.Unsupported { field, .. } => fail kafka.Error { kind: .UnsupportedVersion, message: "Attempted to write a non-default $field at version $version" }
+        e => fail kafka.Error { kind: .Schema, message: "$e" }
+    }
+    Body { api: rpc.api, version, bytes: kafka.wire.Writer.into_vec(move out) }
+}
+
+/// Fails if this version of a request cannot say `what`.
+pub fn need_version(version: i16, least: i16, what: str, api: str) fails { kafka.Error } {
+    if version < least {
+        fail kafka.Error { kind: .UnsupportedProtocolField, message: "The cluster does not support [$what] in $api API version $version. Upgrade the cluster to $api API version >= $least to enable [$what]." }
+    }
+}
+
+pub fn Answer.read<R: kafka.wire.Message>(a: Answer) -> R fails { kafka.Error } {
+    kafka.net.decode<R>(a.frame.clone(), a.api, a.version, a.correlation) catch {
+        _ => fail kafka.Error { kind: .Schema, message: "Cannot read the answer of node ${a.node.id}" }
+    }
+}
+
+/// Fails if the code says that the node is not the active controller, so that the loop looks for another.
+pub fn Answer.check_controller(a: Answer, code: i16) fails { kafka.Error } {
+    if code == NOT_CONTROLLER || (a.has_controllers && code == NOT_LEADER_OR_FOLLOWER) { check(code, .None)? }
+}
+
+/// Whether an error says that another node is the active controller.
+priv fn has_moved(error: kafka.Error, has_controllers: bool) -> bool { error.kind == .NotController || (has_controllers && error.kind == .NotLeaderOrFollower) }
+
+priv const NOT_CONTROLLER: i16 = 41
+priv const NOT_LEADER_OR_FOLLOWER: i16 = 6
+
+/// Fails with the error of a code that is not 0.
+pub fn check(code: i16, message: Option<str>) fails { kafka.Error } { if kafka.error_with(code, message) is .Some(e) { fail e } }
+
+/// What an answer says about the keys of its request. A key that is not mentioned is asked for again.
+pub struct Reading<K, V> {
+    priv done: Vec<(K, Result<V, kafka.Error>)>
+    priv moved: Vec<K>
+    priv later: Vec<K>
+    priv old: Vec<(K, Option<str>)>
+    priv texts: std.Map<K, str>
+    priv throttled: Vec<(K, kafka.Error)>
+}
+
+pub fn Reading.done<K: std.Clone, V>(mut r: Reading<K, V>, key: K, move value: V) { r.done.push((key.clone(), .Ok(value))) }
+
+pub fn Reading.fail<K: std.Clone, V>(mut r: Reading<K, V>, key: K, move error: kafka.Error) { r.done.push((key.clone(), .Err(error))) }
+
+/// Takes the result of a key that says only whether it worked. With `insists`, a key that the
+/// broker refused to protect itself is sent again at once, and the broker makes the client wait;
+/// the refusal is the result only if time runs out.
+pub fn Reading.settle<K: std.Clone, V>(mut r: Reading<K, V>, key: K, code: i16, message: Option<str>, insists: bool, move value: V) {
+    let .Some(error) = kafka.error_with(code, message) else { return r.done(key, move value) }
+    if insists && error.kind == .ThrottlingQuotaExceeded { r.throttled.push((key.clone(), error)) } else { r.fail(key, error) }
+}
+
+/// The node is not the one to ask any more.
+pub fn Reading.moved<K: std.Clone, V>(mut r: Reading<K, V>, key: K) { r.moved.push(key.clone()) }
+
+/// The same node is asked again later.
+pub fn Reading.again<K: std.Clone, V>(mut r: Reading<K, V>, key: K) { r.later.push(key.clone()) }
+
+/// The same node is asked with the older request.
+pub fn Reading.fall_back<K: std.Clone, V>(mut r: Reading<K, V>, key: K, message: Option<str>) { r.old.push((key.clone(), message.clone())) }
+
+/// What the answer to the newer request said about a key.
+pub fn Reading.earlier<K: std.Eq + std.Hash, V>(r: Reading<K, V>, key: K) -> Option<str> { r.texts.get_cloned(key) }
+
+/// The errors of coordinators that every operation takes alike: one that is still loading is asked
+/// again, one that has gone is looked up again, and all others are results. Says whether there was one.
+pub fn Reading.trouble<K: std.Clone, V>(mut r: Reading<K, V>, key: K, code: i16, message: Option<str>) -> bool {
+    let .Some(error) = kafka.error_with(code, message) else { return false }
+    match error.kind {
+        .CoordinatorLoadInProgress => r.again(key)
+        .CoordinatorNotAvailable | .NotCoordinator => r.moved(key)
+        _ => r.fail(key, error)
+    }
+    true
+}
+
+/// Fails the keys that the answer did not mention.
+pub fn Reading.fail_rest<K: std.Clone + std.Eq + std.Hash, V>(mut r: Reading<K, V>, keys: [K], why: K -> str, kind: kafka.Kind = .Api) {
+    let seen: std.Set<K> = std.Set.new()
+    for d in r.done { let _ = seen.insert(d.0.clone()) }
+    for d in r.throttled { let _ = seen.insert(d.0.clone()) }
+    for key in r.later { let _ = seen.insert(key.clone()) }
+    for key in r.moved { let _ = seen.insert(key.clone()) }
+    for key in keys {
+        if seen.contains(key) { continue }
+        r.fail(key, kafka.Error { kind, message: why(key) })
+    }
+}
+
+/// Keys that can be asked for in one request.
+@derive(Eq, Hash)
+priv enum Scope { At { place: Place, is_old: bool }, Leaders, Coordinators { kind: i8 }, Coordinator { kind: i8, id: str } }
+
+priv struct Pace { tries: i64, not_before: i64, is_busy: bool }
+
+priv struct Asked<K> { scope: Scope, keys: Vec<K>, name: str, tries: i64, not_before: i64 }
+
+priv struct Run<K, V> {
+    job: Job
+    limits: Limits
+    caller: u64
+    number: u64
+    /// The keys without a result.
+    open: std.OrderedMap<K, Scope>
+    results: std.Map<K, Result<V, kafka.Error>>
+    throttled: std.Map<K, kafka.Error>
+    paces: std.Map<Scope, Pace>
+    asked: std.Map<u64, Asked<K>>
+    /// The keys that need the older request, and what was said about them.
+    old: std.Set<K>
+    texts: std.Map<K, str>
+    /// Whether brokers know requests about several coordinators at once.
+    is_batched: bool
+}
+
+priv fn deadline(timeout_ms: Option<i32>) -> i64 needs { Admin } {
+    Admin.now() + std.num.max<i32>(timeout_ms ?? Admin.limits().default_timeout_ms, 0).to_i64()
+}
+
+priv fn job(name: str, timeout_ms: Option<i32>, api: str = "") -> Job needs { Admin } { Job { name: name.clone(), api: api.clone(), deadline: deadline(timeout_ms) } }
+
+/// Runs an operation to its end. The results are in the order of the keys.
+pub fn run<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Clone + std.Storable>(
+    job: Job
+    keys: [K]
+    spot: K -> Spot
+    ask: (Peer, [K]) -> Result<Body, kafka.Error>
+    read: (Answer, [K], mut Reading<K, V>) -> Result<(), kafka.Error>
+) -> std.OrderedMap<K, Result<V, kafka.Error>> needs { Admin } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let caller = Admin.join(events.sink())
+    defer Admin.leave(caller)
+    let r = Run<K, V> {
+        job: job.clone(), limits: Admin.limits(), caller, number: 0, open: std.OrderedMap.new(), results: std.Map.new(), throttled: std.Map.new()
+        paces: std.Map.new(), asked: std.Map.new(), old: std.Set.new(), texts: std.Map.new(), is_batched: true
+    }
+    for key in keys {
+        let where = spot(key)
+        if where is .Nowhere(error) { let _ = r.results.insert(key.clone(), .Err(error.clone())) } else { r.open.insert(key.clone(), r.first_scope(key, where)) }
+    }
+    while true {
+        r.start_calls()
+        if r.asked.is_empty() { break }
+        let .Some(event) = Admin.next(events) else {
+            r.stop(kafka.Error { kind: .Timeout, message: "The AdminClient thread has exited. Call: ${job.name}" })
+            break
+        }
+        match event {
+            .Free { number, node, versions, timeout_ms } => {
+                let asked = r.asked.get(number) catch { _ => continue }
+                let peer = Peer { node, is_old: asked.scope is .At { is_old: true, .. }, timeout_ms, versions }
+                let made = if asked.scope is .At { .. } { ask(peer, asked.keys) } else { r.ask_where(peer, asked.keys, spot) }
+                match made {
+                    .Ok(body) => Admin.post(.Send { id: CallId { caller, number }, body, timeout_ms })
+                    .Err(e) => {
+                        Admin.post(.Drop(CallId { caller, number }))
+                        r.failed(number, if e.kind.is_a(.UnsupportedVersion) { e } else {
+                            kafka.Error { kind: .Kafka, message: "Internal error sending ${asked.name} to ${node_text(peer.node)}." }
+                        }, spot)
+                    }
+                }
+            }
+            .Answered { number, answer } => {
+                let asked = r.asked.get(number) catch { _ => continue }
+                if !(asked.scope is .At { .. }) {
+                    if r.learn_where(answer, asked.keys, spot) is .Err(e) { r.failed(number, e, spot) } else { r.free(number, 0) }
+                    continue
+                }
+                let reading = Reading<K, V> { done: [], moved: [], later: [], old: [], texts: r.texts.clone(), throttled: [] }
+                if read(answer, asked.keys, mut reading) is .Err(e) { r.failed(number, e, spot) } else { r.apply(number, move reading, spot) }
+            }
+            .Failed { number, error } => r.failed(number, error, spot)
+            .Gone(number) => {
+                let asked = r.asked.get(number) catch { _ => continue }
+                r.free(number, r.backoff(asked.tries))
+                for key in asked.keys { r.look_again(key, spot(key)) }
+            }
+        }
+    }
+    let results: std.OrderedMap<K, Result<V, kafka.Error>> = std.OrderedMap.new()
+    for key in keys { if r.results.remove(key) is .Some(one) { results.insert(key.clone(), one) } }
+    results
+}
+
+priv fn Run.backoff<K: std.Storable, V: std.Storable>(r: Run<K, V>, tries: i64) -> i64 needs { Admin } {
+    Admin.now() + r.limits.backoff.delay(std.num.max<i64>(tries - 1, 0), Admin.dice())
+}
+
+/// Where to ask for a key first: at the leader that is known from before, if there is one.
+priv fn Run.first_scope<K: std.Eq + std.Hash + std.Storable, V: std.Storable>(r: Run<K, V>, key: K, spot: Spot) -> Scope needs { Admin } {
+    if spot is .Leader(tp) { if Admin.leader(tp) is .Some(id) { return r.at(key, .Broker(id)) } }
+    r.scope(key, spot)
+}
+
+priv fn Run.at<K: std.Eq + std.Hash + std.Storable, V: std.Storable>(r: Run<K, V>, key: K, place: Place) -> Scope { .At { place, is_old: r.old.contains(key) } }
+
+priv fn Run.scope<K: std.Eq + std.Hash + std.Storable, V: std.Storable>(r: Run<K, V>, key: K, spot: Spot) -> Scope {
+    match spot {
+        .At(place) => r.at(key, place)
+        .Leader(_) | .Nowhere(_) => .Leaders
+        .Group(id) => if r.is_batched { .Coordinators(GROUP) } else { .Coordinator { kind: GROUP, id: id.clone() } }
+        .Transaction(id) => if r.is_batched { .Coordinators(TRANSACTION) } else { .Coordinator { kind: TRANSACTION, id: id.clone() } }
+    }
+}
+
+priv const GROUP: i8 = 0
+priv const TRANSACTION: i8 = 1
+
+priv fn Run.look_again<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, key: K, spot: Spot) {
+    if r.open.contains(key) { r.open.insert(key.clone(), r.scope(key, spot)) }
+}
+
+/// Starts a call for each group of keys that has none.
+priv fn Run.start_calls<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>) needs { Admin } {
+    let groups: std.OrderedMap<Scope, Vec<K>> = std.OrderedMap.new()
+    for (key, scope) in r.open.entries() {
+        if r.paces.get_view(scope) is .Some(pace) && pace.is_busy { continue }
+        let group = groups.remove(scope) ?? []
+        if group.len() == 0 || !(scope is .At { .. }) || (r.is_batched && !r.job.one_by_one) { group.push(key.clone()) }
+        groups.insert(scope.clone(), group)
+    }
+    for group in move std.OrderedMap.into_entries(move groups) {
+        let (scope, keys) = move group
+        let pace = r.paces.get_cloned(scope) ?? Pace { tries: 0, not_before: 0, is_busy: false }
+        if pace.tries > r.limits.retries {
+            for key in keys { r.end(key, .Err(kafka.Error { kind: .Timeout, message: "Exceeded maxRetries after ${pace.tries} tries." })) }
+            continue
+        }
+        let api = match scope { .At { .. } => r.job.api, .Leaders => "METADATA", _ => "FIND_COORDINATOR" }
+        let asked = Asked { scope, keys, name: if r.job.api.is_empty() { r.job.name.clone() } else { "${r.job.name}(api=$api)" }, tries: pace.tries + 1, not_before: pace.not_before }
+        let to: Place = if asked.scope is .At { place, .. } { place } else { .Any }
+        if r.limits.has_controllers && !r.job.on_controllers {
+            for key in asked.keys {
+                r.end(key, .Err(kafka.Error { kind: .UnsupportedEndpointType, message: "This Admin API is not yet supported when communicating directly with the controller quorum." }))
+            }
+            continue
+        }
+        r.number += 1
+        Admin.post(.Start(Call {
+            id: CallId { caller: r.caller, number: r.number }, name: asked.name.clone(), to, not_before: pace.not_before, deadline: r.job.deadline
+            can_move: to is .Broker(_)
+        }))
+        let _ = r.paces.insert(asked.scope.clone(), Pace { tries: asked.tries, not_before: 0, is_busy: true })
+        let _ = r.asked.insert(r.number, asked)
+    }
+}
+
+/// Ends a call. The next one about the same keys starts at `not_before`.
+priv fn Run.free<K: std.Storable + std.Clone, V: std.Storable>(mut r: Run<K, V>, number: u64, not_before: i64) {
+    let .Some(asked) = r.asked.remove(number) else { return }
+    let _ = r.paces.insert(asked.scope, Pace { tries: asked.tries, not_before, is_busy: false })
+}
+
+priv fn Run.end<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, key: K, move result: Result<V, kafka.Error>) {
+    if r.open.remove(key).is_none() { return }
+    let _ = r.results.insert(key.clone(), result)
+}
+
+priv fn Run.stop<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, error: kafka.Error) {
+    for key in r.open.keys() { r.end(key, .Err(error.clone())) }
+}
+
+/// Fails some keys. The next operation looks for their leaders again.
+priv fn Run.fail_keys<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, keys: [K], error: kafka.Error, spot: K -> Spot) needs { Admin } {
+    for key in keys {
+        if spot(key) is .Leader(tp) { Admin.learn_leader(tp, .None) }
+        let result = error.clone()
+        if error.kind == .Timeout { if r.throttled.get_view(key) is .Some(refused) { result = refused.to_owned() } }
+        r.end(key, .Err(result))
+    }
+}
+
+priv fn Run.apply<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Clone + std.Storable>(mut r: Run<K, V>, number: u64, move reading: Reading<K, V>, spot: K -> Spot) needs { Admin } {
+    let asked = r.asked.get(number) catch { _ => return }
+    for one in reading.done {
+        if one.1 is .Err(e) { r.fail_keys([one.0.clone()], e, spot) } else { r.end(one.0, one.1.clone()) }
+    }
+    for one in reading.throttled { let _ = r.throttled.insert(one.0.clone(), one.1.clone()) }
+    for key in reading.moved { r.look_again(key, spot(key)) }
+    for one in reading.old { if one.1 is .Some(text) { let _ = r.texts.insert(one.0.clone(), text.clone()) } }
+    let old: Vec<K> = []
+    for one in reading.old { old.push(one.0.clone()) }
+    r.fall_back(asked.scope, old)
+    let has_rest = asked.keys.any({ key => r.open.contains(key) })
+    if has_rest && reading.throttled.len() == 0 { return r.free(number, r.backoff(asked.tries)) }
+    r.free(number, 0)
+    let _ = r.paces.remove(asked.scope)
+}
+
+/// Asks the same place about some keys with the older request.
+priv fn Run.fall_back<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, scope: Scope, keys: [K]) {
+    let .At { place, .. } = scope else { return }
+    for key in keys {
+        let _ = r.old.insert(key.clone())
+        r.open.insert(key.clone(), r.at(key, place))
+    }
+}
+
+/// A request that did not work out as a whole.
+priv fn Run.failed<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, number: u64, error: kafka.Error, spot: K -> Spot) needs { Admin } {
+    let asked = r.asked.get(number) catch { _ => return }
+    let now = Admin.now()
+    let next = r.backoff(asked.tries)
+    r.free(number, next)
+    if has_moved(error, r.limits.has_controllers) { Admin.post(.ForgetController) }
+    if error.kind == .NoBatchedFindCoordinators || error.kind == .NoBatchedOffsetFetchRequest {
+        r.is_batched = false
+        if !(asked.scope is .At { .. }) { for key in asked.keys { r.look_again(key, spot(key)) } }
+        return
+    }
+    if r.job.has_old_way && error.kind.is_a(.UnsupportedVersion) && asked.scope is .At { is_old: false, .. } { return r.fall_back(asked.scope, asked.keys) }
+    let is_late = r.job.deadline <= now
+    if is_late || (error.kind.is_retriable() && asked.tries > r.limits.retries) {
+        let late = if error.kind == .Timeout { error.clone() } else {
+            kafka.Error { kind: .Timeout, message: "Call(callName=${asked.name}, deadlineMs=${r.job.deadline}, tries=${asked.tries}, nextAllowedTryMs=$next) timed out at $now after ${asked.tries} attempt(s)" }
+        }
+        return r.fail_keys(asked.keys, late, spot)
+    }
+    if !error.kind.is_retriable() { return r.fail_keys(asked.keys, error, spot) }
+    // The node may be gone, and with it what it was asked for.
+    if error.kind == .Disconnect { for key in asked.keys { r.look_again(key, spot(key)) } }
+}
+
+/// Asks for the leaders or the coordinators of some keys.
+priv fn Run.ask_where<K: std.Storable, V: std.Storable>(r: Run<K, V>, peer: Peer, keys: [K], spot: K -> Spot) -> Result<Body, kafka.Error> {
+    let topics: std.OrderedMap<str, ()> = std.OrderedMap.new()
+    let ids: Vec<str> = []
+    let kind = GROUP
+    for key in keys {
+        match spot(key) {
+            .Leader(tp) => topics.insert(tp.topic.clone(), ())
+            .Group(id) => ids.push(id)
+            .Transaction(id) => {
+                ids.push(id)
+                kind = TRANSACTION
+            }
+            .At(_) | .Nowhere(_) => {}
+        }
+    }
+    try {
+        if ids.len() == 0 {
+            peer.ask(Rpc.of(kafka.messages.MetadataRequest.API, "METADATA").from_version(1), { version => try {
+                need_version(version, 4, "allowAutoTopicCreation", "METADATA")?
+                kafka.messages.MetadataRequest {
+                    topics: .Some(topics.keys().map({ name => kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some(name.clone()) } }))
+                    allow_auto_topic_creation: false
+                }
+            } })?
+        } else {
+            peer.ask(Rpc.of(kafka.messages.FindCoordinatorRequest.API, "FIND_COORDINATOR"), { version => try {
+                if kind == TRANSACTION { need_version(version, 1, "TRANSACTION", "FIND_COORDINATOR")? }
+                if version >= 4 { kafka.messages.FindCoordinatorRequest { key_type: kind, coordinator_keys: ids.clone() } } else {
+                    if ids.len() > 1 { fail kafka.Error { kind: .NoBatchedFindCoordinators, message: "Can't send v$version FindCoordinatorRequest because we require features supported only in 4 or later." } }
+                    kafka.messages.FindCoordinatorRequest { key: ids[0].clone(), key_type: kind }
+                }
+            } })?
+        }
+    }
+}
+
+priv fn Run.learn_where<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Storable>(mut r: Run<K, V>, answer: Answer, keys: [K], spot: K -> Spot) -> Result<(), kafka.Error> needs { Admin } {
+    try {
+        if answer.api.key == kafka.messages.MetadataRequest.API.key {
+            let got = answer.read<kafka.messages.MetadataResponse>()?
+            let topics: std.Map<str, kafka.messages.MetadataResponse.MetadataResponseTopic> = std.Map.new()
+            for t in got.topics { if t.name is .Some(name) { let _ = topics.insert(name.clone(), t.clone()) } }
+            for key in keys {
+                let .Leader(tp) = spot(key) else { continue }
+                let .Some(topic) = topics.get_view(tp.topic) else { continue }
+                match find_leader(topic, tp, r.job.waits_for_topics) {
+                    .Ok(.Some(id)) => {
+                        Admin.learn_leader(tp, .Some(id))
+                        r.open.insert(key.clone(), r.at(key, .Broker(id)))
+                    }
+                    .Ok(.None) => {}
+                    .Err(e) => r.fail_keys([key.clone()], e, spot)
+                }
+            }
+        } else {
+            let got = answer.read<kafka.messages.FindCoordinatorResponse>()?
+            let found: std.Map<str, (i16, i32)> = std.Map.new()
+            for c in got.coordinators { let _ = found.insert(c.key.clone(), (c.error_code, c.node_id)) }
+            for key in keys {
+                let (id, kind) = match spot(key) { .Group(id) => (id, GROUP), .Transaction(id) => (id, TRANSACTION), _ => continue }
+                let one = if answer.version < 4 { (got.error_code, got.node_id) } else { found.get_cloned(id) ?? continue }
+                match find_coordinator(one.0, id, kind) {
+                    .Ok(true) => r.open.insert(key.clone(), r.at(key, .Broker(one.1)))
+                    .Ok(false) => {}
+                    .Err(e) => r.fail_keys([key.clone()], e, spot)
+                }
+            }
+        }
+    }
+}
+
+/// The leader of a partition, nothing if asking again may help.
+priv fn find_leader(topic: kafka.messages.MetadataResponse.MetadataResponseTopic, tp: kafka.cluster.TopicPartition, waits_for_topics: bool) -> Result<Option<i32>, kafka.Error> {
+    let name = "${tp.topic}-${tp.partition}"
+    let failed = "Failed to fetch metadata for partition $name"
+    let why = match topic.error_code {
+        0 => ""
+        5 | 8 => return .Ok(.None)
+        3 => if waits_for_topics { return .Ok(.None) } else { "$failed because metadata for topic `${tp.topic}` could not be found" }
+        29 => "$failed due to topic authorization failure"
+        17 => "$failed due to invalid topic `${tp.topic}`"
+        _ => "$failed due to unexpected error for topic `${tp.topic}`"
+    }
+    if kafka.error_with(topic.error_code, .Some(why)) is .Some(e) { return .Err(e) }
+    for p in topic.partitions {
+        if p.partition_index != tp.partition { continue }
+        return match p.error_code {
+            0 => .Ok(if p.leader_id >= 0 { .Some(p.leader_id) } else { .None })
+            3 | 5 | 6 | 8 | 9 | 56 => .Ok(.None)
+            code => .Err(error_or_unknown(code, "Unexpected error during metadata lookup for $name"))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn error_or_unknown(code: i16, message: str) -> kafka.Error {
+    kafka.error_with(code, .Some(message.clone())) ?? kafka.Error { kind: .UnknownServer, message: message.clone() }
+}
+
+/// Whether the coordinator is there.
+priv fn find_coordinator(code: i16, id: str, kind: i8) -> Result<bool, kafka.Error> {
+    let key = "CoordinatorKey(idValue='$id', type=${if kind == GROUP { "GROUP" } else { "TRANSACTION" }})"
+    match code {
+        0 => .Ok(true)
+        14 | 15 => .Ok(false)
+        30 => .Err(error_or_unknown(code, "FindCoordinator request for groupId `$key` failed due to authorization failure"))
+        53 => .Err(error_or_unknown(code, "FindCoordinator request for transactionalId `$key` failed due to authorization failure"))
+        _ => .Err(error_or_unknown(code, "FindCoordinator request for key `$key` failed due to an unexpected error"))
+    }
+}
+
+/// Partitions by topic, as requests have them.
+priv fn by_topic(tps: [kafka.cluster.TopicPartition]) -> Vec<(str, Vec<i32>)> {
+    let topics: std.OrderedMap<str, Vec<i32>> = std.OrderedMap.new()
+    for tp in tps {
+        let ids = topics.remove(tp.topic) ?? []
+        ids.push(tp.partition)
+        topics.insert(tp.topic.clone(), ids)
+    }
+    std.OrderedMap.into_entries(move topics)
+}
+
+/// Runs an operation that has one result. An error in the answer is the result, unless the job says otherwise.
+priv fn run_one<V: std.Clone + std.Storable>(job: Job, place: Place, ask: Peer -> Result<Body, kafka.Error>, read: Answer -> Result<V, kafka.Error>) -> V needs { Admin } fails { kafka.Error } {
+    let done = run<u8, V>(job, [0u8], { _ => .At(place) }, { peer, _ => ask(peer) }, { answer, _, mut out =>
+        match read(answer) {
+            .Ok(value) => out.done(0, value)
+            .Err(e) => if job.retries_errors || has_moved(e, answer.has_controllers) { return .Err(e) } else { out.fail(0, e) }
+        }
+        .Ok(())
+    })
+    match done.get_cloned(0) { .Some(one) => one?, .None => fail kafka.Error { kind: .IllegalState, message: "The operation ended without a result" } }
+}

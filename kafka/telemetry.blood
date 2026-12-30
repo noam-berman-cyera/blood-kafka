@@ -1,0 +1,214 @@
+/// What a client tells its brokers about itself (KIP-714): when to ask which metrics are wanted, when to push
+/// them, and what an answer or a failure means. It sends nothing and reads no clock.
+namespace kafka.telemetry
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    SubscriptionNeeded
+    SubscriptionInProgress
+    PushNeeded
+    PushInProgress
+    TerminatingPushNeeded
+    TerminatingPushInProgress
+    Terminated
+}
+
+@derive(Eq, Show)
+pub enum Wanted { Nothing, All, Prefixes(Vec<str>) }
+
+/// What a broker wants to know, how often, and in which form.
+pub struct Subscription {
+    pub client_instance_id: kafka.wire.Uuid
+    id: i32
+    interval_ms: i64
+    accepts: Vec<kafka.records.Codec>
+    is_delta: bool
+    wanted: Wanted
+}
+
+pub enum Ask {
+    Subscription { request: kafka.messages.GetTelemetrySubscriptionsRequest }
+    Push { request: kafka.messages.PushTelemetryRequest }
+}
+
+pub struct Telemetry {
+    /// What tells this client from others, for example its group.
+    pub labels: Vec<(str, str)>
+    pub state: State
+    pub subscription: Option<Subscription>
+    /// False once a broker has said something that makes further tries useless.
+    pub is_enabled: bool
+    /// 0 before the first answer.
+    pub last_ms: i64
+    pub interval_ms: i64
+    /// The broker that took the last request. It gets the next one too, as long as nothing changes.
+    broker: Option<kafka.cluster.Node>
+}
+
+const DEFAULT_INTERVAL_MS: i64 = 300_000
+/// Java's word for never.
+const NEVER_MS: i64 = 2_147_483_647
+
+pub fn Telemetry.new(move labels: Vec<(str, str)>) -> Telemetry {
+    Telemetry { labels, state: .SubscriptionNeeded, subscription: .None, is_enabled: true, last_ms: 0, interval_ms: 0, broker: .None }
+}
+
+/// `None` when the user has turned the telemetry off.
+pub fn of_settings(s: kafka.config.Settings) -> Option<Telemetry> {
+    if !s.bool("enable.metrics.push") { return .None }
+    let names: Vec<(str, str)> = match s.client {
+        .Producer => [("transactional.id", "transactional_id")]
+        .Consumer | .ShareConsumer => [("group.id", "group_id"), ("group.instance.id", "group_instance_id")]
+        .Admin => []
+    }
+    names.push(("client.rack", "client_rack"))
+    let labels: Vec<(str, str)> = []
+    for (config, label) in names { if s.given_text(config) is .Some(text) { labels.push((label.clone(), text.clone())) } }
+    .Some(Telemetry.new(move labels))
+}
+
+/// Adds a label or changes it. The consumer does so for `group_member_id`.
+pub fn Telemetry.label(mut t: Telemetry, name: str, value: str) {
+    if t.labels.find_index({ l => l.0 == name }) is .Some(i) { t.labels[i] = (name.clone(), value.clone()) } else { t.labels.push((name.clone(), value.clone())) }
+}
+
+fn may_follow(from: State, to: State) -> bool {
+    match from {
+        .SubscriptionNeeded => to == .SubscriptionInProgress || to == .Terminated
+        .SubscriptionInProgress => to == .PushNeeded || to == .SubscriptionNeeded || to == .TerminatingPushNeeded || to == .Terminated
+        .PushNeeded => to == .PushInProgress || to == .SubscriptionNeeded || to == .TerminatingPushNeeded || to == .Terminated
+        .PushInProgress => to == .PushNeeded || to == .SubscriptionNeeded || to == .TerminatingPushNeeded || to == .Terminated
+        .TerminatingPushNeeded => to == .TerminatingPushInProgress || to == .Terminated
+        .TerminatingPushInProgress => to == .Terminated
+        .Terminated => false
+    }
+}
+
+/// A step that makes no sense ends the telemetry, not the client.
+fn Telemetry.move_to(mut t: Telemetry, state: State) -> bool {
+    if !may_follow(t.state, state) {
+        t.is_enabled = false
+        return false
+    }
+    t.state = state
+    true
+}
+
+fn Telemetry.is_ending(t: Telemetry) -> bool { t.state == .Terminated || t.state == .TerminatingPushNeeded || t.state == .TerminatingPushInProgress }
+
+/// How long until there is something to ask or to push.
+pub fn Telemetry.wait_ms(t: Telemetry, now: i64, request_timeout_ms: i64) -> i64 {
+    if !t.is_enabled { return NEVER_MS }
+    match t.state {
+        .SubscriptionInProgress | .PushInProgress => request_timeout_ms
+        .TerminatingPushInProgress | .Terminated => i64.MAX
+        .TerminatingPushNeeded => 0
+        .SubscriptionNeeded | .PushNeeded => std.num.max<i64>(t.last_ms + t.interval_ms - now, 0)
+    }
+}
+
+/// The request to send now. `wall_ms` is in milliseconds since 1970.
+pub fn Telemetry.ask(mut t: Telemetry, mut metrics: kafka.metrics.Metrics, now: i64, wall_ms: i64) -> Option<Ask> {
+    match t.state {
+        .SubscriptionNeeded => {
+            if !t.move_to(.SubscriptionInProgress) { return .None }
+            let id = if t.subscription is .Some(s) { s.client_instance_id } else { kafka.wire.NO_UUID }
+            .Some(.Subscription { request: kafka.messages.GetTelemetrySubscriptionsRequest { client_instance_id: id } })
+        }
+        .PushNeeded | .TerminatingPushNeeded => {
+            let .Some(s) = t.subscription else {
+                let _ = t.move_to(.SubscriptionNeeded)
+                return .None
+            }
+            let is_last = t.state == .TerminatingPushNeeded
+            if !t.move_to(if is_last { .TerminatingPushInProgress } else { .PushInProgress }) { return .None }
+            let codec = if s.accepts.len() > 0 { s.accepts[0] } else { kafka.records.Codec.None }
+            let payload = encode(t.labels, collect(mut metrics, s.wanted, s.is_delta, now, wall_ms))
+            .Some(.Push { request: kafka.messages.PushTelemetryRequest {
+                client_instance_id: s.client_instance_id, subscription_id: s.id, terminating: is_last, compression_type: codec.id().to_i8()
+                metrics: kafka.records.compress(payload, kafka.records.Compression { codec })
+            } })
+        }
+        _ => .None
+    }
+}
+
+const UNSUPPORTED_VERSION: i16 = 35
+const INVALID_REQUEST: i16 = 42
+const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76
+const INVALID_RECORD: i16 = 87
+const THROTTLING_QUOTA_EXCEEDED: i16 = 89
+const UNKNOWN_SUBSCRIPTION_ID: i16 = 117
+const TELEMETRY_TOO_LARGE: i16 = 118
+
+/// How long to wait after an error. `None` for a good answer.
+fn pause_after(code: i16, interval_ms: Option<i64>) -> Option<i64> {
+    match code {
+        0 => .None
+        UNKNOWN_SUBSCRIPTION_ID | UNSUPPORTED_COMPRESSION_TYPE => .Some(0)
+        TELEMETRY_TOO_LARGE | THROTTLING_QUOTA_EXCEEDED => .Some(interval_ms ?? DEFAULT_INTERVAL_MS)
+        _ => .Some(NEVER_MS)
+    }
+}
+
+fn Telemetry.wait_for(mut t: Telemetry, interval_ms: i64, now: i64) {
+    t.interval_ms = interval_ms
+    t.last_ms = now
+    if interval_ms == NEVER_MS { t.is_enabled = false }
+}
+
+fn wanted(names: [str]) -> Wanted {
+    if names.len() == 0 { .Nothing } else if names.len() == 1 && names[0] == "*" { .All } else { .Prefixes(names.to_vec()) }
+}
+
+/// Takes the answer to a question. `dice` is a random number from 0 up to 1: it spreads the first pushes of many clients.
+pub fn Telemetry.subscribed(mut t: Telemetry, mut metrics: kafka.metrics.Metrics, answer: kafka.messages.GetTelemetrySubscriptionsResponse, now: i64, dice: f64) {
+    let interval = if t.subscription is .Some(s) { Option<i64>.Some(s.interval_ms) } else { Option<i64>.None }
+    if pause_after(answer.error_code, interval) is .Some(pause) {
+        let _ = t.move_to(.SubscriptionNeeded)
+        return t.wait_for(pause, now)
+    }
+    // Java fails here without a word, and asks no more.
+    if answer.client_instance_id == kafka.wire.NO_UUID { return }
+    if t.subscription is .Some(s) && s.is_delta != answer.delta_temporality { metrics.forget_told() }
+    if t.is_ending() { return }
+    let wants = wanted(answer.requested_metrics)
+    if !t.move_to(if wants == .Nothing { .SubscriptionNeeded } else { .PushNeeded }) { return }
+    let accepts: Vec<kafka.records.Codec> = []
+    for id in answer.accepted_compression_types { if kafka.records.Codec.of(id.to_i16()) is .Some(codec) { accepts.push(codec) } }
+    let every_ms: i64 = if answer.push_interval_ms <= 0 { DEFAULT_INTERVAL_MS } else { answer.push_interval_ms.to_i64() }
+    t.interval_ms = if wants == .Nothing { every_ms } else { std.f64.floor((0.5 + dice) * every_ms.to_f64() + 0.5).to_i64() }
+    t.last_ms = now
+    t.subscription = .Some(Subscription {
+        client_instance_id: answer.client_instance_id, id: answer.subscription_id, interval_ms: every_ms, accepts, is_delta: answer.delta_temporality, wanted: wants
+    })
+}
+
+/// Takes the answer to a push.
+pub fn Telemetry.pushed(mut t: Telemetry, code: i16, now: i64) {
+    if t.is_ending() { return }
+    let .Some(s) = t.subscription else { return }
+    if pause_after(code, .Some(s.interval_ms)) is .Some(pause) {
+        let _ = t.move_to(.SubscriptionNeeded)
+        return t.wait_for(pause, now)
+    }
+    t.last_ms = now
+    t.interval_ms = s.interval_ms
+    let _ = t.move_to(.PushNeeded)
+}
+
+/// A request that got no answer, or that the broker does not know: `may_retry` tells them apart.
+pub fn Telemetry.failed(mut t: Telemetry, may_retry: bool, now: i64) {
+    if t.is_ending() { return }
+    if t.state != .SubscriptionInProgress && t.state != .PushInProgress { return t.wait_for(NEVER_MS, now) }
+    t.wait_for(if may_retry { DEFAULT_INTERVAL_MS } else { NEVER_MS }, now)
+    let _ = t.move_to(.SubscriptionNeeded)
+}
+
+/// The client is about to end: a last push, if any is wanted.
+pub fn Telemetry.start_end(mut t: Telemetry) {
+    if t.last_ms == 0 || t.state == .SubscriptionNeeded || t.is_ending() { return }
+    let _ = t.move_to(.TerminatingPushNeeded)
+}
+
+pub fn Telemetry.end(mut t: Telemetry) { if t.state != .Terminated { let _ = t.move_to(.Terminated) } }

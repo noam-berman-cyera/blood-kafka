@@ -1,0 +1,135 @@
+/// The order in which Java walks its hash maps. The results of its assignors, and so what the
+/// leader of a group sends, depend on it: it decides which member keeps an extra partition, for example.
+namespace kafka.assign
+
+/// Java's `String.hashCode`: over UTF-16 units.
+@overflow(wrap)
+priv fn hash_of(text: str) -> u32 {
+    let hash: u32 = 0
+    for c in text.chars() {
+        let point: u32 = c
+        if point < 0x10000 {
+            hash = hash * 31 + point
+        } else {
+            let above = point - 0x10000
+            hash = hash * 31 + (0xd800 + (above >> 10))
+            hash = hash * 31 + (0xdc00 + (above & 0x3ff))
+        }
+    }
+    hash
+}
+
+/// Java's `String.compareTo`: by UTF-16 units, where the characters above U+FFFF come before U+E000.
+/// That is the only difference from the order of the UTF-8 bytes.
+priv fn compare(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min<u64>(a.len(), b.len()) {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        if x >= 0xee && y >= 0xee && (x >= 0xf0) != (y >= 0xf0) { return y.cmp(x) }
+        return x.cmp(y)
+    }
+    a.len().cmp(b.len())
+}
+
+/// Some things that a `java.util.HashMap` holds as keys, and the size of its table. A walk goes
+/// through the table from its start; keys in one place of it follow each other as they came in,
+/// or the other way round if they came in through `computeIfAbsent`.
+///
+/// Java turns a place with more than eight keys into a tree once the table has 64 places, which
+/// changes the order within it. That is followed, except for the shape of a tree after a removal.
+struct Walk<K> { keys: std.Map<K, u32>, places: u64, start: u64 = 0, newest_first: bool = false }
+
+priv const FIRST_PLACES: u64 = 16
+
+/// `new HashMap<>()`.
+priv fn walk<K>() -> Walk<K> { walk_with_room(FIRST_PLACES) }
+
+/// `new HashMap<>(room)`.
+priv fn walk_with_room<K>(room: u64) -> Walk<K> {
+    let places: u64 = 1
+    while places < room { places *= 2 }
+    Walk<K> { keys: std.Map.new(), places, start: places }
+}
+
+/// `new HashMap<>(other)` for a map with `count` keys, as in Java 21. Up to Java 18 the table is
+/// twice as large for some counts, such as 12.
+priv fn walk_for_copy<K>(count: u64) -> Walk<K> { walk_with_room((count * 4 + 2) / 3) }
+
+priv fn spread(hash: u32) -> u32 { hash ^ (hash >> 16) }
+
+priv fn place(hash: u32, places: u64) -> u64 { spread(hash).to_u64() & (places - 1) }
+
+/// A key that is already there stays where it is.
+fn Walk.put<K: std.Eq + std.Hash>(mut w: Walk<K>, move key: K, hash: u32) {
+    if w.keys.contains(key) { return }
+    w.keys.insert(move key, hash)
+    // Java grows a small table when one of its places gets a ninth key, however empty the rest is.
+    if w.places < 64 && w.beside(hash) > 8 { w.places *= 2 }
+    if w.keys.len() > w.places * 3 / 4 { w.places *= 2 }
+}
+
+/// Java's `computeIfAbsent`, which grows the table later than `put`: at the next call, even one for
+/// a key that is there. All keys of a walk come in through this, or none.
+fn Walk.compute<K: std.Eq + std.Hash>(mut w: Walk<K>, move key: K, hash: u32) {
+    w.newest_first = true
+    if w.keys.len() > w.places * 3 / 4 { w.places *= 2 }
+    if w.keys.contains(key) { return }
+    w.keys.insert(move key, hash)
+    if w.places < 64 && w.beside(hash) > 7 { w.places *= 2 }
+}
+
+/// How many keys share the place of this hash.
+priv fn Walk.beside<K>(w: Walk<K>, hash: u32) -> u64 {
+    let here = place(hash, w.places)
+    let count: u64 = 0
+    for other in w.keys.values_view() { if place(other, w.places) == here { count += 1 } }
+    count
+}
+
+fn Walk.remove<K: std.Eq + std.Hash>(mut w: Walk<K>, key: K) {
+    let _ = w.keys.shift_remove(key)
+    w.start = w.places
+}
+
+/// The table keeps its size.
+fn Walk.clear<K>(mut w: Walk<K>) {
+    w.keys.clear()
+    w.start = w.places
+}
+
+fn Walk.order<K: std.Clone + std.Ord>(w: Walk<K>) -> Vec<K> { w.order_by { a, b => a < b } }
+
+/// `before` is the order of the keys in Java, which decides where keys go in a tree.
+fn Walk.order_by<K: std.Clone>(w: Walk<K>, before: (K, K) -> bool) -> Vec<K> {
+    let all = w.keys.entries()
+    if w.had_tree(all) {
+        let hashes = [hash for (_, hash) in all]
+        let order = table_order(hashes, w.start, w.places, w.newest_first) { a, b =>
+            // Java's hashes have a sign: flipping its bit orders these the same way.
+            let x = spread(hashes[a]) ^ 0x80000000
+            let y = spread(hashes[b]) ^ 0x80000000
+            if x == y { before(all[a].0, all[b].0) } else { x < y }
+        }
+        return [all[i].0.clone() for i in order]
+    }
+    if w.newest_first { all.reverse() }
+    all.sort_by { a, b => place(a.1, w.places).cmp(place(b.1, w.places)) }
+    [key for (key, _) in move all]
+}
+
+/// Whether some place had so many keys at 64 places or more, now or before the table grew.
+priv fn Walk.had_tree<K>(w: Walk<K>, all: Vec<(K, u32)>) -> bool {
+    let most: u64 = if w.newest_first { 7 } else { 8 }
+    let places = std.num.max<u64>(w.start, 64)
+    while places <= w.places {
+        let filled: Vec<u64> = Vec.filled(places, 0)
+        for i in 0..std.num.min<u64>(all.len(), places * 3 / 4 + 1) {
+            let here = place(all[i].1, places)
+            filled[here] += 1
+            if filled[here] > most { return true }
+        }
+        places *= 2
+    }
+    false
+}

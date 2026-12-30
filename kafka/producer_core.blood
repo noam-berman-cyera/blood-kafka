@@ -1,0 +1,644 @@
+/// What callers and the background thread of a producer share, and the waiting between them.
+namespace kafka.producer
+
+/// Where the outcome of a record goes.
+@derive(Copy)
+enum Ticket { Kept { id: u64 }, Into { inbox: u64, tag: u64 } }
+
+@derive(Copy, Eq)
+enum Stop { No, Soon, Now, Done }
+
+pub linear struct Core {
+    p: Producer<Ticket>
+    outcomes: std.Map<u64, Result<Written, kafka.Error>>
+    /// Records whose sender does not want to hear of them.
+    forgotten: std.Set<u64>
+    inboxes: Vec<std.VecDeque<kafka.Delivery>>
+    last: u64
+    stop: Stop
+    /// Why the brokers do not accept this client.
+    refused: Option<kafka.Error>
+    /// `Cluster.lasting`.
+    lasting: Option<kafka.Error>
+    in_turn: Option<kafka.partition.RoundRobin>
+    /// Opens at the next change that somebody may wait for.
+    change: Option<std.sync.Shared<std.sync.Latch>>
+    changes: u64
+    /// Ends the wait of the background thread.
+    wake: Option<std.sync.InboxSignal>
+    meters: Meters
+    /// When a broker last told something about the cluster. 0 is never.
+    metadata_at: i64
+    /// `None` when the user does not want it.
+    telemetry: Option<kafka.telemetry.Telemetry>
+}
+
+pub fn release(move core: std.sync.Shared<std.sync.Mutex<Core>>) {
+    std.sync.Shared.release_mutex_with(move core, { move c => {
+        let Core { change, wake, .. } = move c
+        if move wake is .Some(signal) { std.sync.InboxSignal.release(move signal) }
+        if move change is .Some(latch) { std.sync.Shared.release(move latch) }
+    } })
+}
+
+fn compression_of(s: kafka.config.Settings) -> kafka.records.Compression {
+    match s.text("compression.type") {
+        "gzip" => kafka.records.Compression { codec: .Gzip, gzip_level: s.int("compression.gzip.level") }
+        "snappy" => kafka.records.Compression { codec: .Snappy }
+        "lz4" => kafka.records.Compression { codec: .Lz4 }
+        "zstd" => kafka.records.Compression { codec: .Zstd }
+        _ => kafka.records.Compression { codec: .None }
+    }
+}
+
+pub fn options(s: kafka.config.Settings) -> Options {
+    let batch_size = std.num.max<i32>(s.int("batch.size"), 1).to_u64()
+    let in_pieces = s.text("buffer.memory.allocation.strategy") == "incremental" && batch_size >= kafka.config.BUFFER_CHUNK.to_u64() && s.text("compression.type") == "none"
+    Options {
+        client_id: s.text("client.id")
+        acks: match s.text("acks") { "0" => 0, "1" => 1, _ => -1 }
+        batch_size
+        linger_ms: s.long("linger.ms")
+        compression: compression_of(s)
+        buffer_memory: s.long("buffer.memory").to_u64()
+        memory_piece: if in_pieces { .Some(kafka.config.BUFFER_CHUNK.to_u64()) } else { .None }
+        max_block_ms: s.long("max.block.ms")
+        max_request_size: s.int("max.request.size").to_u64()
+        delivery_timeout_ms: s.int("delivery.timeout.ms").to_i64()
+        request_timeout_ms: s.int("request.timeout.ms").to_i64()
+        retries: s.int("retries").to_i64()
+        retry: kafka.Backoff { first_ms: s.long("retry.backoff.ms"), most_ms: s.long("retry.backoff.max.ms") }
+        max_in_flight: s.int("max.in.flight.requests.per.connection").to_u64()
+        idempotence: s.bool("enable.idempotence")
+        transactional_id: s.opt_text("transactional.id")
+        transaction_timeout_ms: s.int("transaction.timeout.ms")
+        two_phase_commit: s.bool("transaction.two.phase.commit.enable")
+        adaptive: s.bool("partitioner.adaptive.partitioning.enable")
+        availability_timeout_ms: s.long("partitioner.availability.timeout.ms")
+        rack_aware: s.bool("partitioner.rack.aware")
+        rack: s.text("client.rack")
+        ignore_keys: s.bool("partitioner.ignore.keys")
+        metadata_max_idle_ms: s.long("metadata.max.idle.ms")
+    }
+}
+
+pub fn cluster(s: kafka.config.Settings) -> kafka.cluster.Cluster<Tag> {
+    let c = kafka.cluster.of_settings<Tag>(s, s.int("max.in.flight.requests.per.connection").to_u64())
+    c.topics = .Names { names: [], auto_create: true }
+    c.keeps_readings = true
+    c
+}
+
+pub fn core(s: kafka.config.Settings) -> std.sync.Shared<std.sync.Mutex<Core>> needs { std.sys.Clock } {
+    let windows = kafka.metrics.Windows { ms: s.long("metrics.sample.window.ms"), count: s.int("metrics.num.samples").to_i64() }
+    let meters = Meters.new(s.text("client.id"), windows, std.sys.Clock.wall().ns / 1_000_000, kafka.net.now_ms())
+    let in_turn: Option<kafka.partition.RoundRobin> = if (s.opt_text("partitioner.class") ?? "").ends_with("RoundRobinPartitioner") { .Some(kafka.partition.RoundRobin.new()) } else { .None }
+    std.sync.Shared.new_mutex<Core>(Core {
+        p: Producer.new<Ticket>(options(s), std.sync.wait_clock_ns()), outcomes: std.Map.new(), forgotten: std.Set.new(), inboxes: [], last: 0
+        stop: .No, refused: .None, lasting: .None, in_turn, change: .None, changes: 0, wake: .None, meters, metadata_at: 0, telemetry: kafka.telemetry.of_settings(s)
+    })
+}
+
+fn Core.ring(c: Core) { if c.wake is .Some(signal) { let _ = signal.signal() } }
+
+fn ring(core: std.sync.Shared<std.sync.Mutex<Core>>) { std.sync.Shared.with_mutex(core, { mut c => c.ring() }) }
+
+linear struct Work { core: std.sync.Shared<std.sync.Mutex<Core>>, net: kafka.net.Network<Tag> }
+
+const NOT_MADE: str = "Failed to construct kafka producer"
+
+/// The checked configs.
+pub fn settings(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
+    kafka.config.read(.Producer, given, NOT_MADE)?
+}
+
+pub fn memory_settings(given: Vec<(str, str)>) -> kafka.config.Settings fails { kafka.Error } {
+    let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
+    for one in given { all.push(one.clone()) }
+    kafka.config.Settings.producer(all)?
+}
+
+pub fn start(core: std.sync.Shared<std.sync.Mutex<Core>>, s: kafka.config.Settings) -> std.sync.Mutex<Option<std.sys.Thread<()>>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    launch(core, kafka.net.Network.open<Tag>(cluster(s), s, NOT_MADE)?)?
+}
+
+pub fn start_in_memory(core: std.sync.Shared<std.sync.Mutex<Core>>, s: kafka.config.Settings, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> std.sync.Mutex<Option<std.sys.Thread<()>>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    launch(core, kafka.net.Network.in_memory<Tag>(cluster(s), broker.share()))?
+}
+
+fn launch(core: std.sync.Shared<std.sync.Mutex<Core>>, move net: kafka.net.Network<Tag>) -> std.sync.Mutex<Option<std.sys.Thread<()>>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    std.sync.Shared.with_mutex(core, { mut c => {
+        let before = std.mem.replace(mut c.wake, net.waker())
+        if move before is .Some(old) { std.sync.InboxSignal.release(move old) }
+    } })
+    match std.sys.Thread.spawn(Work { core: core.share(), net: move net }, { move w => run(move w) }) {
+        .Ok(thread) => std.sync.Mutex.new(Option.Some(move thread))
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            end(move arg)
+            fail failure(.Kafka, "Failed to construct kafka producer: $error")
+        }
+    }
+}
+
+fn end(move w: Work) needs { kafka.Host, std.sys.Threads } {
+    let Work { core, net } = move w
+    kafka.net.Network.close(move net)
+    release(move core)
+}
+
+/// The background thread.
+fn run(move w: Work) needs { kafka.Host, std.sys.Threads } {
+    while true {
+        let wait = std.sync.Shared.with_mutex(w.core, { mut c => c.turn(mut w.net.cluster, kafka.net.now_ms()) })
+        let .Some(ms) = wait else { break }
+        w.net.turn(ms)
+        std.sync.Shared.with_mutex(w.core, { mut c => c.hear(mut w.net.cluster, kafka.net.now_ms()) })
+    }
+    end(move w)
+}
+
+/// One round of sending. `None` when the producer has ended.
+fn Core.turn(mut c: Core, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) -> Option<i64> needs { std.sys.Clock } {
+    if c.stop == .Soon {
+        let has_requests = (c.p.has_pending_requests() || c.p.has_request()) && c.p.has_open_transaction()
+        if !c.p.has_waiting() && cluster.total_in_flight() == 0 && !has_requests {
+            if !c.p.has_open_transaction() { return c.finish() }
+            if !c.p.is_completing() { try { let _ = c.p.abort_transaction()? } catch { _ => c.stop = .Now } }
+        }
+    }
+    if c.stop == .Now {
+        c.p.fail_requests(failure(.Kafka, "The producer closed forcefully"), true)
+        c.p.abort(failure(.Kafka, "Producer is closed forcefully."), false)
+        return c.finish()
+    }
+    let (version, settled) = (c.p.known.version, c.p.txn.settled)
+    let wait = c.p.step(mut cluster, now)
+    c.measure(mut cluster, now)
+    let is_news = c.p.known.version != version && c.p.known.version != c.p.known.restarted_at
+    c.deliver(is_news || c.p.txn.settled != settled)
+    .Some(std.num.min<i64>(wait, c.report(mut cluster, now)))
+}
+
+/// Tells the brokers what the producer records about itself, when it is time to.
+fn Core.report(mut c: Core, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) -> i64 needs { std.sys.Clock } {
+    let taken = c.telemetry.take()
+    let .Some(telemetry) = taken else { return i64.MAX }
+    c.look(now)
+    let wait = telemetry.step(mut c.meters.metrics, mut cluster, now, std.sys.Clock.wall().ns / 1_000_000)
+    c.telemetry = .Some(telemetry)
+    wait
+}
+
+fn Core.finish(mut c: Core) -> Option<i64> {
+    c.stop = .Done
+    c.telemetry = c.telemetry.take().map({ move t => {
+        t.end()
+        t
+    } })
+    c.deliver(true)
+    .None
+}
+
+/// Takes what the network brought.
+fn Core.hear(mut c: Core, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) {
+    let done = cluster.take_done()
+    for one in done { c.p.handle(mut cluster, one, now) }
+    c.measure(mut cluster, now)
+    let reason = std.mem.replace(mut cluster.refused, .None)
+    if cluster.lasting.is_some() && c.lasting.is_none() { c.lasting = cluster.lasting.clone() }
+    if reason is .Some(why) { c.refused = .Some(why.clone()) }
+    let is_told = false
+    let taken = c.telemetry.take()
+    if move taken is .Some(telemetry) {
+        is_told = telemetry.hear(mut c.meters.metrics, mut cluster, now)
+        c.telemetry = .Some(telemetry)
+    }
+    c.deliver(done.len() > 0 || reason.is_some() || is_told)
+}
+
+/// Records what has happened since the last time.
+fn Core.measure(mut c: Core, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) {
+    c.meters.hear(cluster.take_readings(), now)
+    c.meters.take(c.p.take_facts(), now)
+    c.meters.links.set_open(mut c.meters.metrics, cluster.open_connections(), now)
+    c.meters.record(.RequestsInFlight, cluster.total_in_flight().to_f64(), now)
+    c.metadata_at = cluster.metadata.last_success
+}
+
+/// Brings the metrics up to date that say how things are.
+fn Core.look(mut c: Core, now: i64) needs { std.sys.Clock } {
+    c.meters.record(.WaitingThreads, c.p.waiting_for_memory.to_f64(), now)
+    c.meters.record(.BufferTotalBytes, c.p.options.buffer_memory.to_f64(), now)
+    c.meters.record(.BufferAvailableBytes, c.p.available_memory().to_f64(), now)
+    // Java counts from 1970 as long as there is no metadata.
+    let age_ms = if c.metadata_at == 0 { std.sys.Clock.wall().ns / 1_000_000 } else { now - c.metadata_at }
+    c.meters.record(.MetadataAge, age_ms.to_f64() / 1000.0, now)
+}
+
+pub fn metrics(core: std.sync.Shared<std.sync.Mutex<Core>>) -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> needs { std.sys.Clock } {
+    let now = kafka.net.now_ms()
+    std.sync.Shared.with_mutex(core, { mut c => {
+        c.look(now)
+        c.meters.metrics.snapshot(now)
+    } })
+}
+
+/// Waits for the id that a broker gives this client for its telemetry.
+pub fn client_instance_id(core: std.sync.Shared<std.sync.Mutex<Core>>, timeout_ms: i64) -> Option<kafka.wire.Uuid> fails { kafka.Error } {
+    let until = kafka.net.now_ms() + std.num.min<i64>(timeout_ms, NO_LIMIT)
+    loop {
+        let (id, seen) = std.sync.Shared.with_mutex(core, { mut c => {
+            let .Some(t) = c.telemetry else { fail failure(.IllegalState, "Telemetry is not enabled. Set config `enable.metrics.push` to `true`.") }
+            if timeout_ms < 0 { fail failure(.IllegalArgument, "The timeout cannot be negative.") }
+            (t.client_instance_id(), c.changes)
+        } })
+        if id.is_some() || !pause(core, seen, until) { return id }
+    }
+}
+
+pub fn register_metric(core: std.sync.Shared<std.sync.Mutex<Core>>, name: kafka.metrics.Name, stat: kafka.metrics.Stat) {
+    std.sync.Shared.with_mutex(core, { mut c => if c.telemetry.is_some() { c.meters.metrics.register(name, stat, kafka.net.now_ms()) } })
+}
+
+pub fn record_metric(core: std.sync.Shared<std.sync.Mutex<Core>>, name: kafka.metrics.Name, value: f64) {
+    std.sync.Shared.with_mutex(core, { mut c => c.meters.metrics.record_registered(name, value, kafka.net.now_ms()) })
+}
+
+pub fn unregister_metric(core: std.sync.Shared<std.sync.Mutex<Core>>, name: kafka.metrics.Name) {
+    std.sync.Shared.with_mutex(core, { mut c => c.meters.metrics.unregister(name) })
+}
+
+/// Adds the nanoseconds since `begun` to one of the totals.
+fn add_time(core: std.sync.Shared<std.sync.Mutex<Core>>, sensor: kafka.metrics.Producer, begun: u64) {
+    let took = std.sync.wait_clock_ns() - begun
+    std.sync.Shared.with_mutex(core, { mut c => c.meters.record(sensor, took.to_f64(), kafka.net.now_ms()) })
+}
+
+/// Hands out what ended, and wakes who waits if anything changed.
+fn Core.deliver(mut c: Core, has_news: bool) {
+    let ends = c.p.take_ends()
+    let is_change = has_news || ends.len() > 0
+    ends.drain_with({ move end => c.tell(end.waiter, end.result) })
+    if is_change { c.wake_all() }
+}
+
+fn Core.tell(mut c: Core, ticket: Ticket, result: Result<Written, kafka.Error>) {
+    match ticket {
+        .Kept { id } => if !c.forgotten.remove(id) { let _ = c.outcomes.insert(id, result.clone()) }
+        .Into { inbox, tag } => c.inboxes[inbox].push_back(kafka.Delivery { tag, result: result.clone() })
+    }
+}
+
+fn Core.wake_all(mut c: Core) {
+    c.changes += 1
+    let change = std.mem.replace(mut c.change, .None)
+    if move change is .Some(latch) {
+        std.sync.Shared.with(latch, { l => l.count_down() })
+        std.sync.Shared.release(move latch)
+    }
+}
+
+fn Core.watch(mut c: Core) -> std.sync.Shared<std.sync.Latch> {
+    if c.change is .Some(latch) { return latch.share() }
+    let latch = std.sync.Shared.new(std.sync.Latch.new(1))
+    let before = std.mem.replace(mut c.change, .Some(latch.share()))
+    if move before is .Some(old) { std.sync.Shared.release(move old) }
+    latch
+}
+
+/// Waits for a change after the one with number `seen`. False when the time was up already.
+fn pause(core: std.sync.Shared<std.sync.Mutex<Core>>, seen: u64, until: i64) -> bool {
+    let left = std.num.min<i64>(until - kafka.net.now_ms(), LONGEST_WAIT_MS)
+    if left <= 0 { return false }
+    let later = std.sync.Shared.with_mutex(core, { mut c => if c.changes == seen { Option<std.sync.Shared<std.sync.Latch>>.Some(c.watch()) } else { Option<std.sync.Shared<std.sync.Latch>>.None } })
+    if move later is .Some(change) {
+        let _ = std.sync.Shared.with(change, { l => l.wait_timeout(std.time.millis(left)) })
+        std.sync.Shared.release(move change)
+    }
+    true
+}
+
+const LONGEST_WAIT_MS: i64 = 3_600_000
+const NO_LIMIT: i64 = 4_000_000_000_000
+
+/// The number of partitions once the topic is known well enough. Asks for news whenever what came did not help.
+fn Core.look_for_topic(mut c: Core, topic: str, partition: Option<i32>, mut asked_at: Option<u64>, mut count: Option<i32>, mut cause: str) -> Option<i32> fails { kafka.Error } {
+    if c.stop != .No { fail failure(.Kafka, "Producer closed while send in progress") }
+    let refused = std.mem.replace(mut c.refused, .None)
+    if refused is .Some(e) { fail e.clone() }
+    if c.lasting is .Some(e) { fail e.clone() }
+    if c.p.known.invalid.contains(topic) { fail failure(.InvalidTopic, topic) }
+    let now = kafka.net.now_ms()
+    if c.p.known.topic(topic) is .Some(t) {
+        count = .Some(t.partitions.len().to_i32())
+        if partition.is_none() || (partition ?? 0) < t.partitions.len().to_i32() {
+            let _ = c.p.use_topic(topic, now)
+            return .Some(t.partitions.len().to_i32())
+        }
+    }
+    if asked_at is .Some(version) && version != c.p.known.version && c.p.known.unauthorized.contains(topic) {
+        fail failure(.TopicAuthorization, "Not authorized to access topics: [$topic]")
+    }
+    if asked_at != .Some(c.p.known.version) {
+        asked_at = .Some(c.p.known.version)
+        c.p.want_topic(topic, now)
+        c.ring()
+    }
+    let code = c.p.known.error(topic)
+    cause = if kafka.error_of(code) is .Some(e) { "$e" } else { "" }
+    .None
+}
+
+/// Waits until the topic is known, and the partition if one is named. Answers how many partitions it has.
+fn wait_for_topic(core: std.sync.Shared<std.sync.Mutex<Core>>, topic: str, partition: Option<i32>, until: i64, limit_ms: i64) -> i32 fails { kafka.Error } {
+    let asked_at: Option<u64> = .None
+    let count: Option<i32> = .None
+    let cause = ""
+    let begun = std.sync.wait_clock_ns()
+    loop {
+        let (partitions, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.look_for_topic(topic, partition, mut asked_at, mut count, mut cause)?, c.changes) })
+        if partitions is .Some(n) {
+            if asked_at.is_some() { add_time(core, .MetadataWaitTimeNsTotal, begun) }
+            return n
+        }
+        if !pause(core, seen, until) { break }
+    }
+    let why = if count is .Some(n) { "Partition ${partition ?? 0} of topic $topic with partition count $n is not present in metadata after $limit_ms ms." }
+        else { "Topic $topic not present in metadata after $limit_ms ms." }
+    fail kafka.Error { kind: .Timeout, message: why, cause }
+}
+
+fn check_open(c: Core) fails { kafka.Error } {
+    if c.stop != .No { fail failure(.IllegalState, "Cannot perform operation after producer has been closed") }
+}
+
+pub fn send(core: std.sync.Shared<std.sync.Mutex<Core>>, record: kafka.Record) -> u64 needs { std.sys.Clock } fails { kafka.Error } {
+    let id = std.sync.Shared.with_mutex(core, { mut c => {
+        c.last += 1
+        c.last
+    } })
+    dispatch(core, record, .Kept { id })?
+    id
+}
+
+pub fn send_into(core: std.sync.Shared<std.sync.Mutex<Core>>, record: kafka.Record, inbox: u64, tag: u64) needs { std.sys.Clock } fails { kafka.Error } {
+    dispatch(core, record, .Into { inbox, tag })?
+}
+
+/// Errors that a broker could have given are the outcome of the record; the others are the caller's.
+fn dispatch(core: std.sync.Shared<std.sync.Mutex<Core>>, record: kafka.Record, ticket: Ticket) needs { std.sys.Clock } fails { kafka.Error } {
+    try { append(core, record, ticket)? } catch { e => {
+        if e.kind.is_a(.Kafka) { std.sync.Shared.with_mutex(core, { mut c => c.meters.record(.Errors, 1.0, kafka.net.now_ms()) }) }
+        if !e.kind.is_api() { fail e.clone() }
+        std.sync.Shared.with_mutex(core, { mut c => {
+            c.p.note_error(e)
+            c.tell(ticket, .Err(e.clone()))
+            c.wake_all()
+        } })
+    } }
+}
+
+fn append(core: std.sync.Shared<std.sync.Mutex<Core>>, record: kafka.Record, ticket: Ticket) needs { std.sys.Clock } fails { kafka.Error } {
+    std.sync.Shared.with_mutex(core, { mut c => check_open(c)? })
+    let begun = kafka.net.now_ms()
+    let options = std.sync.Shared.with_mutex(core, { mut c => c.p.options.clone() })
+    let until = begun + std.num.min<i64>(options.max_block_ms, NO_LIMIT)
+    let partitions = wait_for_topic(core, record.topic, record.partition, until, options.max_block_ms)?
+    if record.partition is .Some(p) && p < 0 { fail failure(.IllegalArgument, "Invalid partition: $p. Partition number should always be non-negative or null.") }
+    let size = kafka.records.most_size(record.key, record.value, record.headers)
+    if size > options.max_request_size {
+        fail failure(.RecordTooLarge, "The message is $size bytes when serialized which is larger than ${options.max_request_size}, which is the value of the max.request.size configuration.")
+    }
+    if size > options.buffer_memory {
+        fail failure(.RecordTooLarge, "The message is $size bytes when serialized which is larger than the total memory buffer you have configured with the buffer.memory configuration.")
+    }
+    let entry = Entry {
+        topic: record.topic.clone(), partition: record.partition, timestamp: record.timestamp ?? std.sys.Clock.wall().ns / 1_000_000
+        key: record.key.clone(), value: record.value.clone(), headers: record.headers.clone()
+    }
+    let needs: Option<u64> = .None
+    let waits_since: Option<u64> = .None
+    loop {
+        let (is_in, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.take_in(mut entry, ticket, partitions, mut needs)?, c.changes) })
+        if is_in {
+            if waits_since is .Some(begun) { add_time(core, .BufferpoolWaitTime, begun) }
+            return
+        }
+        if waits_since.is_none() { waits_since = .Some(std.sync.wait_clock_ns()) }
+        if !pause(core, seen, until) { break }
+    }
+    if waits_since is .Some(begun) { add_time(core, .BufferpoolWaitTime, begun) }
+    std.sync.Shared.with_mutex(core, { mut c => {
+        c.p.waiting_for_memory -= 1
+        c.meters.record(.BufferExhaustedRecords, 1.0, kafka.net.now_ms())
+        let o = c.p.options.clone()
+        fail failure(.BufferExhausted, "Failed to allocate ${needs ?? 0} bytes within the configured max blocking time ${options.max_block_ms} ms. Total memory: ${o.buffer_memory} bytes. Available memory: ${c.p.available_memory()} bytes. Poolable size: ${o.batch_size} bytes")
+    } })
+}
+
+/// Adds a record if there is memory for it.
+fn Core.take_in(mut c: Core, mut entry: Entry, ticket: Ticket, partitions: i32, mut needs: Option<u64>) -> bool fails { kafka.Error } {
+    if c.stop != .No { fail failure(.Kafka, "Producer closed while send in progress") }
+    if entry.partition.is_none() { entry.partition = c.partition_for(entry, partitions) }
+    if needs is .Some(_) { c.p.waiting_for_memory -= 1 }
+    let added = c.p.add(entry, ticket, kafka.net.now_ms()) catch { e => fail failure(.Kafka, "$e") }
+    match added {
+        .In { partition, wake: is_due } => {
+            needs = .None
+            if is_due { c.ring() }
+            c.p.join(kafka.cluster.TopicPartition { topic: entry.topic.clone(), partition })?
+            true
+        }
+        .Full { size: missing, .. } => {
+            needs = .Some(missing)
+            c.p.waiting_for_memory += 1
+            c.ring()
+            false
+        }
+    }
+}
+
+fn Core.partition_for(mut c: Core, entry: Entry, partitions: i32) -> Option<i32> {
+    if c.in_turn is .Some(turn) {
+        let shape = c.p.shape(entry.topic)
+        let next = turn.clone()
+        let partition = next.choose(shape)
+        c.in_turn = .Some(next)
+        return .Some(partition)
+    }
+    if c.p.options.ignore_keys { return .None }
+    let .Some(key) = entry.key else { return .None }
+    .Some(kafka.partition.for_key(key, partitions.to_u64()))
+}
+
+pub fn inbox(core: std.sync.Shared<std.sync.Mutex<Core>>) -> u64 {
+    std.sync.Shared.with_mutex(core, { mut c => {
+        c.inboxes.push(std.VecDeque.new())
+        c.inboxes.len() - 1
+    } })
+}
+
+pub fn next_delivery(core: std.sync.Shared<std.sync.Mutex<Core>>, inbox: u64, timeout_ms: i64) -> Option<kafka.Delivery> {
+    let until = kafka.net.now_ms() + std.num.min<i64>(timeout_ms, NO_LIMIT)
+    loop {
+        let (next, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.inboxes[inbox].pop_front(), c.changes) })
+        if next.is_some() || !pause(core, seen, until) { return next }
+    }
+}
+
+pub fn outcome(core: std.sync.Shared<std.sync.Mutex<Core>>, id: u64, timeout_ms: Option<i64>) -> Written fails { kafka.Error } {
+    let limit = std.num.min<i64>(timeout_ms ?? NO_LIMIT, NO_LIMIT)
+    let until = kafka.net.now_ms() + limit
+    loop {
+        let (result, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.take_outcome(id), c.changes) })
+        if result is .Some(end) { return end.clone()? }
+        if !pause(core, seen, until) { break }
+    }
+    forget(core, id)
+    fail failure(.Timeout, "Timeout after waiting for $limit ms.")
+}
+
+fn Core.take_outcome(mut c: Core, id: u64) -> Option<Result<Written, kafka.Error>> {
+    let result = c.outcomes.lookup(id)
+    if result.is_some() { let _ = c.outcomes.remove(id) }
+    result
+}
+
+pub fn forget(core: std.sync.Shared<std.sync.Mutex<Core>>, id: u64) {
+    std.sync.Shared.with_mutex(core, { mut c => if c.outcomes.contains(id) { let _ = c.outcomes.remove(id) } else { let _ = c.forgotten.insert(id) } })
+}
+
+pub fn flush(core: std.sync.Shared<std.sync.Mutex<Core>>) {
+    let begun = std.sync.wait_clock_ns()
+    let limit = std.sync.Shared.with_mutex(core, { mut c => {
+        c.p.flushes += 1
+        c.ring()
+        c.p.next_batch()
+    } })
+    loop {
+        let (is_left, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.p.has_before(limit), c.changes) })
+        if !is_left { break }
+        let _ = pause(core, seen, kafka.net.now_ms() + NO_LIMIT)
+    }
+    std.sync.Shared.with_mutex(core, { mut c => c.p.flushes -= 1 })
+    add_time(core, .FlushTimeNsTotal, begun)
+}
+
+pub fn partitions_for(core: std.sync.Shared<std.sync.Mutex<Core>>, topic: str) -> Vec<kafka.cluster.Partition> fails { kafka.Error } {
+    let limit = std.sync.Shared.with_mutex(core, { mut c => c.p.options.max_block_ms })
+    let _ = wait_for_topic(core, topic, .None, kafka.net.now_ms() + std.num.min<i64>(limit, NO_LIMIT), limit)?
+    std.sync.Shared.with_mutex(core, { mut c => if c.p.known.topic(topic) is .Some(t) { t.partitions.clone() } else { [] } })
+}
+
+/// Waits for the end of a transactional request.
+fn settle(core: std.sync.Shared<std.sync.Mutex<Core>>, ticket: u64, left_ms: i64, limit_ms: i64, late: str) fails { kafka.Error } {
+    ring(core)
+    let until = kafka.net.now_ms() + std.num.min<i64>(left_ms, NO_LIMIT)
+    loop {
+        let (result, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.p.txn_result(ticket), c.changes) })
+        if result is .Some(end) {
+            if end is .Some(e) { fail e.clone() }
+            return
+        }
+        if !pause(core, seen, until) { break }
+    }
+    fail failure(.Timeout, "Timeout expired after ${limit_ms}ms while awaiting $late")
+}
+
+fn max_block(core: std.sync.Shared<std.sync.Mutex<Core>>) -> i64 { std.sync.Shared.with_mutex(core, { mut c => c.p.options.max_block_ms }) }
+
+pub fn init_transactions(core: std.sync.Shared<std.sync.Mutex<Core>>) fails { kafka.Error } {
+    let begun = std.sync.wait_clock_ns()
+    let ticket = std.sync.Shared.with_mutex(core, { mut c => c.p.init_transactions()? })
+    let limit = max_block(core)
+    settle(core, ticket, limit, limit, "InitProducerId. InitTransactions timed out - did not complete coordinator discovery or receive the InitProducerId response within max.block.ms.")?
+    add_time(core, .TxnInitTimeNsTotal, begun)
+    std.sync.Shared.with_mutex(core, { mut c => c.p.see_features(true) })
+}
+
+pub fn begin_transaction(core: std.sync.Shared<std.sync.Mutex<Core>>) fails { kafka.Error } {
+    let begun = std.sync.wait_clock_ns()
+    std.sync.Shared.with_mutex(core, { mut c => c.p.begin()? })
+    add_time(core, .TxnBeginTimeNsTotal, begun)
+}
+
+pub fn send_offsets(core: std.sync.Shared<std.sync.Mutex<Core>>, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) fails { kafka.Error } {
+    if group.generation > 0 && group.member_id == "" { fail failure(.IllegalArgument, "Passed in group metadata ${shown(group)} has generationId > 0 but the member.id is unknown") }
+    std.sync.Shared.with_mutex(core, { mut c => c.p.check_transactional()? })
+    if offsets.len() == 0 { return }
+    let limit = max_block(core)
+    let begun = kafka.net.now_ms()
+    let started = std.sync.wait_clock_ns()
+    let asked_at = std.sync.Shared.with_mutex(core, { mut c => {
+        let is_new = false
+        for one in offsets { if c.p.known.topic(one.0.topic).is_none() {
+            c.p.want_topic(one.0.topic, begun)
+            is_new = true
+        } }
+        c.ring()
+        if is_new { Option<u64>.Some(c.p.known.version) } else { Option<u64>.None }
+    } })
+    while asked_at is .Some(version) {
+        let (now_at, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.p.known.version, c.changes) })
+        if now_at != version { break }
+        if !pause(core, seen, begun + std.num.min<i64>(limit, NO_LIMIT)) { fail failure(.Timeout, "Condition not satisfied before deadline") }
+    }
+    if asked_at.is_some() { add_time(core, .MetadataWaitTimeNsTotal, started) }
+    let ticket = std.sync.Shared.with_mutex(core, { mut c => c.p.send_offsets(offsets, group)? })
+    settle(core, ticket, limit - (kafka.net.now_ms() - begun), limit, "AddOffsetsToTxn. SendOffsetsToTransaction timed out - did not reach the coordinator or receive the TxnOffsetCommit/AddOffsetsToTxn response within max.block.ms")?
+    add_time(core, .TxnSendOffsetsTimeNsTotal, started)
+}
+
+pub fn commit_transaction(core: std.sync.Shared<std.sync.Mutex<Core>>) fails { kafka.Error } {
+    let begun = std.sync.wait_clock_ns()
+    let ticket = std.sync.Shared.with_mutex(core, { mut c => c.p.commit()? })
+    let limit = max_block(core)
+    settle(core, ticket, limit, limit, "EndTxn(true). CommitTransaction timed out - did not complete EndTxn with the transaction coordinator within max.block.ms")?
+    add_time(core, .TxnCommitTimeNsTotal, begun)
+}
+
+pub fn abort_transaction(core: std.sync.Shared<std.sync.Mutex<Core>>) fails { kafka.Error } {
+    let begun = std.sync.wait_clock_ns()
+    let ticket = std.sync.Shared.with_mutex(core, { mut c => c.p.abort_transaction()? })
+    let limit = max_block(core)
+    settle(core, ticket, limit, limit, "EndTxn(false). AbortTransaction timed out - did not complete EndTxn(abort) with the transaction coordinator within max.block.ms")?
+    add_time(core, .TxnAbortTimeNsTotal, begun)
+}
+
+pub fn close(core: std.sync.Shared<std.sync.Mutex<Core>>, timeout_ms: i64) {
+    std.sync.Shared.with_mutex(core, { mut c => if c.stop == .No {
+        if timeout_ms > 0 { c.telemetry = c.telemetry.take().map({ move t => {
+            t.start_end()
+            t
+        } }) }
+        c.stop = if timeout_ms > 0 { .Soon } else { .Now }
+        c.p.is_closed = true
+        c.wake_all()
+        c.ring()
+    } })
+    if ended(core, kafka.net.now_ms() + std.num.min<i64>(timeout_ms, NO_LIMIT)) { return }
+    std.sync.Shared.with_mutex(core, { mut c => if c.stop != .Done {
+        c.stop = .Now
+        c.ring()
+    } })
+    let _ = ended(core, kafka.net.now_ms() + NO_LIMIT)
+}
+
+fn ended(core: std.sync.Shared<std.sync.Mutex<Core>>, until: i64) -> bool {
+    loop {
+        let (stop, seen) = std.sync.Shared.with_mutex(core, { mut c => (c.stop, c.changes) })
+        if stop == .Done { return true }
+        if !pause(core, seen, until) { return false }
+    }
+}
+
+pub fn stop(core: std.sync.Shared<std.sync.Mutex<Core>>, move thread: std.sync.Mutex<Option<std.sys.Thread<()>>>) {
+    close(core, NO_LIMIT)
+    let handle = std.sync.Mutex.into_inner(move thread)
+    if move handle is .Some(t) { std.sys.Thread.join(move t) }
+}
+
+fn shown(group: kafka.consumer.GroupMetadata) -> str {
+    "GroupMetadata(groupId = ${group.group_id}, generationId = ${group.generation}, memberId = ${group.member_id}, groupInstanceId = ${group.instance_id ?? ""})"
+}

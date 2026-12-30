@@ -1,0 +1,51 @@
+/// DER, as key files and stores hold it.
+namespace kafka.security
+
+/// Why bytes are not what they should be.
+struct Unreadable { why: str }
+
+struct Der {
+    tag: u8
+    body: Vec<u8>
+}
+
+const DER_INTEGER: u8 = 0x02
+const DER_OCTETS: u8 = 0x04
+const DER_OID: u8 = 0x06
+const DER_SEQUENCE: u8 = 0x30
+const DER_SET: u8 = 0x31
+
+/// The values in `src`, one after another.
+priv fn der_items(src: [u8]) -> Vec<Der> fails { Unreadable } {
+    let all: Vec<Der> = []
+    let reader = tls.DerReader.new(src)
+    while !reader.done() {
+        let item = reader.next(src) catch { _ => fail Unreadable { why: "not DER" } }
+        let at = item.body.off.to_u64()
+        all.push(Der { tag: item.tag, body: src[at..at + item.body.len.to_u64()].to_vec() })
+    }
+    all
+}
+
+/// The contents of the value at `at`, which has `tag`.
+priv fn der_at(items: Vec<Der>, at: u64, tag: u8) -> Vec<u8> fails { Unreadable } {
+    if at >= items.len() || items[at].tag != tag { fail Unreadable { why: "another structure than expected" } }
+    items[at].body.clone()
+}
+
+/// The values of the sequence that `src` is. What follows it is not looked at.
+priv fn der_sequence(src: [u8]) -> Vec<Der> fails { Unreadable } {
+    let reader = tls.DerReader.new(src)
+    let item = reader.next(src) catch { _ => fail Unreadable { why: "not DER" } }
+    if item.tag != DER_SEQUENCE { fail Unreadable { why: "another structure than expected" } }
+    let at = item.body.off.to_u64()
+    der_items(src[at..at + item.body.len.to_u64()])?
+}
+
+/// An object identifier as the hex of its bytes.
+priv fn der_oid_at(items: Vec<Der>, at: u64) -> str fails { Unreadable } { std.enc.hex_str(der_at(items, at, DER_OID)?) }
+
+/// A whole number that is not negative.
+priv fn der_number(body: [u8]) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(body), 16) ?? std.bigint.BigInt.zero()
+}

@@ -1,0 +1,197 @@
+/// Who may do what: access control lists.
+namespace kafka.admin
+
+@derive(Copy, Eq, Show, Hash)
+pub enum AclOperation {
+    Unknown, Any, All, Read, Write, Create, Delete, Alter, Describe, ClusterAction, DescribeConfigs, AlterConfigs
+    IdempotentWrite, CreateTokens, DescribeTokens, TwoPhaseCommit
+}
+
+/// By their numbers in the protocol.
+priv const OPERATIONS: [AclOperation; 16] = [
+    .Unknown, .Any, .All, .Read, .Write, .Create, .Delete, .Alter, .Describe, .ClusterAction, .DescribeConfigs, .AlterConfigs
+    .IdempotentWrite, .CreateTokens, .DescribeTokens, .TwoPhaseCommit
+]
+
+@derive(Copy, Eq, Show, Hash)
+pub enum AclPermission { Unknown, Any, Deny, Allow }
+
+priv const PERMISSIONS: [AclPermission; 4] = [.Unknown, .Any, .Deny, .Allow]
+
+@derive(Copy, Eq, Show, Hash)
+pub enum ResourceType { Unknown, Any, Topic, Group, Cluster, TransactionalId, DelegationToken, User }
+
+priv const RESOURCES: [ResourceType; 8] = [.Unknown, .Any, .Topic, .Group, .Cluster, .TransactionalId, .DelegationToken, .User]
+
+/// How the name of a resource is meant. `Any` and `Match` are only for filters: `Match` finds
+/// everything that has an effect on the resource with that name.
+@derive(Copy, Eq, Show, Hash)
+pub enum PatternType { Unknown, Any, Match, Literal, Prefixed }
+
+priv const PATTERNS: [PatternType; 5] = [.Unknown, .Any, .Match, .Literal, .Prefixed]
+
+priv fn code_of<T: std.Eq>(all: [T], one: T) -> i8 {
+    for i in 0u64..all.len() { if all[i] == one { return i.to_i8() } }
+    0
+}
+
+/// What a number means; the first of all if it is a new one.
+priv fn by_code<T: std.Copy>(all: [T], code: i8) -> T { if code >= 0 && code.to_u64() < all.len() { all[code.to_u64()] } else { all[0] } }
+
+/// The name of a variant without its type: `Stable`.
+priv fn variant_name<T: std.Show>(value: T) -> str {
+    let parts = "$value".split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// `AclOperation.ClusterAction` as `CLUSTER_ACTION`.
+priv fn constant_name<T: std.Show>(value: T) -> str {
+    let out = ""
+    for c in variant_name(value).chars() {
+        if c >= 'A' && c <= 'Z' && !out.is_empty() { out.push("_") }
+        out.push_char(c)
+    }
+    std.text.ascii_upper_str(out)
+}
+
+/// The operations in a set of bits; nothing if the broker did not say.
+priv fn operations_of(bits: i32) -> Option<Vec<AclOperation>> {
+    if bits == i32.MIN { return .None }
+    let found: Vec<AclOperation> = []
+    for i in 3u64..OPERATIONS.len() { if bits.to_u32() >> i.to_u32() & 1 == 1 { found.push(OPERATIONS[i]) } }
+    .Some(found)
+}
+
+@derive(Eq, Show, Hash)
+pub struct AclBinding {
+    pub resource: ResourceType
+    pub name: str
+    pub pattern: PatternType = .Literal
+    /// With its type: `User:alice`.
+    pub principal: str
+    pub host: str = "*"
+    pub operation: AclOperation
+    pub permission: AclPermission = .Allow
+}
+
+/// Finds bindings. What is left out can be anything.
+@derive(Eq, Show, Hash)
+pub struct AclFilter {
+    pub resource: ResourceType = .Any
+    pub name: Option<str> = .None
+    pub pattern: PatternType = .Any
+    pub principal: Option<str> = .None
+    pub host: Option<str> = .None
+    pub operation: AclOperation = .Any
+    pub permission: AclPermission = .Any
+}
+
+priv fn has_unknown(f: AclFilter) -> bool { f.resource == .Unknown || f.pattern == .Unknown || f.operation == .Unknown || f.permission == .Unknown }
+
+/// The pattern for a broker that knows only literal names.
+priv fn pattern_for(version: i16, pattern: PatternType, api: str) -> i8 fails { kafka.Error } {
+    if pattern != .Any && pattern != .Literal { need_version(version, 1, constant_name(pattern), api)? }
+    code_of(PATTERNS, if version == 0 { .Literal } else { pattern })
+}
+
+pub fn describe_acls(filter: AclFilter, timeout_ms: Option<i32> = .None) -> Vec<AclBinding> needs { Admin } fails { kafka.Error } {
+    if has_unknown(filter) { fail kafka.Error { kind: .InvalidRequest, message: "The AclBindingFilter must not contain UNKNOWN elements." } }
+    let work = job("describeAcls", timeout_ms)
+    work.on_controllers = true
+    run_one(work, .AnyOrController, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeAclsRequest.API, "DESCRIBE_ACLS"), { version => try { kafka.messages.DescribeAclsRequest {
+            resource_type_filter: code_of(RESOURCES, filter.resource), resource_name_filter: filter.name.clone(), pattern_type_filter: pattern_for(version, filter.pattern, "DESCRIBE_ACLS")?
+            principal_filter: filter.principal.clone(), host_filter: filter.host.clone(), operation: code_of(OPERATIONS, filter.operation), permission_type: code_of(PERMISSIONS, filter.permission)
+        } } })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.DescribeAclsResponse>()?
+        check(got.error_code, got.error_message)?
+        let found: Vec<AclBinding> = []
+        for r in got.resources {
+            for a in r.acls {
+                found.push(AclBinding {
+                    resource: by_code(RESOURCES, r.resource_type), name: r.resource_name.clone(), pattern: by_code(PATTERNS, r.pattern_type)
+                    principal: a.principal.clone(), host: a.host.clone(), operation: by_code(OPERATIONS, a.operation), permission: by_code(PERMISSIONS, a.permission_type)
+                })
+            }
+        }
+        found
+    } })?
+}
+
+/// Why a binding does not name one rule.
+priv fn vagueness(a: AclBinding) -> Option<str> {
+    if a.resource == .Any { return .Some("Resource type is ANY.") }
+    if a.resource == .Unknown { return .Some("Resource type is UNKNOWN.") }
+    if a.pattern == .Match { return .Some("Resource pattern type is MATCH.") }
+    if a.pattern == .Unknown { return .Some("Resource pattern type is UNKNOWN.") }
+    if a.operation == .Any { return .Some("Operation is ANY") }
+    if a.operation == .Unknown { return .Some("Operation is UNKNOWN") }
+    if a.permission == .Any { return .Some("Permission type is ANY") }
+    if a.permission == .Unknown { return .Some("Permission type is UNKNOWN") }
+    .None
+}
+
+pub fn create_acls(acls: [AclBinding], timeout_ms: Option<i32> = .None) -> std.OrderedMap<AclBinding, Result<(), kafka.Error>> needs { Admin } {
+    let work = job("createAcls", timeout_ms)
+    work.on_controllers = true
+    run(work, acls, { acl => if vagueness(acl) is .Some(why) {
+        .Nowhere(kafka.Error { kind: .InvalidRequest, message: "Invalid ACL creation: $why" })
+    } else { .At(.AnyOrController) } }, { peer, acls => try {
+        peer.ask(Rpc.of(kafka.messages.CreateAclsRequest.API, "CREATE_ACLS"), { version => try {
+            let creations: Vec<kafka.messages.CreateAclsRequest.AclCreation> = []
+            for a in acls {
+                creations.push(kafka.messages.CreateAclsRequest.AclCreation {
+                    resource_type: code_of(RESOURCES, a.resource), resource_name: a.name.clone(), resource_pattern_type: pattern_for(version, a.pattern, "CREATE_ACLS")?
+                    principal: a.principal.clone(), host: a.host.clone(), operation: code_of(OPERATIONS, a.operation), permission_type: code_of(PERMISSIONS, a.permission)
+                })
+            }
+            kafka.messages.CreateAclsRequest { creations }
+        } })?
+    } }, { answer, acls, mut out => try {
+        let got = answer.read<kafka.messages.CreateAclsResponse>()?
+        for r in got.results { answer.check_controller(r.error_code)? }
+        // The answer has no names: the results are in the order of the request.
+        for i in 0u64..acls.len() {
+            if i < got.results.len() { out.settle(acls[i], got.results[i].error_code, got.results[i].error_message, false, ()) } else {
+                out.fail(acls[i], kafka.Error { kind: .UnknownServer, message: "The broker reported no creation result for the given ACL: ${acls[i]}" })
+            }
+        }
+    } })
+}
+
+/// The bindings that each filter found and that are deleted now, or why one could not be.
+pub fn delete_acls(filters: [AclFilter], timeout_ms: Option<i32> = .None) -> std.OrderedMap<AclFilter, Result<Vec<(AclBinding, Option<kafka.Error>)>, kafka.Error>> needs { Admin } {
+    let work = job("deleteAcls", timeout_ms)
+    work.on_controllers = true
+    run(work, filters, { _ => .At(.AnyOrController) }, { peer, filters => try {
+        peer.ask(Rpc.of(kafka.messages.DeleteAclsRequest.API, "DELETE_ACLS"), { version => try {
+            let asked: Vec<kafka.messages.DeleteAclsRequest.DeleteAclsFilter> = []
+            for f in filters {
+                if has_unknown(f) { fail kafka.Error { kind: .IllegalArgument, message: "Filters contain UNKNOWN elements" } }
+                asked.push(kafka.messages.DeleteAclsRequest.DeleteAclsFilter {
+                    resource_type_filter: code_of(RESOURCES, f.resource), resource_name_filter: f.name.clone(), pattern_type_filter: pattern_for(version, f.pattern, "DELETE_ACLS")?
+                    principal_filter: f.principal.clone(), host_filter: f.host.clone(), operation: code_of(OPERATIONS, f.operation), permission_type: code_of(PERMISSIONS, f.permission)
+                })
+            }
+            kafka.messages.DeleteAclsRequest { filters: asked }
+        } })?
+    } }, { answer, filters, mut out => try {
+        let got = answer.read<kafka.messages.DeleteAclsResponse>()?
+        for r in got.filter_results {
+            answer.check_controller(r.error_code)?
+            for a in r.matching_acls { answer.check_controller(a.error_code)? }
+        }
+        for i in 0u64..filters.len() {
+            if i >= got.filter_results.len() {
+                out.fail(filters[i], kafka.Error { kind: .UnknownServer, message: "The broker reported no deletion result for the given filter." })
+                continue
+            }
+            let r = got.filter_results[i]
+            out.settle(filters[i], r.error_code, r.error_message, false, r.matching_acls.map({ a => (AclBinding {
+                resource: by_code(RESOURCES, a.resource_type), name: a.resource_name.clone(), pattern: by_code(PATTERNS, a.pattern_type)
+                principal: a.principal.clone(), host: a.host.clone(), operation: by_code(OPERATIONS, a.operation), permission: by_code(PERMISSIONS, a.permission_type)
+            }, kafka.error_with(a.error_code, a.error_message)) }))
+        }
+    } })
+}

@@ -1,0 +1,172 @@
+/// Groups as programs use them, with the consumer's own threads, over a cluster in memory.
+namespace kafka.memory_group_tests
+
+const EACH: i64 = 20
+const PARTITIONS: i32 = 4
+
+fn fill(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    broker.with_mutex({ mut b => {
+        b.create_topic("orders", PARTITIONS)
+        b.groups.heartbeat_ms = 50
+    } })
+    provide { kafka.Producer.Memory(broker, []) } {
+        for i in 0..EACH { for p in 0..PARTITIONS { kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(p), value: .Some(std.bytes.of_str("$p/$i")) })?.forget() } }
+    }
+}
+
+/// What a member read, and the partitions it had once everybody had their share.
+struct Told { values: Vec<str>, held: Vec<i32>, error: str }
+
+struct Work { broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>, members: u64, ready: std.sync.Shared<std.sync.Mutex<u64>> }
+
+/// Reads until each member has had its share of the partitions and all of them are read, then closes.
+fn member(move w: Work) -> Told needs { kafka.Host, std.sys.Threads } {
+    let Work { broker, settings, members, ready } = move w
+    let told = Told { values: [], held: [], error: "" }
+    try {
+        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            kafka.Consumer.subscribe(["orders"])?
+            let until = kafka.net.now_ms() + 20_000
+            while kafka.net.now_ms() < until {
+                for r in kafka.Consumer.poll<Option<str>, str>(20)?.records { told.values.push(r.value.clone()) }
+                kafka.Consumer.commit_sync(.None, .None) catch { _ => {} }
+                let now = kafka.Consumer.assignment()?.map({ tp => tp.partition })
+                if told.held.len() == 0 && now.len() == PARTITIONS.to_u64() / members {
+                    told.held = now
+                    std.sync.Shared.with_mutex(ready, { mut n => n += 1 })
+                }
+                if std.sync.Shared.with_mutex(ready, { mut n => n }) == members && is_read(broker) { break }
+            }
+            kafka.Consumer.close(.None, .Default)?
+        }
+    } catch { e => told.error = "$e" }
+    std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.release_mutex(move ready)
+    told
+}
+
+fn is_read(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> bool {
+    std.sync.Shared.with_mutex(broker, { mut b => {
+        let left = 0i32
+        for p in 0..PARTITIONS { if b.committed("g", "orders", p) != .Some(EACH) { left += 1 } }
+        left == 0
+    } })
+}
+
+fn two_members(protocol: str) needs { kafka.Host, std.sys.Threads, std.test.Asserts } fails { kafka.Error } {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
+    defer std.sync.Shared.release_mutex(move broker)
+    fill(broker)?
+    let settings: Vec<(str, str)> = [("group.id", "g"), ("group.protocol", protocol.clone()), ("auto.offset.reset", "earliest"), ("max.poll.records", "5"), ("fetch.max.wait.ms", "20"), ("enable.auto.commit", "false")]
+    if protocol == "classic" { settings.push(("heartbeat.interval.ms", "50")) }
+    let first = member(Work { broker: broker.share(), settings: settings.clone(), members: 1, ready: std.sync.Shared.new_mutex(0u64) })
+    std.test.assert_eq_str("", first.error, "")
+    assert first.values.len() == 80 && first.held.len() == 4
+    // The group is empty again. Two members at once share what comes now.
+    broker.with_mutex({ mut b => b.forget_offsets("g") })
+    let ready = std.sync.Shared.new_mutex(0u64)
+    let mine = Told { values: [], held: [], error: "it did not start" }
+    let theirs = mine.clone()
+    match std.sys.Thread.spawn(Work { broker: broker.share(), settings: settings.clone(), members: 2, ready: ready.share() }, { move w => member(move w) }) {
+        .Ok(other) => {
+            mine = member(Work { broker: broker.share(), settings: settings.clone(), members: 2, ready: ready.share() })
+            theirs = std.sys.Thread.join(move other)
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Work { broker: unused, ready: also, .. } = move arg
+            std.sync.Shared.release_mutex(move unused)
+            std.sync.Shared.release_mutex(move also)
+        }
+    }
+    std.sync.Shared.release_mutex(move ready)
+    std.test.assert_eq_str("mine", mine.error, "")
+    std.test.assert_eq_str("theirs", theirs.error, "")
+    let held = mine.held.clone()
+    for p in theirs.held { held.push(p) }
+    held.sort()
+    assert held == [0, 1, 2, 3]
+    let all = mine.values.clone()
+    for v in theirs.values { all.push(v.clone()) }
+    all.sort()
+    all.dedup()
+    assert all.len() == 80
+}
+
+test "two members of the classic protocol share a topic" {
+    provide { kafka.Host, std.sys.Threads.Live } { two_members("classic")? }
+}
+
+test "two members of the new protocol share a topic" {
+    provide { kafka.Host, std.sys.Threads.Live } { two_members("consumer")? }
+}
+
+test "a transaction commits what the consumer read, but not for a member that is no longer in the group" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
+        defer std.sync.Shared.release_mutex(move broker)
+        fill(broker)?
+        let settings: Vec<(str, str)> = [("group.id", "g"), ("auto.offset.reset", "earliest"), ("enable.auto.commit", "false"), ("heartbeat.interval.ms", "50")]
+        provide { kafka.assign.Assignors.Of([.Range]), kafka.Producer.Memory(broker, [("transactional.id", "x")]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            kafka.Producer.init_transactions()?
+            kafka.Consumer.subscribe(["orders"])?
+            let got = kafka.Consumer.poll<Option<str>, str>(5000)?
+            assert got.records.len() > 0
+            let group = kafka.Consumer.group_metadata()?
+            kafka.Producer.begin_transaction()?
+            for r in got.records { kafka.Producer.send(kafka.Record { topic: "done", value: .Some(std.bytes.of_str(r.value)) })?.forget() }
+            kafka.Producer.send_offsets(got.next, group)?
+            assert broker.with_mutex({ mut b => b.committed("g", "orders", got.records[0].partition) }).is_none()
+            kafka.Producer.commit_transaction()?
+            let place = got.next[0].0.partition
+            let at = got.next[0].1.offset
+            assert broker.with_mutex({ mut b => b.committed("g", "orders", place) }) == .Some(at)
+            assert broker.with_mutex({ mut b => b.records("done", 0).len() }) == got.records.len()
+            kafka.Consumer.close(.None, .Default)?
+            kafka.Producer.begin_transaction()?
+            let why = try { kafka.Producer.send_offsets(got.next, group)?; "" } catch { e => e.kind.name() }
+            std.test.assert_eq_str("", why, "CommitFailedException")
+            kafka.Producer.abort_transaction()?
+        }
+    }
+}
+
+test "a read waits for records as long as the consumer says" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+        defer std.sync.Shared.release_mutex(move broker)
+        broker.with_mutex({ mut b => b.create_topic("orders", 1) })
+        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, [("fetch.max.wait.ms", "200")]), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            kafka.Consumer.assign([kafka.cluster.TopicPartition { topic: "orders", partition: 0 }])?
+            kafka.Consumer.seek_to_beginning([])?
+            assert kafka.Consumer.poll<Option<str>, str>(1000)?.records.len() == 0
+        }
+        let reads = broker.with_mutex({ mut b => b.seen.filter({ s => s.0 == 1 }).len() })
+        assert reads >= 1 && reads <= 8
+    }
+}
+
+test "the brokers look for the topics of a pattern, also for those that come later" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+        defer std.sync.Shared.release_mutex(move broker)
+        broker.with_mutex({ mut b => {
+            b.create_topic("orders-1", 1)
+            b.create_topic("others", 1)
+            b.groups.heartbeat_ms = 50
+        } })
+        let settings: Vec<(str, str)> = [("group.id", "g"), ("group.protocol", "consumer"), ("fetch.max.wait.ms", "20"), ("metadata.max.age.ms", "100")]
+        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            kafka.Consumer.subscribe_re2j("orders-[0-9]+")?
+            for (count, all) in [(1u64, "orders-1"), (2u64, "orders-1 orders-2")] {
+                let until = kafka.net.now_ms() + 10_000
+                while kafka.Consumer.assignment()?.len() < count && kafka.net.now_ms() < until { let _ = kafka.Consumer.poll<Option<str>, str>(20)? }
+                let topics = kafka.Consumer.assignment()?.map({ tp => tp.topic.clone() })
+                topics.sort()
+                std.test.assert_eq_str("", std.text.join(topics, " "), all)
+                if count == 1 { broker.with_mutex({ mut b => b.create_topic("orders-2", 1) }) }
+            }
+            kafka.Consumer.close(.None, .Default)?
+        }
+    }
+}

@@ -1,0 +1,107 @@
+/// The orderly end of a consumer. The order is derived from Apache Kafka 4.4.0 (Apache License 2.0),
+/// `ClassicKafkaConsumer.close`, `AsyncKafkaConsumer.close` and `ConsumerCoordinator.close`.
+namespace kafka.consumer
+
+pub fn Core.keep_error(mut k: Core, i: u64, error: kafka.Error) { if k.jobs[i].first_error.is_none() { k.jobs[i].first_error = .Some(error.clone()) } }
+
+/// Nothing here stops at an error: the first one is reported at the end.
+pub fn Core.close(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, wait_ms: i64, how: Membership, is_late: bool, now: Now) -> Option<Answer> fails { kafka.Error } {
+    k.woken = false
+    if k.jobs[i].stage == 0 {
+        k.meters.start_end()
+        if !k.has_begun { return k.end_close(i)? }
+        k.jobs[i].deadline = plus(now.ms, std.num.min<i64>(wait_ms, k.options.request_timeout_ms))
+        // Java's classic consumer runs the callbacks that are left only while it commits or waits for commits.
+        let tells = k.is_modern() || k.options.auto_commit || k.has_async_commits()
+        k.jobs[i].stage = if k.group.id.is_none() { 6 } else if tells { 1 } else { 2 }
+        if k.group.id.is_some() && k.options.auto_commit { k.jobs[i].commit = k.commit(mut c, .Sync, k.positions.consumed(), k.jobs[i].deadline, now.ms) }
+    }
+    if k.jobs[i].stage == 1 {
+        let told = try { k.tell_commits(i)? }
+        match move told {
+            .Ok(call) => if move call is .Some(what) { return .Some(what) }
+            .Err(e) => {
+                // Its last commit goes on without the callbacks. In Java that commit swallows what it finds waiting.
+                let is_swallowed = !k.is_modern() && k.options.auto_commit && !k.has_async_commits()
+                if !is_swallowed { k.keep_error(i, e) }
+                k.jobs[i].stage = 2
+            }
+        }
+    }
+    if k.jobs[i].stage == 1 {
+        let id = k.jobs[i].commit
+        let is_committed = id == 0 || k.take_commit(id) is .Some(_)
+        if is_committed { k.jobs[i].commit = 0 }
+        let waits = if k.is_modern() { false } else { k.group.commits.any({ one => !one.is_done && !one.is_sent && one.kind != .Sync }) }
+        if (!is_committed || waits) && !is_late { return .None }
+        if k.group.completed.len() > 0 && !is_late {
+            k.is_dirty = true
+            return .None
+        }
+        k.jobs[i].stage = 2
+    }
+    if k.jobs[i].stage == 2 {
+        k.jobs[i].stage = 3
+        k.modern.is_closing = true
+        if k.is_modern() {
+            let had = in_order(k.positions.assigned())
+            if had.len() > 0 && k.positions.is_auto() {
+                return k.call(i, .Rebalance, if k.modern.epoch > 0 { .Revoked { partitions: had } } else { .Lost { partitions: had } })
+            }
+        } else if k.farewell() is .Some(what) { return k.call(i, .Rebalance, what) }
+    }
+    if k.jobs[i].stage == 3 {
+        let ended: Option<kafka.Error> = std.mem.replace(mut k.jobs[i].returned, .None) ?? .None
+        k.jobs[i].told = .Nothing
+        if k.is_modern() {
+            if ended is .Some(e) { k.keep_error(i, if e.kind.is_a(.Kafka) { e } else { problem(.Kafka, "java.lang.$e") }) }
+            k.modern.how = how
+            k.leave_modern(false)
+        } else {
+            k.positions.assign_from_group([])
+            if ended is .Some(e) { k.keep_error(i, callback_failed(e)) } else { k.leave(mut c, how, "the consumer is being closed", now.ms) }
+        }
+        k.jobs[i].stage = 4
+        k.is_dirty = true
+        return .None
+    }
+    if k.jobs[i].stage == 4 {
+        // The coordinator answers what it was asked.
+        let is_busy = if k.group.coordinator is .Some(node) { !k.post.is_empty() || (c.phase(node.id) is .Some(.Ready) && c.in_flight(node.id) > 0) } else { false }
+        let waits = if k.is_modern() { k.modern.is_leaving || (k.group.coordinator is .Some(_) && k.has_async_commits()) } else { is_busy }
+        if waits && !is_late { return .None }
+        k.jobs[i].stage = if k.is_modern() { 5 } else { 6 }
+    }
+    if k.jobs[i].stage == 5 {
+        for n in 0..k.group.commits.len() {
+            if !k.group.commits[n].is_done && !k.group.commits[n].is_sent { k.end_commit(n, .Some(problem(.CommitFailed, "Failed to commit offsets: Coordinator unknown and consumer is closing")), now.ms) }
+        }
+        let told = try { k.tell_commits(i)? }
+        match move told {
+            .Ok(call) => if move call is .Some(what) { return .Some(what) }
+            .Err(e) => k.keep_error(i, e)
+        }
+        k.jobs[i].stage = 6
+    }
+    if k.jobs[i].stage == 6 {
+        // The brokers forget the fetch sessions.
+        let left = std.num.max<i64>(plus(k.jobs[i].begun, wait_ms) - now.ms, 0)
+        k.jobs[i].deadline = now.ms + std.num.min<i64>(left, k.options.request_timeout_ms)
+        k.jobs[i].stage = 7
+        k.post.end(now.ms)
+        k.fetcher.finish(mut c, mut k.post, k.options, now.ms)
+        k.is_dirty = true
+        return .None
+    }
+    // The last metrics can still go when a broker is about to have room for them.
+    let has_metrics = c.own_in_flight() > 0 || (k.meters.has_last(c, now.ms) && c.least_loaded(now.ms).has_ready)
+    if (k.fetcher.ending.len() > 0 || !k.post.is_empty() || has_metrics) && now.ms < k.jobs[i].deadline { return .None }
+    k.end_close(i)?
+}
+
+priv fn Core.end_close(mut k: Core, i: u64) -> Option<Answer> fails { kafka.Error } {
+    k.closed = true
+    k.meters.end()
+    if k.jobs[i].first_error is .Some(e) { fail kafka.Error { kind: .Kafka, message: "Failed to close kafka consumer", cause: "$e" } }
+    .Some(.Done)
+}

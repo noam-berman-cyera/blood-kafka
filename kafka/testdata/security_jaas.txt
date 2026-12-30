@@ -1,0 +1,64 @@
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="alice" password="alice-secret";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{password=alice-secret, username=alice}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule REQUIRED\x0a  username='al ice'\x0a  password="it's" ;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{password=it's, username=al ice}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule Optional a=b-c d_e=f$g;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	optional	{a=b-c, d_e=f$g}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule requisite;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	requisite	{}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule sufficient x="";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	sufficient	{x=}
+jaas		IllegalArgumentException	Login module not specified in JAAS config
+jaas	   	IllegalArgumentException	Login module not specified in JAAS config
+jaas	// only a comment	IllegalArgumentException	Login module not specified in JAAS config
+jaas	;	IllegalArgumentException	Login module control flag not specified in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule	IllegalArgumentException	Login module control flag not specified in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule 	IllegalArgumentException	Login module control flag not specified in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule;	IllegalArgumentException	Login module control flag is not available in the JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule 12;	IllegalArgumentException	Login module control flag is not available in the JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule needed;	IllegalArgumentException	Invalid login module control flag 'needed' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule "required";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required	IllegalArgumentException	JAAS config entry not terminated by semi-colon
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username= 	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=12;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required port="12" 7=8;	IllegalArgumentException	Value not specified for key 'null' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required 7;	IllegalArgumentException	Value not specified for key 'null' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="alice"	IllegalArgumentException	JAAS config entry not terminated by semi-colon
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="alice" password="b"	IllegalArgumentException	JAAS config entry not terminated by semi-colon
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="alice"; extra	IllegalArgumentException	Login module control flag not specified in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required; org.apache.kafka.common.security.plain.PlainLoginModule required;	IllegalArgumentException	JAAS config property contains 2 login modules, should be 1 module
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required; org.apache.kafka.common.security.plain.PlainLoginModule required; org.apache.kafka.common.security.plain.PlainLoginModule optional;	IllegalArgumentException	JAAS config property contains 3 login modules, should be 1 module
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required /* a\x0a * comment */ username="a" // tail\x0a password="b";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{password=b, username=a}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required / username=x;\x0a;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="a\\"b\\\\c\\n\\t\\101\\7\\400\\q\\b\\f\\v\\a\\r";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{username=a"b\\c\x0a\x09A\x07 0q\x08\x0c\x0b\x07\x0d}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="never closed;	IllegalArgumentException	JAAS config entry not terminated by semi-colon
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username="broken\x0aline";	IllegalArgumentException	Value not specified for key 'line' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=alice@example;	IllegalArgumentException	Value not specified for key 'null' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=-abc;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=a-b.c9;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{username=a-b.c9}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=-5;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=.5;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=üser中😀;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{username=üser中😀}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required username=x;	IllegalArgumentException	Value not specified for key 'username' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required a=1b;	IllegalArgumentException	Value not specified for key 'a' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required a==b;	IllegalArgumentException	Value not specified for key 'a' in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required a="1" a="2";	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{a=2}
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required a:b;	IllegalArgumentException	Value not specified for key 'a' in JAAS config
+jaas	"org.apache.kafka.common.security.plain.PlainLoginModule" required;	ok	org.apache.kafka.common.security.plain.PlainLoginModule	required	{}
+jaas	-x required;	IllegalArgumentException	Invalid login module control flag 'x' in JAAS config
+jaas	5 required;	IllegalArgumentException	null
+jaas	/* open	IllegalArgumentException	Login module not specified in JAAS config
+jaas	org.apache.kafka.common.security.plain.PlainLoginModule required /* open	IllegalArgumentException	JAAS config entry not terminated by semi-colon
+jaas	'' required;	IllegalArgumentException	null
+jaas	com.sun.security.auth.module.JndiLoginModule required;	IllegalArgumentException	com.sun.security.auth.module.JndiLoginModule is not allowed. The system property 'org.apache.kafka.disallowed.login.modules' is deprecated. Use the org.apache.kafka.allowed.login.modules to allow this module. e.g.,-Dorg.apache.kafka.allowed.login.modules=com.sun.security.auth.module.JndiLoginModule
+jaas	com.sun.security.auth.module.LdapLoginModule required;	IllegalArgumentException	com.sun.security.auth.module.LdapLoginModule is not allowed. The system property 'org.apache.kafka.disallowed.login.modules' is deprecated. Use the org.apache.kafka.allowed.login.modules to allow this module. e.g.,-Dorg.apache.kafka.allowed.login.modules=com.sun.security.auth.module.LdapLoginModule
+jaas	" com.sun.security.auth.module.LdapLoginModule " required;	IllegalArgumentException	com.sun.security.auth.module.LdapLoginModule is not allowed. The system property 'org.apache.kafka.disallowed.login.modules' is deprecated. Use the org.apache.kafka.allowed.login.modules to allow this module. e.g.,-Dorg.apache.kafka.allowed.login.modules=com.sun.security.auth.module.LdapLoginModule
+jaas	com.example.Mine required;	ok	com.example.Mine	required	{}
+allowed	org.apache.kafka.allowed.login.modules	org.apache.kafka.common.security.plain.PlainLoginModule	org.apache.kafka.common.security.plain.PlainLoginModule	ok
+allowed	org.apache.kafka.allowed.login.modules	org.apache.kafka.common.security.plain.PlainLoginModule	com.sun.security.auth.module.JndiLoginModule	IllegalArgumentException	com.sun.security.auth.module.JndiLoginModule is not allowed. Update System property 'org.apache.kafka.allowed.login.modules' to allow com.sun.security.auth.module.JndiLoginModule
+allowed	org.apache.kafka.allowed.login.modules	 a , b 	org.apache.kafka.common.security.plain.PlainLoginModule	IllegalArgumentException	org.apache.kafka.common.security.plain.PlainLoginModule is not allowed. Update System property 'org.apache.kafka.allowed.login.modules' to allow org.apache.kafka.common.security.plain.PlainLoginModule
+allowed	org.apache.kafka.allowed.login.modules	 a , b 	com.sun.security.auth.module.JndiLoginModule	IllegalArgumentException	com.sun.security.auth.module.JndiLoginModule is not allowed. Update System property 'org.apache.kafka.allowed.login.modules' to allow com.sun.security.auth.module.JndiLoginModule
+allowed	org.apache.kafka.disallowed.login.modules	x, org.apache.kafka.common.security.plain.PlainLoginModule	org.apache.kafka.common.security.plain.PlainLoginModule	IllegalArgumentException	org.apache.kafka.common.security.plain.PlainLoginModule is not allowed. The system property 'org.apache.kafka.disallowed.login.modules' is deprecated. Use the org.apache.kafka.allowed.login.modules to allow this module. e.g.,-Dorg.apache.kafka.allowed.login.modules=org.apache.kafka.common.security.plain.PlainLoginModule
+allowed	org.apache.kafka.disallowed.login.modules	x, org.apache.kafka.common.security.plain.PlainLoginModule	com.sun.security.auth.module.JndiLoginModule	ok
+allowed	org.apache.kafka.disallowed.login.modules		org.apache.kafka.common.security.plain.PlainLoginModule	ok
+allowed	org.apache.kafka.disallowed.login.modules		com.sun.security.auth.module.JndiLoginModule	ok
+absent	IllegalArgumentException	Could not find a 'KafkaClient' entry in the JAAS configuration. System property 'java.security.auth.login.config' is not set
+missing	LoginException	javax.security.auth.login.LoginException: No LoginModule found for com.example.Mine

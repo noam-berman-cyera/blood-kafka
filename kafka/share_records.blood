@@ -1,0 +1,561 @@
+/// From what a broker handed out for a partition to records, and what was said about them. The rules
+/// are derived from Apache Kafka 4.4.0 (Apache License 2.0), `ShareCompletedFetch`, `ShareInFlightBatch`,
+/// `ShareFetch` and `ShareFetchCollector`.
+namespace kafka.share
+
+/// A record as a member of a share group gets it. `K` and `V` are bytes until a deserializer read them.
+pub struct Record<K, V> {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub timestamp: i64
+    pub stamp: kafka.records.Stamp
+    /// In bytes; -1 for a null.
+    pub key_size: i32
+    pub value_size: i32
+    pub key: K
+    pub value: V
+    pub headers: Vec<kafka.records.Header>
+    pub leader_epoch: Option<i32>
+    /// How often it was handed out, to any member: 1 the first time.
+    pub delivery_count: i16
+}
+
+/// A record as it came.
+pub struct Raw {
+    pub topic: str
+    pub partition: i32
+    pub offset: i64
+    pub timestamp: i64
+    pub stamp: kafka.records.Stamp
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<kafka.records.Header>
+    pub leader_epoch: Option<i32>
+    pub delivery_count: i16
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Key, Value }
+
+/// A record whose key or value cannot be read as the wanted type. It has been released, so it comes
+/// again; `ShareConsumer.acknowledge_offset` with `Reject` or `Accept` ends that.
+pub struct Unreadable { pub origin: Origin, pub record: Raw, pub why: kafka.Error }
+
+impl Show for Unreadable {
+    fn show(u: Unreadable, mut out: str) {
+        out.push("RecordDeserializationException: Error deserializing ${if u.origin == .Key { "KEY" } else { "VALUE" }} for partition ${u.record.topic}-${u.record.partition} at offset ${u.record.offset}. The record has been released.")
+    }
+}
+
+fn view_of(bytes: Option<Vec<u8>>) -> Option<[u8]> { if bytes is .Some(b) { .Some(b[..]) } else { .None } }
+
+struct Unfit { origin: Origin, record: Raw }
+
+/// What of a record cannot be read as these types.
+pub fn check_types<K: kafka.Deserializer, V: kafka.Deserializer>(r: Raw) -> Option<Origin> {
+    try { let _ = kafka.read<K>(view_of(r.key))? } catch { _ => return .Some(.Key) }
+    try { let _ = kafka.read<V>(view_of(r.value))? } catch { _ => return .Some(.Value) }
+    .None
+}
+
+/// The error for a record that `check_types` refused.
+pub fn unreadable<K: kafka.Deserializer, V: kafka.Deserializer>(origin: Origin, record: Raw) -> Unreadable {
+    let read = try {
+        if origin == .Key { let _ = kafka.read<K>(view_of(record.key))? } else { let _ = kafka.read<V>(view_of(record.value))? }
+    }
+    Unreadable { origin, record: record.clone(), why: if read is .Err(e) { e.clone() } else { problem(.Serialization, "") } }
+}
+
+pub fn decoded<K: kafka.Deserializer + std.Storable, V: kafka.Deserializer + std.Storable>(r: Raw) -> Record<K, V> fails { kafka.Error } {
+    Record {
+        topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, stamp: r.stamp, key_size: size_of(r.key), value_size: size_of(r.value)
+        key: kafka.read<K>(view_of(r.key))?, value: kafka.read<V>(view_of(r.value))?, headers: r.headers.clone(), leader_epoch: r.leader_epoch, delivery_count: r.delivery_count
+    }
+}
+
+/// How a poll goes wrong.
+enum Failure { Error { error: kafka.Error }, Unreadable { what: Unfit } }
+
+/// What to do with records while they are taken out of a fetch.
+struct Reading {
+    most: u64
+    check_crcs: bool
+    /// Whether to keep a copy of each record, for `Renew`.
+    keeps: bool
+}
+
+/// The answer for one partition, read as far as the user got.
+struct Fetched {
+    node: i32
+    tip: TopicIdPartition
+    error: i16 = 0
+    lock_ms: Option<i32> = .None
+    is_open: bool = false
+    is_consumed: bool = false
+    data: Vec<u8> = []
+    at: u64 = 0
+    /// The batch in hand, and its records backwards.
+    batch: Option<Span> = .None
+    waiting: Vec<kafka.records.Record> = []
+    /// The offsets that this member may work on, with their delivery counts, and how many of them were dealt with.
+    acquired: Vec<(i64, i16)> = []
+    done: u64 = 0
+    /// Which answer it came with, and what the user got of it.
+    answer: u64 = 0
+    records: u64 = 0
+    bytes: u64 = 0
+    /// What the next call fails with, because the last one still had records to give.
+    broken: Option<kafka.Error> = .None
+    unreadable: Option<Unfit> = .None
+}
+
+@derive(Copy)
+struct Span { first: i64, last: i64, epoch: Option<i32>, stamp: kafka.records.Stamp }
+
+fn Fetched.of(node: i32, tip: TopicIdPartition, move p: kafka.messages.ShareFetchResponse.PartitionData, lock_ms: Option<i32>) -> Fetched {
+    let acquired: Vec<(i64, i16)> = []
+    let seen = std.Set.new<i64>()
+    for r in p.acquired_records {
+        let offset = r.first_offset
+        while offset <= r.last_offset {
+            if seen.insert(offset) { acquired.push((offset, r.delivery_count)) }
+            offset += 1
+        }
+    }
+    Fetched { node, tip: tip.clone(), error: p.error_code, lock_ms, data: p.records ?? [], acquired }
+}
+
+/// Records of one fetch that the user has, and what was said about them.
+struct InFlight {
+    node: i32
+    lock_ms: Option<i32>
+    /// For the user, who gets them with the poll that took them.
+    fresh: Vec<Raw> = []
+    /// Everything that waits for an acknowledgement, in order.
+    held: Vec<(i64, Option<Raw>)> = []
+    marked: std.Set<i64> = std.Set.new()
+    acks: Acks = Acks {}
+    has_renewal: bool = false
+    renewing: std.Map<i64, Option<Raw>> = std.Map.new()
+    renewed: std.Map<i64, Option<Raw>> = std.Map.new()
+    /// The offsets that failed. They can be acknowledged by their number only.
+    failed: Vec<i64> = []
+    failure: Option<Failure> = .None
+    /// A failure waits for the next call.
+    is_cut: bool = false
+}
+
+priv fn why(e: kafka.records.Error) -> kafka.Error {
+    match e {
+        .Corrupt { what } => problem(.CorruptRecord, what)
+        .Invalid { what } => problem(.InvalidRecord, what)
+        .Compressed { why, .. } => problem(.Kafka, why)
+    }
+}
+
+/// The next record, control records left out; nothing when all were read.
+fn Fetched.next(mut f: Fetched, check_crcs: bool) -> Option<kafka.records.Record> fails { kafka.Error } {
+    while true {
+        if f.waiting.len() > 0 { return .Some(f.waiting.pop() catch { _ => return .None }) }
+        let .Some(batch) = (kafka.records.next_batch(f.data, mut f.at) catch { e => fail why(e) }) else {
+            f.is_consumed = true
+            return .None
+        }
+        f.batch = .Some(Span { first: batch.base_offset, last: batch.last_offset, epoch: if batch.leader_epoch == -1 { .None } else { .Some(batch.leader_epoch) }, stamp: batch.stamp })
+        if check_crcs {
+            batch.verify() catch { e => fail problem(.CorruptRecord, "Record${if batch.magic >= 2 { " batch" } else { "" }} for partition ${f.tip.name()} at offset ${batch.base_offset} is invalid, cause: ${why(e).message}") }
+        }
+        let records = batch.records() catch { e => fail why(e) }
+        if batch.control { continue }
+        records.reverse()
+        f.waiting = move records
+    }
+    .None
+}
+
+/// Rejects what was acquired of the batch in hand.
+fn Fetched.reject(mut f: Fetched, mut into: InFlight) {
+    let .Some(span) = f.batch else { return }
+    f.done = 0
+    while f.done < f.acquired.len() && f.acquired[f.done].0 <= span.last {
+        let offset = f.acquired[f.done].0
+        if offset >= span.first {
+            into.acks.put(offset, 3)
+            into.failed.push(offset)
+        }
+        f.done += 1
+    }
+}
+
+/// Takes at least `most` records if there are so many, and then the rest of the batch: the broker
+/// expects a batch to be worked on as a whole. A failure after some records waits for the next call.
+/// `check` says why a record is of no use to the user, if it is not.
+fn Fetched.take(mut f: Fetched, how: Reading, check: fn(Raw) -> Option<Origin>) -> InFlight fails { kafka.Error } {
+    let out = InFlight { node: f.node, lock_ms: f.lock_ms }
+    if std.mem.replace(mut f.broken, .None) is .Some(e) {
+        f.reject(mut out)
+        out.failure = .Some(.Error { error: e.clone() })
+        return out
+    }
+    if std.mem.replace(mut f.unreadable, .None) is .Some(u) {
+        out.release(u)
+        return out
+    }
+    if f.is_consumed { return out }
+    let has_more = false
+    while out.held.len() < how.most || has_more {
+        let next = try { f.next(how.check_crcs)? }
+        let found = match move next {
+            .Ok(found) => found
+            .Err(e) => {
+                if e.kind != .CorruptRecord { fail e.clone() }
+                if out.is_empty() {
+                    f.reject(mut out)
+                    out.failure = .Some(.Error { error: e.clone() })
+                } else {
+                    f.broken = .Some(e.clone())
+                    out.is_cut = true
+                }
+                return out
+            }
+        }
+        has_more = f.waiting.len() > 0
+        let .Some(record) = move found else {
+            f.skip_to(i64.MAX, mut out)
+            break
+        }
+        // A record that was not acquired is another member's.
+        f.skip_to(record.offset, mut out)
+        if f.done == f.acquired.len() || f.acquired[f.done].0 != record.offset { continue }
+        let size = record.size
+        let one = f.record(move record, f.acquired[f.done].1)
+        f.done += 1
+        if check(one) is .Some(origin) {
+            let bad = Unfit { origin, record: one }
+            if out.is_empty() { out.release(bad) } else {
+                f.unreadable = .Some(bad)
+                out.is_cut = true
+            }
+            return out
+        }
+        f.records += 1
+        f.bytes += size
+        out.held.push((one.offset, if how.keeps { .Some(one.clone()) } else { .None }))
+        out.fresh.push(move one)
+    }
+    out
+}
+
+/// Acquired offsets before this one have no record: compaction removed it, or it is a control record.
+fn Fetched.skip_to(mut f: Fetched, offset: i64, mut into: InFlight) {
+    while f.done < f.acquired.len() && f.acquired[f.done].0 < offset {
+        into.acks.put(f.acquired[f.done].0, GAP)
+        f.done += 1
+    }
+}
+
+fn Fetched.record(f: Fetched, move r: kafka.records.Record, delivery_count: i16) -> Raw {
+    let span = f.batch
+    Raw {
+        topic: f.tip.topic.clone(), partition: f.tip.partition, offset: r.offset, timestamp: r.timestamp, stamp: if span is .Some(s) { s.stamp } else { .None }
+        key: r.key, value: r.value, headers: r.headers
+        leader_epoch: if span is .Some(s) { s.epoch } else { .None }, delivery_count
+    }
+}
+
+priv fn size_of(bytes: Option<Vec<u8>>) -> i32 { if bytes is .Some(b) { b.len().to_i32() } else { -1 } }
+
+fn InFlight.release(mut f: InFlight, bad: Unfit) {
+    f.acks.put(bad.record.offset, 2)
+    f.failed.push(bad.record.offset)
+    f.failure = .Some(.Unreadable { what: bad.clone() })
+}
+
+fn InFlight.is_empty(f: InFlight) -> bool { f.held.len() == 0 && f.acks.len() == 0 }
+
+fn InFlight.has_renewals(f: InFlight) -> bool { !f.renewing.is_empty() || !f.renewed.is_empty() }
+
+fn InFlight.find(f: InFlight, offset: i64) -> bool { f.held.find_index({ h => h.0 == offset }).is_some() }
+
+fn InFlight.mark(mut f: InFlight, offset: i64, what: AcknowledgeType) {
+    f.acks.put(offset, what.id())
+    let _ = f.marked.insert(offset)
+    if what == .Renew { f.has_renewal = true }
+}
+
+fn InFlight.take_acks(mut f: InFlight) -> Acks {
+    let left: Vec<(i64, Option<Raw>)> = []
+    for (offset, record) in std.mem.replace(mut f.held, []) {
+        if !f.marked.contains(offset) {
+            left.push((offset, record.clone()))
+            continue
+        }
+        if f.has_renewal && f.acks.type_of(offset) == .Some(RENEW) { f.renewing.insert(offset, record.clone()) }
+    }
+    f.held = left
+    f.marked.clear()
+    f.failed = []
+    f.has_renewal = false
+    std.mem.replace(mut f.acks, Acks {})
+}
+
+fn InFlight.kept(f: InFlight) -> Vec<Raw> {
+    let out: Vec<Raw> = []
+    for (_, record) in f.held { if record is .Some(r) { out.push(r.clone()) } }
+    out
+}
+
+/// Takes in what the broker made of acknowledgements with a renewal among them.
+fn InFlight.renew(mut f: InFlight, acks: Acks, has_failed: bool) {
+    for (offset, what) in acks.items {
+        let record = f.renewing.remove(offset)
+        if what == RENEW && !has_failed && record is .Some(r) { f.renewed.insert(offset, r.clone()) }
+    }
+}
+
+/// Everything that one poll took, by partition.
+struct Delivered {
+    parts: Vec<(TopicIdPartition, Vec<InFlight>)> = []
+    lock_ms: Option<i32> = .None
+    renewed_lock_ms: Option<i32> = .None
+}
+
+fn Delivered.add(mut d: Delivered, tip: TopicIdPartition, move one: InFlight) {
+    if one.lock_ms.is_some() { d.lock_ms = one.lock_ms }
+    if d.parts.find_index({ p => p.0 == tip }) is .Some(i) { d.parts[i].1.push(move one) } else {
+        d.parts.push((tip.clone(), [move one]))
+    }
+}
+
+/// Whether the user has no record of it to acknowledge.
+fn Delivered.is_empty(mut d: Delivered) -> bool {
+    for p in mut d.parts { p.1.retain({ one => !one.is_empty() || one.has_renewals() }) }
+    d.parts.retain({ p => p.1.len() > 0 })
+    !d.parts.any({ p => p.1.any({ one => one.held.len() > 0 }) })
+}
+
+fn Delivered.has_renewals(d: Delivered) -> bool { d.parts.any({ p => p.1.any({ one => one.has_renewals() }) }) }
+
+/// The nodes that will hear something about these records.
+fn Delivered.nodes(d: Delivered) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for p in d.parts { for one in p.1 { if one.held.len() > 0 || one.has_renewals() { out.push(one.node) } } }
+    out
+}
+
+/// Places in the order in which Java's maps give the partitions back.
+fn Delivered.order(d: Delivered) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for tip in hash_order(d.parts.map({ p => p.0.clone() })) { if d.parts.find_index({ p => p.0 == tip }) is .Some(i) { out.push(i) } }
+    out
+}
+
+/// The records for the user, partition by partition.
+fn Delivered.records(mut d: Delivered) -> Vec<Raw> {
+    let keys: Vec<(u64, u32)> = []
+    for i in d.order() { if d.parts[i].1.any({ one => one.held.len() > 0 }) { keys.push((i, name_hash(d.parts[i].0.topic, d.parts[i].0.partition))) } }
+    let out: Vec<Raw> = []
+    for i in kafka.assign.in_hash_order(keys) {
+        for one in mut d.parts[i].1 {
+            let fresh = std.mem.replace(mut one.fresh, [])
+            if fresh.len() == 0 { fresh = one.kept() }
+            out.append_move(move fresh)
+        }
+    }
+    out
+}
+
+fn Delivered.take_renewed(mut d: Delivered) {
+    for p in mut d.parts { for one in mut p.1 {
+        if one.renewed.is_empty() { continue }
+        for (offset, record) in std.mem.replace(mut one.renewed, std.Map.new()).into_entries() { one.held.push((offset, record.clone())) }
+        one.held.sort_by({ a, b => a.0.cmp(b.0) })
+    } }
+    if d.renewed_lock_ms.is_some() { d.lock_ms = d.renewed_lock_ms }
+}
+
+/// `by_number` is for offsets that failed, which the user has no record of.
+fn Delivered.acknowledge(mut d: Delivered, topic: str, partition: i32, offset: i64, what: AcknowledgeType, by_number: bool) fails { kafka.Error } {
+    for p in mut d.parts {
+        if p.0.partition != partition || p.0.topic != topic { continue }
+        for one in mut p.1 {
+            if by_number && one.failed.contains(offset) {
+                one.acks.put(offset, what.id())
+                if what == .Renew { one.has_renewal = true }
+                return
+            }
+            if !by_number && one.find(offset) {
+                one.mark(offset, what)
+                return
+            }
+        }
+    }
+    fail problem(.IllegalState, "The record cannot be acknowledged.")
+}
+
+/// Accepts every record that nothing was said about.
+fn Delivered.accept_all(mut d: Delivered) {
+    for p in mut d.parts { for one in mut p.1 {
+        for i in 0..one.held.len() {
+            let offset = one.held[i].0
+            if one.acks.put_first(offset, 1) { let _ = one.marked.insert(offset) }
+        }
+    } }
+}
+
+fn Delivered.is_all_marked(d: Delivered) -> bool { !d.parts.any({ p => p.1.any({ one => one.held.len() != one.marked.len() }) }) }
+
+/// What was said about records and not sent yet, with the node each partition came from.
+fn Delivered.take_acks(mut d: Delivered) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for i in d.order() {
+        let all = Acks {}
+        for one in mut d.parts[i].1 { all.merge(one.take_acks()) }
+        if all.len() > 0 && d.parts[i].1.len() > 0 { out.push(Said { tip: d.parts[i].0.clone(), node: d.parts[i].1[0].node, acks: all }) }
+    }
+    out
+}
+
+fn Delivered.renew(mut d: Delivered, ended: Ended) {
+    for one in ended.parts {
+        if d.parts.find_index({ p => p.0 == one.tip }) is .Some(i) { for batch in mut d.parts[i].1 { batch.renew(one.acks, one.error.is_some()) } }
+    }
+    d.renewed_lock_ms = ended.lock_ms
+}
+
+/// Acknowledgements for the broker that handed the records out.
+struct Said { tip: TopicIdPartition, node: i32, acks: Acks }
+
+/// What became of acknowledgements.
+struct Outcome { tip: TopicIdPartition, acks: Acks, error: Option<kafka.Error> }
+
+/// Acknowledgements that ended together.
+struct Ended {
+    parts: Vec<Outcome>
+    /// There may be renewals among them, so the user's records have to hear of it.
+    may_renew: bool
+    lock_ms: Option<i32>
+}
+
+/// Fetches that wait for the user.
+struct Buffer {
+    current: Option<Fetched> = .None
+    queue: Vec<Fetched> = []
+    /// The answers that the user does not have all of.
+    open: std.Map<u64, Total> = std.Map.new()
+    last_answer: u64 = 0
+    facts: Vec<Fact> = []
+}
+
+/// What the user got of one answer, and how many of its partitions are left.
+@derive(Copy)
+struct Total { left: u64, records: u64 = 0, bytes: u64 = 0 }
+
+/// Takes what one answer brought.
+fn Buffer.add(mut b: Buffer, move all: Vec<Fetched>) {
+    if all.len() == 0 { return }
+    b.last_answer += 1
+    let _ = b.open.insert(b.last_answer, Total { left: all.len() })
+    for f in mut all { f.answer = b.last_answer }
+    b.queue.append_move(move all)
+}
+
+fn Buffer.count(mut b: Buffer, f: Fetched) {
+    let .Some(total) = b.open.remove(f.answer) else { return }
+    total.left -= 1
+    total.records += f.records
+    total.bytes += f.bytes
+    if total.left > 0 { let _ = b.open.insert(f.answer, total) } else { b.facts.push(.Fetched { records: total.records, bytes: total.bytes }) }
+}
+
+fn Buffer.has_new(b: Buffer) -> bool { b.queue.len() > 0 }
+
+fn Buffer.nodes(b: Buffer) -> Vec<i32> {
+    let out = b.queue.map({ f => f.node })
+    if b.current is .Some(f) && !f.is_consumed { out.push(f.node) }
+    out
+}
+
+struct Collected {
+    got: Delivered = Delivered {}
+    failure: Option<Failure> = .None
+    /// The failure leaves something to acknowledge in `got`.
+    counts: bool = false
+    /// The metadata is out of date.
+    is_stale: bool = false
+}
+
+/// Up to `most` records, or a few more to finish a batch.
+fn Buffer.collect(mut b: Buffer, how: Reading, check: fn(Raw) -> Option<Origin>) -> Collected {
+    let out = Collected {}
+    let left = how.most.to_i64()
+    while left > 0 {
+        let is_new = if b.current is .Some(f) { f.is_consumed } else { true }
+        if is_new {
+            if b.queue.len() == 0 { break }
+            let code = b.queue[0].error
+            if code != 0 {
+                // As in Java, an answer with an error in it is never counted.
+                let _ = b.open.remove(b.queue[0].answer)
+                let trouble = look_at(code, b.queue[0].tip, mut out.is_stale)
+                if trouble is .Some(e) {
+                    // It stays first in the queue when the user gets the records before it now.
+                    if out.got.is_empty() {
+                        let _ = b.queue.remove(0) catch { _ => break }
+                        out.failure = .Some(.Error { error: e.clone() })
+                    }
+                    break
+                }
+                let _ = b.queue.remove(0) catch { _ => break }
+                b.current = .None
+                continue
+            }
+            b.current = .Some(b.queue.remove(0) catch { _ => break })
+        }
+        let .Some(f) = std.mem.replace(mut b.current, .None) else { break }
+        let fetched = f
+        let tip = fetched.tip.clone()
+        let took = try { fetched.take(how, check)? }
+        match move took {
+            .Err(e) => {
+                b.current = .Some(move fetched)
+                if out.got.is_empty() { out.failure = .Some(.Error { error: e.clone() }) }
+                break
+            }
+            .Ok(one) => {
+                if one.is_empty() { fetched.is_consumed = true }
+                if fetched.is_consumed { b.count(fetched) }
+                b.current = .Some(move fetched)
+                left -= one.held.len().to_i64()
+                let failure = std.mem.replace(mut one.failure, .None)
+                let is_cut = one.is_cut
+                out.got.add(tip, move one)
+                if move failure is .Some(what) {
+                    // Java forgets a failure that comes after records of other partitions.
+                    if out.got.is_empty() {
+                        out.failure = .Some(move what)
+                        out.counts = true
+                    }
+                    break
+                }
+                if is_cut { break }
+            }
+        }
+    }
+    out
+}
+
+/// What the user has to hear about a partition's error, if anything.
+priv fn look_at(code: i16, tip: TopicIdPartition, mut is_stale: bool) -> Option<kafka.Error> {
+    match code {
+        6 | 9 | 56 | 74 | 78 | 3 | 100 | 103 => {
+            is_stale = true
+            .None
+        }
+        29 => .Some(problem(.TopicAuthorization, "Not authorized to access topics: [${tip.topic}]"))
+        75 | -1 => .None
+        2 => .Some(problem(.Kafka, "Encountered corrupt message when fetching topic-partition ${tip.name()}"))
+        _ => .Some(problem(.Kafka, "Unexpected error code $code while fetching from topic-partition ${tip.name()}"))
+    }
+}

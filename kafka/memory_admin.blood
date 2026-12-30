@@ -1,0 +1,96 @@
+/// What the cluster in memory does for an admin client: topics and their partitions. Other operations are answered as by a
+/// broker that is too old for them.
+namespace kafka.memory
+
+const TOPIC_EXISTS: i16 = 36
+const BAD_PARTITIONS: i16 = 37
+const BAD_TOPIC: i16 = 17
+
+fn Broker.manage(mut b: Broker, call: Call, move frame: Vec<u8>) -> Option<Vec<u8>> fails { kafka.wire.Error } {
+    let v = call.version
+    match call.api {
+        19 => {
+            let api = kafka.messages.CreateTopicsRequest.API
+            let q = read<kafka.messages.CreateTopicsRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.create(call, q), api, v, call.correlation)?)
+        }
+        20 => {
+            let api = kafka.messages.DeleteTopicsRequest.API
+            let q = read<kafka.messages.DeleteTopicsRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.remove(call, q), api, v, call.correlation)?)
+        }
+        37 => {
+            let api = kafka.messages.CreatePartitionsRequest.API
+            let q = read<kafka.messages.CreatePartitionsRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.widen(call, q), api, v, call.correlation)?)
+        }
+        60 => {
+            let brokers: Vec<kafka.messages.DescribeClusterResponse.DescribeClusterBroker> = []
+            for id in 0..b.nodes { brokers.push(kafka.messages.DescribeClusterResponse.DescribeClusterBroker { broker_id: id, host: HOST, port: FIRST_PORT + id }) }
+            let answer = kafka.messages.DescribeClusterResponse { error_code: call.code, cluster_id: "memory", controller_id: 0, brokers }
+            .Some(kafka.net.encode_answer(answer, kafka.messages.DescribeClusterRequest.API, v, call.correlation)?)
+        }
+        _ => .None
+    }
+}
+
+fn Broker.create(mut b: Broker, call: Call, q: kafka.messages.CreateTopicsRequest) -> kafka.messages.CreateTopicsResponse {
+    let out = kafka.messages.CreateTopicsResponse {}
+    for t in q.topics {
+        let partitions = if t.assignments.len() > 0 { t.assignments.len().to_i32() } else if t.num_partitions == -1 { std.num.max<i32>(b.auto_create_partitions, 1) } else { t.num_partitions }
+        let (code, why) = if call.code != 0 { (call.code, Option<str>.None) } else if t.name.is_empty() {
+            (BAD_TOPIC, Option.Some("Topic name is invalid: the empty string is not allowed"))
+        } else if b.topics.any({ known => known.name == t.name }) { (TOPIC_EXISTS, Option.Some("Topic '${t.name}' already exists.")) } else if partitions < 1 {
+            (BAD_PARTITIONS, Option.Some("Number of partitions was set to an invalid non-positive value."))
+        } else { (0i16, Option<str>.None) }
+        let one = kafka.messages.CreateTopicsResponse.CreatableTopicResult { name: t.name.clone(), error_code: code, error_message: why }
+        if code == 0 {
+            one.num_partitions = partitions
+            one.replication_factor = 1
+            if !q.validate_only {
+                b.create_topic(t.name, partitions)
+                one.topic_id = b.topics[b.topics.len() - 1].id
+            }
+        }
+        out.topics.push(one)
+    }
+    out
+}
+
+/// The place of a topic stays, because transactions name partitions by their places.
+fn Broker.remove(mut b: Broker, call: Call, q: kafka.messages.DeleteTopicsRequest) -> kafka.messages.DeleteTopicsResponse {
+    let out = kafka.messages.DeleteTopicsResponse {}
+    let wanted = q.topics.clone()
+    for name in q.topic_names { wanted.push(kafka.messages.DeleteTopicsRequest.DeleteTopicState { name: .Some(name.clone()) }) }
+    for t in wanted {
+        let at = b.topics.find_index({ known => !known.name.is_empty() && if t.name is .Some(name) { known.name == name } else { known.id == t.topic_id } })
+        let one = kafka.messages.DeleteTopicsResponse.DeletableTopicResult { name: t.name.clone(), topic_id: t.topic_id, error_code: call.code }
+        if call.code == 0 {
+            if at is .Some(i) {
+                one.name = .Some(b.topics[i].name.clone())
+                one.topic_id = b.topics[i].id
+                b.topics[i] = Topic { name: "", id: kafka.wire.Uuid { hi: 78, lo: i + 1 }, logs: [] }
+            } else { one.error_code = if t.name.is_some() { UNKNOWN_TOPIC } else { UNKNOWN_TOPIC_ID } }
+        }
+        out.responses.push(one)
+    }
+    out
+}
+
+fn Broker.widen(mut b: Broker, call: Call, q: kafka.messages.CreatePartitionsRequest) -> kafka.messages.CreatePartitionsResponse {
+    let out = kafka.messages.CreatePartitionsResponse {}
+    for t in q.topics {
+        let one = kafka.messages.CreatePartitionsResponse.CreatePartitionsTopicResult { name: t.name.clone(), error_code: call.code }
+        if call.code == 0 {
+            if b.topics.find_index({ known => known.name == t.name }) is .Some(i) {
+                let has = b.topics[i].logs.len().to_i32()
+                if t.count <= has {
+                    one.error_code = BAD_PARTITIONS
+                    one.error_message = .Some("The topic ${t.name} currently has $has partition(s); ${t.count} would not be an increase.")
+                } else if !q.validate_only { for n in has..t.count { b.topics[i].logs.push(empty_log(n % b.nodes)) } }
+            } else { one.error_code = UNKNOWN_TOPIC }
+        }
+        out.results.push(one)
+    }
+    out
+}

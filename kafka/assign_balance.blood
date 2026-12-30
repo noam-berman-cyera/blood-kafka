@@ -1,0 +1,303 @@
+/// The way of the sticky assignors for members that want different topics: hand out what is open
+/// to the member with the least, then move partitions one at a time until that helps no more.
+/// Derived from AbstractStickyAssignor.java of Apache Kafka 4.4.0 (Apache License 2.0).
+namespace kafka.assign
+
+/// A member in the line, which is sorted by how much each has.
+@derive(Copy, Eq, Ord)
+priv struct Load { count: u64, member: u64 }
+
+/// Partitions of a topic went from one member to another.
+@derive(Copy, Eq, Hash)
+priv struct Route { topic: u64, source: u64, target: u64 }
+
+@derive(Copy)
+priv struct Before { member: u64, generation: i32 }
+
+priv struct Balance {
+    g: Group
+    held: Vec<Vec<At>>
+    /// The members in `held` that count, as Java's map of the current assignment holds them.
+    /// Those that cannot take part in a move are out of it for a while.
+    present: Walk<u64>
+    owner: std.Map<At, u64>
+    line: Vec<Load>
+    /// Who wants each topic. A member that lists a topic twice is there twice.
+    takers: Vec<Vec<u64>>
+    /// The topics with partitions that each member wants.
+    wants: Vec<Vec<u64>>
+    /// How many partitions each member could get.
+    limit: Vec<u64>
+    /// The last owners in older generations.
+    before: std.Map<At, Before>
+    by_rack: bool
+    moved: std.Map<At, Route>
+    routes: std.Map<Route, Walk<At>>
+}
+
+priv fn missing(what: str) -> kafka.Error { kafka.Error { kind: .NullPointer, message: what.clone() } }
+
+priv fn Balance.place_in_line(b: Balance, load: Load) -> u64 {
+    let low: u64 = 0
+    let high = b.line.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if b.line[middle] < load { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn Balance.leave_line(mut b: Balance, m: u64) {
+    let at = b.place_in_line(Load { count: b.held[m].len(), member: m })
+    if at < b.line.len() && b.line[at].member == m { let _ = try { b.line.remove(at)? } }
+}
+
+priv fn Balance.join_line(mut b: Balance, m: u64) {
+    let load = Load { count: b.held[m].len(), member: m }
+    let _ = try { b.line.insert(b.place_in_line(load), load)? }
+}
+
+priv fn Balance.count(b: Balance, m: u64) -> u64 fails { kafka.Error } {
+    if !b.present.keys.contains(m) { fail missing("The previous owner of a partition can no longer take part in the assignment") }
+    b.held[m].len()
+}
+
+priv fn Balance.owner_of(b: Balance, at: At) -> u64 fails { kafka.Error } {
+    b.owner.get_cloned(at) ?? fail missing("A partition has no owner")
+}
+
+/// The assignment, and the order in which Java's map walks it.
+priv fn balance(g: Group, order: [u64], claims: [Known], newest: i32, owned: Vec<Vec<At>>) -> (Vec<Vec<At>>, Vec<u64>) fails { kafka.Error } {
+    let takers: Vec<Vec<u64>> = Vec.filled(g.topics.len(), [])
+    let wants = [[t for t in g.wants[m] if !g.partitions[t].is_empty()] for m in 0..g.ids.len()]
+    for m in g.walk { for t in wants[m] { takers[t].push(m) } }
+    let total: u64 = 0
+    let everything: Vec<At> = []
+    let topics = [t for t in g.known]
+    topics.sort_by { a, b => takers[a].len().cmp(takers[b].len()).then(a.cmp(b)) }
+    for t in topics {
+        total += g.partitions[t].len()
+        for p in g.partitions[t] { everything.push(At { topic: t, partition: p }) }
+    }
+    let limit: Vec<u64> = []
+    for m in 0..g.ids.len() {
+        let sum: u64 = 0
+        for t in wants[m] { sum += g.partitions[t].len() }
+        limit.push(if wants[m].len() == g.known.len() { total } else { sum })
+    }
+    let present = walk<u64>()
+    for m in g.walk { present.put(m, hash_of(g.ids[m])) }
+    let b = Balance {
+        held: Vec.filled(g.ids.len(), [])
+        by_rack: g.racks_matter(g.walk, everything)
+        g: g.clone()
+        present
+        owner: std.Map.new()
+        line: []
+        takers
+        wants
+        limit
+        before: older_owners(g, claims, newest)
+        moved: std.Map.new()
+        routes: std.Map.new()
+    }
+
+    let must_revoke = false
+    let kept: Vec<At> = []
+    for m in order {
+        for at in owned[m] {
+            b.owner.insert(at, m)
+            if !b.wants[m].contains(at.topic) || (b.by_rack && !g.near(m, at)) {
+                must_revoke = true
+            } else {
+                b.held[m].push(at)
+                kept.push(at)
+            }
+        }
+    }
+    kept.sort_by { x, y => b.takers[x.topic].len().cmp(b.takers[y.topic].len()).then(x.cmp(y)) }
+    // As in `not_among`, a partition that no longer exists hides the ones after it.
+    let next: u64 = 0
+    let open: Vec<At> = []
+    for at in everything { if next < kept.len() && kept[next] == at { next += 1 } else { open.push(at) } }
+
+    for m in 0..g.ids.len() { b.join_line(m) }
+    let from_nothing = b.line[b.line.len() - 1].count == 0
+
+    let rest = if b.by_rack { [at for at in open if !b.give(at, true)] } else { open.clone() }
+    for at in rest { let _ = b.give(at, false) }
+
+    // Leave out what cannot change: topics that only one member wants, and members that have all
+    // they can get and only such topics.
+    everything.retain { at => b.takers[at.topic].len() >= 2 }
+    open.retain { at => b.takers[at.topic].len() >= 2 }
+    let fixed = walk<u64>()
+    for m in g.walk_again(g.walk, walk_with_room(g.ids.len())) {
+        if b.held[m].len() < b.limit[m] || b.held[m].find_index({ at => b.takers[at.topic].len() >= 2 }) is .Some(_) { continue }
+        b.leave_line(m)
+        b.present.remove(m)
+        fixed.put(m, hash_of(g.ids[m]))
+    }
+
+    let held_before = b.held.clone()
+    let score_before = b.score()
+    let order_before = g.walk_again(b.present.order(), walk())
+    // Moving only the partitions that are new disturbs the least.
+    if !must_revoke { let _ = b.improve(open)? }
+    if b.improve(everything)? && !from_nothing && b.score() >= score_before {
+        b.held = held_before
+        b.present.clear()
+        for m in order_before { b.present.put(m, hash_of(g.ids[m])) }
+    }
+    for m in fixed.order() { b.present.put(m, hash_of(g.ids[m])) }
+    let last_order = b.present.order()
+    (b.held.clone(), last_order)
+}
+
+/// Who had each partition in the newest of the generations before `newest`.
+priv fn older_owners(g: Group, claims: [Known], newest: i32) -> std.Map<At, Before> {
+    let before: std.Map<At, Before> = std.Map.new()
+    for m in g.walk {
+        let generation = claims[m].generation ?? -1
+        if generation >= newest { continue }
+        for at in claims[m].partitions {
+            if before.get_cloned(at) is .Some(other) && other.generation >= generation { continue }
+            before.insert(at, Before { member: m, generation })
+        }
+    }
+    before
+}
+
+/// Gives a partition to the member with the least that wants it.
+priv fn Balance.give(mut b: Balance, at: At, near_only: bool) -> bool {
+    let found = b.line.find_index { load => b.wants[load.member].contains(at.topic) && (!near_only || b.g.near(load.member, at)) }
+    let .Some(i) = found else { return false }
+    let m = b.line[i].member
+    b.leave_line(m)
+    b.held[m].push(at)
+    b.owner.insert(at, m)
+    b.join_line(m)
+    true
+}
+
+/// How far the members are from having the same: the differences of all pairs, added up.
+@overflow(wrap)
+priv fn Balance.score(b: Balance) -> i32 {
+    let sum: u64 = 0
+    let below: u64 = 0
+    let i: u64 = 0
+    let sizes = [b.held[m].len() for m in b.present.keys.keys_view()]
+    sizes.sort()
+    for size in sizes {
+        sum += size * i - below
+        below += size
+        i += 1
+    }
+    sum.to_i32()
+}
+
+/// Whether no member could take a partition from one that has at least two more.
+priv fn Balance.is_balanced(b: Balance) -> bool fails { kafka.Error } {
+    if b.line[0].count + 1 >= b.line[b.line.len() - 1].count { return true }
+    let nobody = b.g.ids.len()
+    let owners = [Vec.filled(b.g.partitions[t].len(), nobody) for t in 0..b.g.topics.len()]
+    let twice = false
+    for m in b.present.order() {
+        for at in b.held[m] {
+            let p = at.partition.to_u64()
+            if p >= owners[at.topic].len() { continue }
+            if owners[at.topic][p] != nobody { twice = true }
+            owners[at.topic][p] = m
+        }
+    }
+    for load in b.line {
+        let m = load.member
+        if load.count == b.limit[m] { continue }
+        for t in b.wants[m] {
+            for p in 0..owners[t].len() {
+                let other = owners[t][p]
+                if other == m || (twice && b.held[m].contains(At { topic: t, partition: p.to_i32() })) { continue }
+                if other == nobody { fail missing("A partition has no owner") }
+                if load.count + 1 < b.held[other].len() { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Moves partitions until that no longer improves the balance; whether any was moved.
+priv fn Balance.improve(mut b: Balance, partitions: [At]) -> bool fails { kafka.Error } {
+    let any = false
+    let again = true
+    while again {
+        again = false
+        for at in partitions {
+            if b.is_balanced()? { break }
+            let m = b.owner_of(at)?
+            let count = b.count(m)?
+            if b.before.get_cloned(at) is .Some(old) && count > b.count(old.member)? + 1 {
+                b.move_to(at, old.member)?
+            } else if b.has_poorer(at, count)? {
+                let target = b.line.find_index { load => b.wants[load.member].contains(at.topic) }
+                let .Some(i) = target else { fail missing("Nobody wants a partition") }
+                b.move_to(at, b.line[i].member)?
+            } else {
+                continue
+            }
+            any = true
+            again = true
+        }
+    }
+    any
+}
+
+/// Java first looks among the members near the partition. That changes nothing: whoever it finds
+/// there is also found here, and the partition then goes to the member with the least in any case.
+priv fn Balance.has_poorer(b: Balance, at: At, count: u64) -> bool fails { kafka.Error } {
+    for other in b.takers[at.topic] { if count > b.count(other)? + 1 { return true } }
+    false
+}
+
+priv fn Balance.move_to(mut b: Balance, wanted: At, target: u64) fails { kafka.Error } {
+    let at = b.better_to_move(wanted, b.owner_of(wanted)?, target)
+    let source = b.owner_of(at)?
+    b.leave_line(source)
+    b.leave_line(target)
+    b.record(at, source, target)
+    drop_first(mut b.held[source], at)
+    b.held[target].push(at)
+    b.owner.insert(at, target)
+    b.join_line(target)
+    b.join_line(source)
+}
+
+/// If another partition of the topic went the opposite way before, that one goes back instead.
+priv fn Balance.better_to_move(b: Balance, at: At, owner: u64, target: u64) -> At {
+    let source = if b.moved.get_cloned(at) is .Some(route) { route.source } else { owner }
+    let back = Route { topic: at.topic, source: target, target: source }
+    if b.routes.get_view(back) is .Some(those) { those.order()[0] } else { at }
+}
+
+/// Remembers a move from where the partition was at the start.
+priv fn Balance.record(mut b: Balance, at: At, source: u64, target: u64) {
+    let start = source
+    if b.moved.remove(at) is .Some(route) {
+        start = route.source
+        let empty = false
+        let _ = b.routes.modify(route) { mut those =>
+            those.remove(at)
+            empty = those.keys.is_empty()
+        }
+        if empty { let _ = b.routes.remove(route) }
+        if start == target { return }
+    }
+    let route = Route { topic: at.topic, source: start, target }
+    b.moved.insert(at, route)
+    let hash = hash_of_partition(b.g.topics[at.topic], at.partition)
+    if !b.routes.contains(route) { b.routes.insert(route, walk<At>()) }
+    let _ = b.routes.modify(route) { mut those => those.put(at, hash) }
+}
+
+/// Java's `TopicPartition.hashCode`.
+@overflow(wrap)
+priv fn hash_of_partition(topic: str, partition: i32) -> u32 { (31 + partition.to_u32()) * 31 + hash_of(topic) }

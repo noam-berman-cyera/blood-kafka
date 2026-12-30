@@ -1,0 +1,117 @@
+/// Prints what this client makes, for the Java client to read. The programs in `../java` are the other half.
+namespace kafka_compare
+
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: records <testdata/records.txt> | thin <local port> | watch <local port> | produce <local port> <new topic> | steady <local port> <topic> [file of configs] | follow <local port> <topic> <file of configs> | traffic <local port> <topic prefix> | metrics run|admin|refused <local port> <topic prefix> [file of configs] | share <local port> <topic prefix> | admin <local port> | streams <local port> | security <name of the broker> <local port> <file of configs> once|again | consumer-metrics <local port> <topic prefix> classic|consumer group|quiet|alone [file of configs] | consume <broker> <name> [k=v ..]")
+        return 2
+    }
+    if args[0] == "consume" && args.len() >= 3 { return consumer.run(args[1..args.len()]) }
+    try {
+        match args[0] {
+            "records" => print_records(args[1])?
+            "watch" => watch(std.num.parse_u64(args[1])?.to_u16(), 20)?
+            "produce" => produce(std.num.parse_u64(args[1])?.to_u16(), args[2])?
+            "steady" => steady(std.num.parse_u64(args[1])?.to_u16(), args[2], 14, if args.len() > 3 { configs_in(args[3])? } else { [] })?
+            "follow" => follow(std.num.parse_u64(args[1])?.to_u16(), args[2], 18, configs_in(args[3])?)?
+            "traffic" => traffic(std.num.parse_u64(args[1])?.to_u16(), args[2])?
+            "share" => share(std.num.parse_u64(args[1])?.to_u16(), args[2])?
+            "share-metrics" => share_metrics(std.num.parse_u64(args[1])?.to_u16(), args[2], if args.len() > 3 { configs_in(args[3])? } else { [] })?
+            "consumer-metrics" => consumer_metrics(std.num.parse_u64(args[1])?.to_u16(), args[2], args[3], args[4], if args.len() > 5 { configs_in(args[5])? } else { [] })?
+            "metrics" => metrics(args[1], std.num.parse_u64(args[2])?.to_u16(), args[3], if args.len() > 4 { configs_in(args[4])? } else { [] })?
+            "thin" => thin(std.num.parse_u64(args[1])?.to_u16())?
+            "admin" => {
+                let port = std.num.parse_u64(args[1])?.to_i32()
+                provide { kafka.admin.Admin.Live([("bootstrap.servers", "localhost:$port"), ("client.id", "cases")]) } { admin() }
+                provide { kafka.admin.Admin.Live([("bootstrap.controllers", "localhost:${port + 1}"), ("client.id", "cases")]) } { controllers() }
+            }
+            "streams" => streams(std.num.parse_u64(args[1])?.to_u16())?
+            "security" => {
+                if args.len() != 5 { return 2 }
+                secure(args[1], std.num.parse_u64(args[2])?.to_u16(), args[3], args[4] == "again")?
+            }
+            _ => return 2
+        }
+    } catch {
+        kafka.net.Error.Disconnected { why } => return failed("disconnected: $why")
+        kafka.net.Error.TimedOut { waited_ms } => return failed("timed out after $waited_ms ms")
+        kafka.net.Error.UnsupportedVersion { why } => return failed("unsupported version: $why")
+        kafka.net.Error.Protocol { why } => return failed("protocol: $why")
+        kafka.Error { kind, message, .. } => return failed("${kind.name()}: $message")
+        _ => return failed("bad input")
+    }
+    0
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// Creates a topic, writes a batch to it and reads it back, over one connection.
+priv fn thin(port: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { kafka.net.Error, kafka.records.Error, std.sys.IoError } {
+    let link = kafka.net.Link.open("localhost", port, "thin", 5000)?
+    defer kafka.net.Link.close(move link)
+    let made = link.call<kafka.messages.CreateTopicsRequest, kafka.messages.CreateTopicsResponse>(kafka.messages.CreateTopicsRequest {
+        topics: [kafka.messages.CreateTopicsRequest.CreatableTopic { name: "thin", num_partitions: 1, replication_factor: 1 }]
+        timeout_ms: 5000
+    }, "CREATE_TOPICS")?
+    std.sys.Stdio.write_out("create: error ${made.topics[0].error_code}\n")?
+    let known = link.call<kafka.messages.MetadataRequest, kafka.messages.MetadataResponse>(kafka.messages.MetadataRequest {
+        topics: .Some([kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some("thin") }])
+    }, "METADATA")?
+    let topic = known.topics[0]
+    std.sys.Stdio.write_out("metadata: ${known.brokers.len()} broker, topic ${std.text.show(topic.topic_id)}, error ${topic.error_code}\n")?
+    for codec in [kafka.records.Codec.None, .Gzip, .Snappy, .Lz4, .Zstd] {
+        let building = kafka.records.Building.new(kafka.records.Compression { codec }, 16_384, 1.0, 0)
+        for i in 0..3 {
+            let _ = building.append(1_700_000_000_000 + i.to_i64(), .Some(std.bytes.of_str("key-$i")), .Some(std.bytes.of_str("${codec.name()} value $i")),
+                [kafka.records.Header { key: "from", value: .Some(std.bytes.of_str("blood")) }])?
+        }
+        let batch = kafka.records.Building.close(move building, kafka.records.Origin {}, .CreateTime, -1).bytes
+        let sent = link.call<kafka.messages.ProduceRequest, kafka.messages.ProduceResponse>(kafka.messages.ProduceRequest {
+            acks: -1
+            timeout_ms: 5000
+            topic_data: [kafka.messages.ProduceRequest.TopicProduceData {
+                topic_id: topic.topic_id
+                partition_data: [kafka.messages.ProduceRequest.PartitionProduceData { index: 0, records: .Some(batch) }]
+            }]
+        }, "PRODUCE")?
+        let at = sent.responses[0].partition_responses[0]
+        std.sys.Stdio.write_out("produce ${codec.name()}: error ${at.error_code}, offset ${at.base_offset}\n")?
+    }
+    let read = link.call<kafka.messages.FetchRequest, kafka.messages.FetchResponse>(kafka.messages.FetchRequest {
+        max_wait_ms: 500
+        min_bytes: 1
+        topics: [kafka.messages.FetchRequest.FetchTopic {
+            topic_id: topic.topic_id
+            partitions: [kafka.messages.FetchRequest.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1 << 20 }]
+        }]
+    }, "FETCH")?
+    let found = read.responses[0].partitions[0]
+    std.sys.Stdio.write_out("fetch: error ${found.error_code}, high watermark ${found.high_watermark}\n")?
+    for b in kafka.records.batches(found.records ?? [])? {
+        b.verify()?
+        for r in b.records()? { std.sys.Stdio.write_out("${r.offset} ${b.codec.name()} ${std.text.from_utf8_lossy(r.key ?? [])} = ${std.text.from_utf8_lossy(r.value ?? [])}\n")? }
+    }
+}
+
+/// Writes the records of every uncompressed batch again in every codec: `name hex`.
+priv fn print_records(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, kafka.records.Error } {
+    for row in std.sys.Fs.read_text(path)?.lines() {
+        let parts = row.split(" ")
+        if !parts[0].starts_with("v2-") { continue }
+        let data = std.enc.hex_decode_vec(parts[1])?
+        for codec in [kafka.records.Codec.None, .Gzip, .Snappy, .Lz4, .Zstd] {
+            let out: Vec<u8> = []
+            for b in kafka.records.batches(data)? {
+                if b.control { continue }
+                let building = kafka.records.Building.new(kafka.records.Compression { codec }, 1 << 20, 1.0, b.base_offset)
+                for r in b.records()? { let _ = building.append(r.timestamp, r.key, r.value, r.headers)? }
+                out.append_move(move kafka.records.Building.close(move building, b.origin, b.stamp, b.leader_epoch).bytes)
+            }
+            if out.len() > 0 { std.sys.Stdio.write_out("${parts[0]}/${codec.name()} ${std.enc.hex_str(out)}\n")? }
+        }
+    }
+}

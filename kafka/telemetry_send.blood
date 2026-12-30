@@ -1,0 +1,53 @@
+/// Carries the telemetry over the connections of its client, between the client's own requests.
+namespace kafka.telemetry
+
+/// Sends what is due. Answers how long the telemetry has nothing to do. Call it before each turn of the network.
+pub fn Telemetry.step<T: std.Storable>(mut t: Telemetry, mut metrics: kafka.metrics.Metrics, mut cluster: kafka.cluster.Cluster<T>, now: i64, wall_ms: i64) -> i64 {
+    let wait = t.wait_ms(now, cluster.request_timeout_ms())
+    if wait > 0 { return wait }
+    // A question about the cluster goes first.
+    if cluster.is_due(now) { return i64.MAX }
+    if t.broker is .Some(old) && !cluster.metadata.nodes.contains(old) { t.broker = .None }
+    if t.broker.is_none() { t.broker = cluster.least_loaded(now).node }
+    let .Some(node) = t.broker.clone() else { return cluster.reconnect_ms() }
+    if !cluster.is_ready(node.id, now) {
+        t.broker = .None
+        if !cluster.metadata.nodes.any({ n => cluster.phase(n.id) == .Some(.Connecting) }) { let _ = cluster.ready(node, now) }
+        return if cluster.metadata.nodes.any({ n => cluster.phase(n.id) == .Some(.Connecting) }) { cluster.reconnect_ms() } else { i64.MAX }
+    }
+    let .Some(ask) = t.ask(mut metrics, now, wall_ms) else { return i64.MAX }
+    try {
+        match ask {
+            .Subscription { request } => cluster.send_own(node.id, request, "GET_TELEMETRY_SUBSCRIPTIONS", now)?
+            .Push { request } => cluster.send_own(node.id, request, "PUSH_TELEMETRY", now)?
+        }
+    } catch { _ => t.failed(false, now) }
+    cluster.request_timeout_ms()
+}
+
+/// Takes the answers to its requests. Answers whether there were any. Call it after each turn of the network.
+pub fn Telemetry.hear<T: std.Storable>(mut t: Telemetry, mut metrics: kafka.metrics.Metrics, mut cluster: kafka.cluster.Cluster<T>, now: i64) -> bool {
+    let done = cluster.take_own()
+    for one in done {
+        let .Answered { frame } = one.outcome else {
+            t.failed(true, now)
+            continue
+        }
+        try {
+            if one.api.key == kafka.messages.PushTelemetryRequest.API.key {
+                let answer = kafka.net.decode<kafka.messages.PushTelemetryResponse>(frame.clone(), one.api, one.version, one.correlation)?
+                t.pushed(answer.error_code, now)
+            } else {
+                let answer = kafka.net.decode<kafka.messages.GetTelemetrySubscriptionsResponse>(frame.clone(), one.api, one.version, one.correlation)?
+                t.subscribed(mut metrics, answer, now, cluster.fraction())
+            }
+        } catch { _ => {
+            cluster.close(one.conn, now)
+            t.failed(true, now)
+        } }
+    }
+    done.len() > 0
+}
+
+/// The id that a broker gave this client. `None` until it has.
+pub fn Telemetry.client_instance_id(t: Telemetry) -> Option<kafka.wire.Uuid> { if t.subscription is .Some(s) { .Some(s.client_instance_id) } else { .None } }

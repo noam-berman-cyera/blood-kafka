@@ -1,0 +1,47 @@
+/// Writes three records and reads them back: example <broker, like localhost:9092> <topic>.
+namespace example
+
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: example <broker> <topic>")
+        return 2
+    }
+    write(args[0], args[1]) catch { e => return failed(e) }
+    read(args[0], args[1]) catch { e => return failed(e) }
+    0
+}
+
+fn failed(e: kafka.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${e.kind.name()}: ${e.message}")
+    1
+}
+
+fn write(broker: str, topic: str) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+        for i in 0..3 {
+            let sent = kafka.Producer.send(kafka.record(topic, "key$i", "value$i")?)?
+            let _ = sent.get()?
+        }
+    }
+}
+
+fn read(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("group.id", "example"), ("auto.offset.reset", "earliest"), ("group.protocol", "consumer")]
+    provide {
+        kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?)
+        kafka.Consumer.Live(settings)
+        kafka.consumer.Listener.None
+        kafka.consumer.Commits.None
+        kafka.consumer.Interceptors.None
+    } {
+        kafka.Consumer.subscribe([topic.clone()])?
+        let got: u64 = 0
+        while got < 3 {
+            for r in kafka.Consumer.poll<str, str>(1000)?.records {
+                std.sys.Stdio.write_out("${r.partition} ${r.offset} ${r.key} ${r.value}\n") catch { _ => return }
+                got += 1
+            }
+        }
+    }
+}

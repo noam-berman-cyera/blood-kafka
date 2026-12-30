@@ -1,0 +1,157 @@
+/// What the calls of `kafka.Consumer` do on the user's thread: callbacks, interceptors and decoding.
+namespace kafka.consumer
+
+/// Hears of the partitions that a group gives and takes, during the calls that Java runs its callbacks in.
+/// Inside, `kafka.Consumer` may seek, pause, commit and the like. A failure ends the call that is running.
+pub service Listener default Listener.None {
+    fn is_there() -> bool { true }
+    fn assigned(_partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } {}
+    fn revoked(_partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } {}
+    /// The partitions may have another owner already. Java's default for this is what `revoked` does.
+    fn lost(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { Listener.revoked(partitions)? }
+}
+
+pub layer Listener.None: Listener { fn is_there() -> bool { false } }
+
+/// Hears of the end of each `commit_async`, in order, during a later `poll`, `commit_sync` or `close`.
+pub service Commits default Commits.None {
+    fn ended(_id: u64, _offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], _error: Option<kafka.Error>) fails { kafka.Error } {}
+}
+
+pub layer Commits.None: Commits {}
+
+/// Sees records before the caller does, and offsets after they were committed. Several of them are layers around each other.
+pub service Interceptors default Interceptors.None {
+    fn is_there() -> bool { true }
+    /// The bytes of the records of one poll. What it returns is what the caller gets.
+    fn consume(move records: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>) -> Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> { records }
+    fn commit(_offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)]) {}
+}
+
+pub layer Interceptors.None: Interceptors { fn is_there() -> bool { false } }
+
+/// The records of one poll, partition by partition.
+pub struct Records<K, V> {
+    pub records: Vec<ConsumerRecord<K, V>>
+    /// Where each partition goes on: what to commit when all of these records are done.
+    pub next: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>
+}
+
+/// Gives a call to the consumer and runs what it wants to have run until it is answered.
+pub fn run(move ask: Ask) -> Answer needs { kafka.Consumer, Listener, Commits, Interceptors } fails { kafka.Error } {
+    let answer = kafka.Consumer.ask(move ask)?
+    while true {
+        let ended = if answer is .Callback { what } { try { tell(what)? } } else { break }
+        answer = kafka.Consumer.ask(.Returned { error: if ended is .Err(e) { .Some(e.clone()) } else { .None } })?
+    }
+    answer
+}
+
+priv fn tell(what: Callback) needs { Listener, Commits, Interceptors } fails { kafka.Error } {
+    match what {
+        .Assigned { partitions } => Listener.assigned(partitions)?
+        .Revoked { partitions } => Listener.revoked(partitions)?
+        .Lost { partitions } => Listener.lost(partitions)?
+        .Committed { id, offsets, error } => tell_commit(id, offsets, error)?
+    }
+}
+
+priv fn tell_commit(id: Option<u64>, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], error: Option<kafka.Error>) needs { Commits, Interceptors } fails { kafka.Error } {
+    if error.is_none() { Interceptors.commit(offsets) }
+    if id is .Some(n) { Commits.ended(n, offsets, error)? }
+}
+
+/// The same as `run` for a call that never changes the assignment, so that a `Listener` can use it.
+pub fn commit(move ask: Ask) needs { kafka.Consumer, Commits, Interceptors } fails { kafka.Error } {
+    let answer = kafka.Consumer.ask(move ask)?
+    while true {
+        let ended = if answer is .Callback { what } && what is .Committed { id, offsets, error } { try { tell_commit(id, offsets, error)? } } else { break }
+        answer = kafka.Consumer.ask(.Returned { error: if ended is .Err(e) { .Some(e.clone()) } else { .None } })?
+    }
+}
+
+pub fn wait_of(wait_ms: Option<i64>) -> i64 needs { kafka.Consumer } fails { kafka.Error } {
+    let .Some(ms) = wait_ms else { return kafka.Consumer.options().default_api_timeout_ms }
+    if ms < 0 { fail problem(.IllegalArgument, "Timeout must not be negative") }
+    ms
+}
+
+pub fn search(wanted: [(kafka.cluster.TopicPartition, i64)], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> needs { kafka.Consumer } fails { kafka.Error } {
+    match move kafka.Consumer.ask(.Search { wanted: wanted.to_vec(), wait_ms: wait_of(wait_ms)? })? { .Found { offsets } => offsets, _ => [] }
+}
+
+/// Reads keys and values. When a record cannot be read, it and what comes after it go back, and only
+/// the first record of a poll makes it fail.
+pub fn decoded<K: kafka.Deserializer + std.Storable, V: kafka.Deserializer + std.Storable>(move got: Collected) -> Records<K, V>
+    needs { kafka.Consumer, Interceptors } fails { kafka.Error } {
+    let Collected { parts, .. } = move got
+    let out: Records<K, V> = Records { records: [], next: [] }
+    let raw: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> = []
+    let back: Vec<Taken> = []
+    let broken: Option<kafka.Error> = .None
+    let is_watched = Interceptors.is_there()
+    parts.reverse()
+    while parts.len() > 0 {
+        let part = parts.pop() catch { _ => break }
+        if broken is .Some(_) {
+            back.push(part)
+            continue
+        }
+        let Taken { tp, records, start, next } = move part
+        let i: u64 = 0
+        while i < records.len() && broken is .None {
+            let one = try { decode<K, V>(tp, records[i])? }
+            match move one {
+                .Ok(record) => {
+                    out.records.push(move record)
+                    if is_watched { raw.push(records[i].clone()) }
+                    i += 1
+                }
+                .Err(e) => broken = .Some(e)
+            }
+        }
+        if i == records.len() {
+            out.next.push((tp, next))
+            continue
+        }
+        let resume = if i == 0 { start } else { OffsetAndMetadata { offset: records[i - 1].offset + 1, epoch: records[i - 1].leader_epoch } }
+        if i > 0 { out.next.push((tp.clone(), resume.clone())) }
+        back.push(Taken { tp, records: records[i..records.len()].to_vec(), start: resume, next })
+    }
+    if back.len() > 0 { let _ = kafka.Consumer.ask(.PutBack { parts: back })? }
+    if broken is .Some(e) && out.records.len() == 0 { fail e.clone() }
+    if is_watched && out.records.len() > 0 {
+        out.records = []
+        for r in Interceptors.consume(move raw) { out.records.push(decode<K, V>(kafka.cluster.TopicPartition { topic: r.topic.clone(), partition: r.partition }, r)?) }
+    }
+    out
+}
+
+priv fn decode<K: kafka.Deserializer, V: kafka.Deserializer>(tp: kafka.cluster.TopicPartition, r: ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>) -> ConsumerRecord<K, V> fails { kafka.Error } {
+    ConsumerRecord {
+        topic: r.topic.clone(), partition: r.partition, offset: r.offset, timestamp: r.timestamp, stamp: r.stamp, key_size: r.key_size, value_size: r.value_size
+        key: part<K>(tp, r.offset, "KEY", r.key)?, value: part<V>(tp, r.offset, "VALUE", r.value)?
+        headers: r.headers.clone(), leader_epoch: r.leader_epoch
+    }
+}
+
+priv fn part<T: kafka.Deserializer>(tp: kafka.cluster.TopicPartition, offset: i64, which: str, bytes: Option<Vec<u8>>) -> T fails { kafka.Error } {
+    kafka.read<T>(if bytes is .Some(b) { .Some(b[0..b.len()]) } else { .None }) catch { e => fail kafka.Error {
+        kind: .RecordDeserialization
+        message: "Error deserializing $which for partition $tp at offset $offset. If needed, please seek past the record to continue consumption."
+        cause: "$e"
+    } }
+}
+
+pub fn memory_settings(given: Vec<(str, str)>) -> kafka.config.Settings fails { kafka.Error } {
+    let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
+    for one in given { all.push(one.clone()) }
+    kafka.config.Settings.consumer(all)?
+}
+
+/// The assignors that `partition.assignment.strategy` names, or Kafka's default ones.
+pub fn strategies(settings: Vec<(str, str)>) -> Vec<kafka.assign.Strategy> fails { kafka.Error } {
+    let given: Vec<(str, str)> = [("bootstrap.servers", "localhost:9092")]
+    for one in settings { if one.0 == "partition.assignment.strategy" { given.push(one.clone()) } }
+    kafka.assign.strategies(kafka.config.Settings.consumer(given)?.list("partition.assignment.strategy"))?
+}

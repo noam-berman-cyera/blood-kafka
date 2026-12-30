@@ -1,0 +1,584 @@
+/// The `consumer` group protocol, where the broker shares the partitions out and one heartbeat
+/// carries everything. The rules are derived from Apache Kafka 4.4.0 (Apache License 2.0),
+/// `AbstractMembershipManager`, `ConsumerMembershipManager` and `ConsumerHeartbeatRequestManager`.
+namespace kafka.consumer
+
+@derive(Copy, Eq, Show)
+priv enum ModernStage { Unsubscribed, Joining, Reconciling, Acknowledging, Stable, Fenced, PrepareLeaving, Leaving, Fatal, Stale }
+
+/// Partitions by topic id. `epoch` counts the changes, so that a return to the same partitions is
+/// told to the broker too; -1 stands for no assignment.
+@derive(Eq)
+priv struct Local { epoch: i64 = -1, partitions: Vec<(kafka.wire.Uuid, Vec<i32>)> = [] }
+
+/// A change of the assignment that is on its way.
+priv struct Plan {
+    to: Local
+    all: Vec<kafka.cluster.TopicPartition>
+    revoked: Vec<kafka.cluster.TopicPartition>
+    added: Vec<kafka.cluster.TopicPartition>
+    /// The commit that goes first.
+    commit: Option<u64> = .None
+}
+
+/// What goes on after a callback.
+@derive(Copy, Eq)
+priv enum Then { Revoked, Assigned, Fenced, Fatal, Stale, Leaving }
+
+/// What the user's thread has to do or to hear at its next poll.
+priv enum Event {
+    Error { error: kafka.Error }
+    Removed { is_lost: bool, partitions: Vec<kafka.cluster.TopicPartition>, then: Then }
+    Assigned { all: Vec<kafka.cluster.TopicPartition>, added: Vec<kafka.cluster.TopicPartition> }
+}
+
+/// What the broker was told last. Only what changed is sent again.
+priv struct Sent {
+    timeout_ms: i32 = -1
+    topics: Option<Vec<str>> = .None
+    pattern: Option<str> = .None
+    assignor: Option<str> = .None
+    assignment: Option<Local> = .None
+}
+
+pub struct Modern {
+    pub member: str
+    pub epoch: i32 = 0
+    /// The epoch and member id that `groupMetadata` shows.
+    priv shown: Option<i32> = .None
+    priv stage: ModernStage = .Unsubscribed
+    priv target: Local = Local {}
+    priv current: Local = Local {}
+    priv names: Vec<(kafka.wire.Uuid, str)> = []
+    /// The user subscribed since the last poll.
+    priv is_updated: bool = false
+    priv has_listener: bool = false
+    priv plan: Option<Plan> = .None
+    /// The member joined again while a change of the assignment was on its way.
+    priv has_rejoined: bool = false
+    priv is_expired: bool = false
+    priv is_leaving: bool = false
+    priv how: Membership = .Default
+    /// Whether a member that stopped polling has given its partitions up, and polls again.
+    priv is_released: bool = false
+    priv wants_back: bool = false
+    priv events: Vec<Event> = []
+    priv then: Option<Then> = .None
+    priv sent: Sent = Sent {}
+    priv interval: i64 = 0
+    priv beat_at: i64 = 0
+    priv retry_at: i64 = 0
+    priv failures: i64 = 0
+    priv is_beating: bool = false
+    priv poll_until: i64 = i64.MAX
+    priv match_at: i64 = 0
+    /// The consumer closes: the coordinator is not looked up any more.
+    priv is_closing: bool = false
+}
+
+priv const NOT_SUPPORTED: str = "The cluster does not support the new CONSUMER group protocol. Set group.protocol=classic on the consumer configs to revert to the CLASSIC protocol until the cluster is upgraded."
+
+pub fn Modern.is_member(m: Modern) -> bool { !m.is_closing && m.stage != .Unsubscribed && m.stage != .Fatal || m.stage == .Leaving }
+
+pub fn Modern.is_out(m: Modern) -> bool { m.stage == .Unsubscribed || m.stage == .Fenced || m.stage == .Fatal || m.stage == .Stale }
+
+pub fn Modern.set_epoch(mut m: Modern, epoch: i32) {
+    m.epoch = epoch
+    if epoch > 0 { m.shown = .Some(epoch) }
+}
+
+pub fn Core.modern_metadata(k: Core) -> GroupMetadata {
+    let shown = k.modern.shown
+    GroupMetadata { group_id: k.group_name(), generation: shown ?? -1, member_id: if shown.is_some() { k.modern.member.clone() } else { "" }, instance_id: k.options.group_instance_id.clone() }
+}
+
+pub fn Core.modern_generation(k: Core) -> Generation { Generation { id: if k.modern.epoch > 0 { k.modern.epoch } else { -1 }, member: k.modern.member.clone() } }
+
+/// Whether a request that failed for an old epoch may go again with the present one.
+pub fn Core.modern_may_retry(k: Core, e: kafka.Error, _epoch: i32) -> bool { k.is_modern() && e.kind == .StaleMemberEpoch && k.modern.epoch > 0 }
+
+pub fn Core.modern_commit_error(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, code: i16, now: i64) -> kafka.Error {
+    match code {
+        GROUP_DENIED => group_denied(k.group_name())
+        15 | 16 | 7 => {
+            k.lose_coordinator(mut c, true, now)
+            broker_error(code)
+        }
+        12 | 28 | 14 | 3 | 100 | 113 => broker_error(code)
+        25 => problem(.CommitFailed, "OffsetCommit failed with unknown member ID. ${error_text(25)}")
+        _ => problem(.Kafka, "Unexpected error in commit: ${error_text(code)}")
+    }
+}
+
+/// The steps that begin or end a rebalance. The others need no more than the new stage.
+priv fn Core.enter_modern(mut k: Core, stage: ModernStage, now: i64) {
+    let was = k.modern.stage
+    if was == .Reconciling && (stage == .Stable || stage == .Acknowledging) { k.diary.end_rebalance(now) }
+    if was != .Reconciling && stage == .Reconciling { k.diary.begin_rebalance(now) }
+    k.modern.stage = stage
+}
+
+pub fn Core.modern_subscribed(mut k: Core, has_listener: bool) {
+    k.modern.is_updated = true
+    k.modern.has_listener = has_listener
+}
+
+pub fn Core.join_modern(mut k: Core) {
+    if k.modern.stage == .Fatal { return }
+    if k.modern.plan is .Some(_) { k.modern.has_rejoined = true }
+    k.modern.set_epoch(0)
+    k.modern.stage = .Joining
+    k.forget_target()
+}
+
+pub fn Core.forget_target(mut k: Core) {
+    k.modern.target = Local {}
+    k.modern.names = []
+}
+
+pub fn Core.clear_assignment(mut k: Core) {
+    if k.positions.is_auto() { k.positions.assign_from_group([]) }
+    k.modern.current = Local {}
+    k.forget_target()
+}
+
+/// Gives the partitions up without a word to the group: it threw this member out.
+pub fn Core.lose_all(mut k: Core, then: Then) {
+    let had = in_order(k.positions.assigned())
+    k.positions.mark_revoked(had)
+    k.remove(true, had, then)
+}
+
+/// Tells the listener that partitions go, if there is one, and then goes on.
+pub fn Core.remove(mut k: Core, is_lost: bool, partitions: [kafka.cluster.TopicPartition], then: Then) {
+    if partitions.len() > 0 && k.modern.has_listener {
+        k.modern.events.push(.Removed { is_lost, partitions: partitions.to_vec(), then })
+        k.is_dirty = true
+    } else { k.after_callback(then, false, 0) }
+}
+
+pub fn Core.after_callback(mut k: Core, then: Then, has_failed: bool, now: i64) {
+    match then {
+        .Fenced => {
+            k.clear_assignment()
+            if k.modern.stage == .Fenced { k.join_modern() }
+        }
+        .Fatal => k.clear_assignment()
+        .Stale => {
+            k.clear_assignment()
+            k.modern.is_released = true
+            if k.modern.wants_back { k.join_modern() }
+        }
+        .Leaving => k.clear_and_leave()
+        .Revoked => {
+            if has_failed || k.is_plan_void() { k.end_plan() } else if k.modern.plan is .Some(plan) {
+                k.modern.events.push(.Assigned { all: plan.all.clone(), added: plan.added.clone() })
+                k.is_dirty = true
+            }
+        }
+        .Assigned => {
+            let .Some(plan) = k.modern.plan.clone() else { return }
+            if !has_failed {
+                k.positions.await_callback(plan.all, false)
+                if !k.is_plan_void() {
+                    k.modern.current = plan.to
+                    k.group.auto_at = now + k.options.auto_commit_interval_ms.to_i64()
+                    k.enter_modern(.Acknowledging, now)
+                }
+            }
+            k.end_plan()
+        }
+    }
+}
+
+pub fn Core.is_plan_void(k: Core) -> bool { k.modern.stage != .Reconciling || k.modern.has_rejoined }
+
+pub fn Core.end_plan(mut k: Core) {
+    k.modern.plan = .None
+    k.modern.has_rejoined = false
+}
+
+/// Brings the partitions of this member nearer to what the broker wants. Without `may_commit` only
+/// what needs no commit is done: the user may still be busy with records of the last poll.
+pub fn Core.reconcile(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, may_commit: bool, now: i64) {
+    if k.modern.stage != .Reconciling || k.modern.plan is .Some(_) || k.modern.current == k.modern.target { return }
+    let to = Local { epoch: k.modern.target.epoch }
+    let all: Vec<kafka.cluster.TopicPartition> = []
+    let has_unknown = false
+    for (id, numbers) in k.modern.target.partitions {
+        let known: Option<str> = k.name_of(c, id)
+        if known is .None { known = if k.modern.names.find_index({ n => n.0 == id }) is .Some(i) { .Some(k.modern.names[i].1.clone()) } else { .None } }
+        let .Some(name) = known else {
+            has_unknown = true
+            continue
+        }
+        if !k.modern.names.any({ n => n.0 == id }) { k.modern.names.push((id, name.clone())) }
+        to.partitions.push((id, numbers.clone()))
+        for n in numbers { all.push(kafka.cluster.TopicPartition { topic: name.clone(), partition: n }) }
+    }
+    if has_unknown { c.metadata.want(true) }
+    if k.modern.current.epoch != -1 && k.modern.current.partitions == to.partitions {
+        if k.modern.current.epoch != to.epoch {
+            k.modern.current = to
+            k.enter_modern(.Acknowledging, now)
+        }
+        return
+    }
+    let owned = k.positions.assigned()
+    let revoked = in_order(owned.filter({ tp => !all.contains(tp) }))
+    let added = in_order(all.filter({ tp => !owned.contains(tp) }))
+    if !may_commit && (k.options.auto_commit || revoked.len() > 0) { return }
+    k.modern.has_rejoined = false
+    k.positions.mark_revoked(revoked)
+    let commit: Option<u64> = if k.options.auto_commit { .Some(k.commit(mut c, .Prepare, k.positions.consumed(), plus(now, k.options.max_poll_interval_ms.to_i64()), now)) } else { .None }
+    k.modern.plan = .Some(Plan { to, all, revoked, added, commit })
+    k.committed_before_plan()
+}
+
+/// Goes on with a change of the assignment when its commit has ended, well or not.
+pub fn Core.committed_before_plan(mut k: Core) {
+    let .Some(plan) = k.modern.plan.clone() else { return }
+    if plan.commit is .Some(id) {
+        if id == 0 { return }
+        if k.find_commit(id) is .Some(i) && !k.group.commits[i].is_done { return }
+        k.drop_commit(id)
+    }
+    // From here on the plan waits for the user's callbacks.
+    k.modern.plan = .Some(Plan { commit: .Some(0), ..plan.clone() })
+    if k.is_plan_void() {
+        k.end_plan()
+        return
+    }
+    let had = k.positions.assigned()
+    k.remove(false, plan.revoked.filter({ tp => had.contains(tp) }), .Revoked)
+}
+
+/// Leaves the group, after the listener's callback if it has to hear of it. Whether there was a group to leave.
+pub fn Core.leave_modern(mut k: Core, runs_callbacks: bool) {
+    if k.modern.is_out() {
+        if k.modern.stage == .Fenced {
+            k.clear_assignment()
+            k.modern.stage = .Unsubscribed
+        }
+        k.positions.unsubscribe()
+        return
+    }
+    if k.modern.stage == .PrepareLeaving || k.modern.stage == .Leaving { return }
+    k.modern.stage = .PrepareLeaving
+    k.modern.is_leaving = true
+    if !runs_callbacks {
+        k.clear_and_leave()
+        return
+    }
+    let had = in_order(k.positions.assigned())
+    if k.modern.epoch > 0 { k.positions.mark_revoked(had) }
+    k.remove(k.modern.epoch <= 0, had, .Leaving)
+}
+
+pub fn Core.clear_and_leave(mut k: Core) {
+    k.positions.unsubscribe()
+    k.clear_assignment()
+    k.start_leaving()
+}
+
+pub fn Core.start_leaving(mut k: Core) {
+    if k.modern.stage == .Fatal || k.modern.stage == .Unsubscribed { return }
+    k.modern.set_epoch(if k.modern.how != .Leave && k.options.group_instance_id.is_some() { -2 } else { -1 })
+    k.modern.current = Local {}
+    k.modern.stage = .Leaving
+}
+
+pub fn Core.fatal(mut k: Core, error: kafka.Error) {
+    k.modern.events.push(.Error { error: error.clone() })
+    let was = k.modern.stage
+    k.modern.stage = .Fatal
+    if was == .Unsubscribed || was == .Leaving || was == .PrepareLeaving {
+        k.modern.is_leaving = false
+        return
+    }
+    k.lose_all(.Fatal)
+}
+
+pub fn Core.fenced_out(mut k: Core) {
+    match k.modern.stage {
+        .PrepareLeaving | .Leaving => {
+            k.modern.set_epoch(-1)
+            k.modern.current = Local {}
+            k.modern.stage = .Unsubscribed
+            k.modern.is_leaving = false
+        }
+        .Unsubscribed => {}
+        _ => {
+            k.modern.stage = .Fenced
+            k.modern.set_epoch(0)
+            k.lose_all(.Fenced)
+        }
+    }
+}
+
+/// The new group's part of a poll.
+pub fn Core.modern_turn(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: i64) -> Turn fails { kafka.Error } {
+    if k.jobs[i].told == .Rebalance { k.told_modern(i, now) }
+    k.reconcile(mut c, true, now)
+    k.auto_commit(mut c, now)
+    // Java looks for new topics once per round of its poll, so a member usually joins before it knows what its pattern matches.
+    if c.metadata.version > k.classic.snapshot_version && (k.jobs[i].steps == 0 || now >= k.modern.match_at) {
+        k.classic.snapshot_version = c.metadata.version
+        let before = k.positions.topics.clone()
+        k.match_pattern(mut c)
+        if before != k.positions.topics { k.modern.is_updated = true }
+    }
+    if k.jobs[i].steps == 0 || now >= k.modern.match_at { k.modern.match_at = now + k.options.retry_backoff_ms }
+    if k.modern.is_updated {
+        k.modern.is_updated = false
+        if k.modern.stage == .Unsubscribed && k.positions.is_auto() { k.join_modern() }
+    }
+    if now >= k.modern.poll_until {
+        k.modern.is_expired = false
+        if k.modern.stage == .Stale { if k.modern.is_released { k.join_modern() } else { k.modern.wants_back = true } }
+    }
+    k.modern.poll_until = plus(now, k.options.max_poll_interval_ms.to_i64())
+    if k.next_event(i, false, now) is .Some(what) { return .Call { what: what.clone() } }
+    if std.mem.replace(mut k.jobs[i].first_error, .None) is .Some(e) { fail e }
+    .Go
+}
+
+/// A callback of the user ended.
+pub fn Core.told_modern(mut k: Core, i: u64, now: i64) {
+    k.jobs[i].told = .Nothing
+    let .Some(ended) = std.mem.replace(mut k.jobs[i].returned, .None) else { return }
+    if ended is .Some(e) && k.jobs[i].first_error.is_none() { k.jobs[i].first_error = .Some(if e.kind.is_a(.Kafka) { e.clone() } else { callback_failed(e) }) }
+    if std.mem.replace(mut k.modern.then, .None) is .Some(then) { k.after_callback(then, ended.is_some(), now) }
+}
+
+/// The next thing that the user has to hear. Errors on the way are kept for the end.
+pub fn Core.next_event(mut k: Core, i: u64, skips_assigned: bool, now: i64) -> Option<Callback> {
+    while k.modern.events.len() > 0 {
+        let event = k.modern.events.remove(0) catch { _ => return .None }
+        k.diary.read_event(now)
+        match move event {
+            .Error { error } => {
+                let is_ignored = skips_assigned && (error.kind == .GroupAuthorization || error.kind == .TopicAuthorization)
+                if k.jobs[i].first_error.is_none() && !is_ignored { k.jobs[i].first_error = .Some(error) }
+            }
+            .Removed { is_lost, partitions, then } => {
+                k.modern.then = .Some(then)
+                return .Some(if is_lost { .Lost { partitions } } else { .Revoked { partitions } })
+            }
+            .Assigned { all, added } => {
+                if skips_assigned {
+                    k.end_plan()
+                    continue
+                }
+                k.positions.assign_from_group(all)
+                k.positions.await_callback(added, true)
+                k.modern.then = .Some(.Assigned)
+                return .Some(.Assigned { partitions: added })
+            }
+        }
+    }
+    k.diary.end_events(now)
+    .None
+}
+
+pub fn Core.modern_unsubscribe(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: i64) -> Option<Answer> fails { kafka.Error } {
+    if k.jobs[i].stage == 0 {
+        k.jobs[i].stage = 1
+        k.fetcher.retain([])
+        if k.group.id.is_none() {
+            k.positions.unsubscribe()
+            return .Some(.Done)
+        }
+        k.jobs[i].deadline = plus(now, k.options.default_api_timeout_ms)
+        k.leave_modern(true)
+    }
+    if k.jobs[i].told == .Rebalance { k.told_modern(i, now) }
+    if k.next_event(i, true, now) is .Some(what) { return k.call(i, .Rebalance, what) }
+    if std.mem.replace(mut k.jobs[i].first_error, .None) is .Some(e) { fail e }
+    if k.modern.is_leaving && now < k.jobs[i].deadline { return .None }
+    k.modern.shown = .None
+    .Some(.Done)
+}
+
+/// What goes on without the user: heartbeats, and the parts of a rebalance that need no callback.
+pub fn Core.modern_step(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    if k.group.id.is_none() { return }
+    if k.modern.poll_until == i64.MAX { k.modern.poll_until = plus(now, k.options.max_poll_interval_ms.to_i64()) }
+    k.reconcile(mut c, false, now)
+    k.committed_before_plan()
+    let node = k.coordinator(c)
+    if node is .None || k.modern.is_out() {
+        if k.modern.stage == .Leaving && (node is .Some(_) || k.modern.is_closing || k.group.look_error.is_some()) {
+            k.modern.stage = .Unsubscribed
+            k.modern.is_leaving = false
+            k.is_dirty = true
+        }
+        if std.mem.replace(mut k.group.look_error, .None) is .Some(e) {
+            k.modern.events.push(.Error { error: e })
+            k.group.look_at = now + k.options.retry_backoff_ms
+            k.is_dirty = true
+        }
+        return
+    }
+    let .Some(to) = node else { return }
+    let is_staying = k.modern.how == .Remain && k.options.group_instance_id.is_none()
+    let is_going = !is_staying && (k.modern.stage == .PrepareLeaving || k.modern.stage == .Leaving)
+    if now >= k.modern.poll_until && !is_going {
+        k.modern.is_expired = true
+        k.start_leaving()
+        k.send_beat(to, true, now)
+        k.modern.sent = Sent {}
+        k.modern.is_beating = false
+        return
+    }
+    if k.modern.stage == .Leaving && is_staying {
+        k.modern.stage = .Unsubscribed
+        k.modern.is_leaving = false
+        k.is_dirty = true
+        return
+    }
+    let is_urgent = k.modern.stage == .Leaving || ((k.modern.stage == .Acknowledging || k.modern.stage == .Joining) && !k.modern.is_beating)
+    if !is_urgent && (k.modern.is_beating || now < k.modern.beat_at || now < k.modern.retry_at) { return }
+    k.send_beat(to, false, now)
+}
+
+/// When the membership needs attention again.
+pub fn Core.modern_due(k: Core, now: i64) -> i64 {
+    if k.modern.is_out() { return i64.MAX }
+    if k.modern.is_beating { return k.modern.poll_until }
+    std.num.min<i64>(k.modern.poll_until, std.num.max<i64>(k.modern.beat_at, k.modern.retry_at))
+}
+
+pub fn Core.send_beat(mut k: Core, node: kafka.cluster.Node, is_ignored: bool, now: i64) {
+    let is_joining = k.modern.stage == .Joining
+    let body = kafka.messages.ConsumerGroupHeartbeatRequest { group_id: k.group_name(), member_id: k.modern.member.clone(), member_epoch: k.modern.epoch, instance_id: k.options.group_instance_id.clone() }
+    if is_joining || k.modern.sent.timeout_ms != k.options.max_poll_interval_ms {
+        body.rebalance_timeout_ms = k.options.max_poll_interval_ms
+        k.modern.sent.timeout_ms = k.options.max_poll_interval_ms
+    }
+    let topics = k.positions.subscription()
+    if is_joining || k.modern.sent.topics != .Some(topics.clone()) {
+        body.subscribed_topic_names = .Some(topics.clone())
+        k.modern.sent.topics = .Some(topics)
+    }
+    let pattern: Option<str> = if k.positions.by is .BrokerPattern { pattern } { .Some(pattern.clone()) } else { .None }
+    if (is_joining && pattern.is_some()) || pattern != k.modern.sent.pattern {
+        body.subscribed_topic_regex = .Some(pattern.clone() ?? "")
+        k.modern.sent.pattern = pattern.clone()
+    }
+    if k.options.group_remote_assignor is .Some(assignor) && (is_joining || k.modern.sent.assignor != .Some(assignor.clone())) {
+        body.server_assignor = .Some(assignor.clone())
+        k.modern.sent.assignor = .Some(assignor.clone())
+    }
+    if is_joining || k.modern.sent.assignment != .Some(k.modern.current.clone()) {
+        body.topic_partitions = .Some(k.modern.current.partitions.map({ t => kafka.messages.ConsumerGroupHeartbeatRequest.TopicPartitions { topic_id: t.0, partitions: t.1.clone() } }))
+        k.modern.sent.assignment = .Some(k.modern.current.clone())
+    }
+    if is_joining && k.options.client_rack != "" { body.rack_id = .Some(k.options.client_rack.clone()) }
+    k.post.push(Outgoing { node: node.clone(), what: .GroupBeat { body }, tag: .GroupBeat { is_ignored }, since: now, timeout_ms: k.options.request_timeout_ms })
+    k.modern.is_beating = true
+    k.diary.beaten_at = .Some(now)
+    k.modern.beat_at = now + k.modern.interval
+    match k.modern.stage {
+        .Acknowledging => k.enter_modern(if k.modern.current == k.modern.target { .Stable } else { .Reconciling }, now)
+        .Leaving => {
+            if k.modern.is_expired {
+                k.modern.stage = .Stale
+                k.modern.is_released = false
+                k.modern.wants_back = false
+                k.lose_all(.Stale)
+            } else { k.modern.stage = .Unsubscribed }
+        }
+        _ => {}
+    }
+}
+
+pub fn Core.group_beat_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, is_ignored: bool, move outcome: Outcome, now: i64) {
+    if is_ignored { return }
+    k.modern.is_beating = false
+    let result = try { read<kafka.messages.ConsumerGroupHeartbeatResponse>(move outcome)? }
+    match move result {
+        .Err(e) => {
+            k.beat_failed(now)
+            if e.kind.is_retriable() {
+                if e.kind == .Disconnect { k.lose_coordinator(mut c, true, now) }
+            } else { k.fatal(if e.kind == .UnsupportedVersion { problem(.UnsupportedVersion, NOT_SUPPORTED) } else { e }) }
+            if !e.kind.is_retriable() && k.diary.rebalance_began.is_some() { k.diary.note(.RebalanceFailed) }
+            if k.modern.stage == .Unsubscribed { k.modern.is_leaving = false }
+        }
+        .Ok(answer) => {
+            if answer.error_code != 0 {
+                k.beat_failed(now)
+                k.beat_refused(mut c, answer.error_code, answer.error_message, now)
+                if k.diary.rebalance_began.is_some() { k.diary.note(.RebalanceFailed) }
+                if k.modern.stage == .Unsubscribed { k.modern.is_leaving = false }
+                return
+            }
+            if answer.heartbeat_interval_ms.to_i64() != k.modern.interval {
+                k.modern.interval = answer.heartbeat_interval_ms.to_i64()
+                k.modern.beat_at = now + k.modern.interval
+            }
+            k.modern.failures = 0
+            k.modern.retry_at = 0
+            if k.modern.stage == .Leaving { return }
+            if k.modern.stage == .Unsubscribed || answer.member_epoch < 0 {
+                if answer.member_epoch < 0 { k.modern.is_leaving = false }
+                return
+            }
+            if k.modern.is_out() { return }
+            k.modern.set_epoch(answer.member_epoch)
+            if answer.assignment is .Some(assignment) { k.take_target(assignment, now) }
+        }
+    }
+}
+
+pub fn Core.beat_failed(mut k: Core, now: i64) {
+    k.modern.sent = Sent {}
+    k.modern.beat_at = now
+    k.modern.retry_at = now + k.delay(k.modern.failures)
+    k.modern.failures += 1
+}
+
+pub fn Core.beat_refused(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, code: i16, message: Option<str>, now: i64) {
+    let told = kafka.error_with(code, .Some(message.clone() ?? "")) ?? problem(.Kafka, "")
+    match code {
+        15 | 16 => {
+            k.lose_coordinator(mut c, true, now)
+            k.modern.retry_at = 0
+            k.modern.failures = 0
+        }
+        14 => {}
+        GROUP_DENIED => k.fatal(group_denied(k.group_name()))
+        TOPIC_DENIED => k.modern.events.push(.Error { error: broker_error(TOPIC_DENIED) })
+        // Fenced epoch, unknown member.
+        110 | 25 => {
+            k.fenced_out()
+            k.modern.retry_at = 0
+            k.modern.failures = 0
+        }
+        128 => k.fatal(kafka.Error { message: "Invalid RE2J SubscriptionPattern provided in the call to subscribe. ${told.message}", ..told })
+        69 => if k.modern.stage != .Unsubscribed { k.fatal(told) }
+        35 => k.fatal(problem(.UnsupportedVersion, NOT_SUPPORTED))
+        _ => k.fatal(told)
+    }
+}
+
+/// Takes in what the broker wants this member to have.
+pub fn Core.take_target(mut k: Core, assignment: kafka.messages.ConsumerGroupHeartbeatResponse.Assignment, now: i64) {
+    match k.modern.stage {
+        .Reconciling | .Acknowledging | .Stable | .Joining => {}
+        _ => return
+    }
+    let wanted: Vec<(kafka.wire.Uuid, Vec<i32>)> = []
+    for t in assignment.topic_partitions {
+        let numbers = t.partitions.clone()
+        numbers.sort()
+        wanted.push((t.topic_id, numbers))
+    }
+    wanted.sort_by({ a, b => a.0.cmp(b.0) })
+    if k.modern.target.epoch == -1 || k.modern.target.partitions != wanted {
+        k.positions.topic_ids = wanted.map({ w => w.0 })
+        k.modern.target = Local { epoch: k.modern.target.epoch + 1, partitions: wanted }
+    }
+    if k.modern.current != k.modern.target { k.enter_modern(.Reconciling, now) } else if k.modern.stage == .Reconciling || k.modern.stage == .Joining { k.enter_modern(.Stable, now) }
+}

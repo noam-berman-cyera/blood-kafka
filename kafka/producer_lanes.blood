@@ -1,0 +1,577 @@
+/// Collects records into batches, one line of batches per partition, and decides which batches go
+/// to which broker. Nothing here waits, reads a clock or sends.
+namespace kafka.producer
+
+pub struct Options {
+    pub client_id: str = ""
+    pub acks: i16 = -1
+    pub batch_size: u64 = 16_384
+    pub linger_ms: i64 = 5
+    pub compression: kafka.records.Compression = kafka.records.Compression { codec: .None }
+    pub buffer_memory: u64 = 33_554_432
+    /// Memory is taken in pieces of this size as a batch grows, or for the whole batch at once.
+    pub memory_piece: Option<u64> = .None
+    pub max_block_ms: i64 = 60_000
+    pub max_request_size: u64 = 1_048_576
+    pub delivery_timeout_ms: i64 = 120_000
+    pub request_timeout_ms: i64 = 30_000
+    pub retries: i64 = 2_147_483_647
+    pub retry: kafka.Backoff = kafka.Backoff { first_ms: 100, most_ms: 1000 }
+    pub max_in_flight: u64 = 5
+    pub idempotence: bool = true
+    pub transactional_id: Option<str> = .None
+    pub transaction_timeout_ms: i32 = 60_000
+    pub two_phase_commit: bool = false
+    /// Spread records without a key by how busy each partition is.
+    pub adaptive: bool = true
+    pub availability_timeout_ms: i64 = 0
+    pub rack_aware: bool = false
+    pub rack: str = ""
+    pub ignore_keys: bool = false
+    pub metadata_max_idle_ms: i64 = 300_000
+}
+
+/// Who writes, as brokers know it. `id` is -1 until a broker has given one.
+@derive(Copy, Eq)
+pub struct Identity { pub id: i64 = -1, pub epoch: i16 = -1 }
+
+impl Show for Identity {
+    fn show(i: Identity, mut out: str) { out.push("ProducerIdAndEpoch(producerId=${i.id}, epoch=${i.epoch})") }
+}
+
+/// Where a record was written.
+@derive(Eq, Show)
+pub struct Written {
+    pub topic: str
+    pub partition: i32
+    /// -1 when the broker was not asked to answer.
+    pub offset: i64
+    pub timestamp: i64
+    pub key_size: i32
+    pub value_size: i32
+}
+
+/// The end of one record. `waiter` is what came with it.
+pub struct End<W> { pub waiter: W, pub result: Result<Written, kafka.Error> }
+
+@derive(Copy)
+struct Note { timestamp: i64, key_size: i32, value_size: i32 }
+
+struct Batch<W> {
+    id: u64
+    /// The id of the batch that this one was split from, or its own: who waits for the old one waits for this.
+    since: u64
+    created_at: i64
+    last_attempt: i64
+    last_append: i64
+    drained_at: i64
+    attempts: i64
+    is_retry: bool
+    leader_epoch: Option<i32>
+    attempts_at_new_leader: i64
+    building: Option<kafka.records.Building>
+    /// The finished batch, once `building` is gone.
+    bytes: Vec<u8>
+    takes_records: bool
+    size: u64
+    ratio: f32
+    count: i32
+    largest: u64
+    reserved: u64
+    is_split: bool
+    origin: kafka.records.Origin
+    was_reset: bool
+    notes: Vec<Note>
+    waiters: Vec<W>
+}
+
+/// The batches of one partition, and what the broker has confirmed of them.
+struct Lane<W> {
+    tp: kafka.cluster.TopicPartition
+    waiting: std.VecDeque<Batch<W>>
+    flying: Vec<Batch<W>>
+    is_muted: bool
+    identity: Identity
+    next_sequence: i32
+    acked: i32
+    acked_offset: i64
+    /// The sequence after a batch whose fate is unknown.
+    unresolved: Option<i32>
+    /// Whether the batches get new numbers with the next epoch.
+    must_renumber: bool
+}
+
+struct Topic {
+    lanes: Vec<u64>
+    /// Chooses a partition for the records without one.
+    choice: kafka.partition.Sticky
+    /// What is known of the partitions, as the choice needs it.
+    shape: kafka.partition.Topic
+    expires_at: i64
+}
+
+/// Which news a caller waits for.
+@derive(Copy, Eq)
+enum Wanted { Nothing, New, All }
+
+struct Latency { conn: i32, ready_at: i64, drained_at: i64 }
+
+pub struct Producer<W> {
+    pub options: Options
+    /// The last known state of the cluster.
+    pub known: kafka.cluster.Metadata
+    lanes: Vec<Lane<W>>
+    lane_of: std.Map<kafka.cluster.TopicPartition, u64>
+    topics: std.Map<str, Topic>
+    new_topics: Vec<str>
+    pub topics_changed: bool
+    wanted: Wanted
+    led_by: std.Map<i32, Vec<kafka.cluster.TopicPartition>>
+    drain_from: std.Map<i32, u64>
+    latencies: Vec<Latency>
+    ratios: std.Map<str, f32>
+    used: u64
+    /// Callers that wait for memory.
+    pub waiting_for_memory: u64
+    pub flushes: u64
+    pub is_closed: bool
+    next_id: u64
+    dice: kafka.Dice
+    ends: Vec<End<W>>
+    pub txn: Transactions
+    /// The transactional request that is on its way.
+    asked: Option<Pending>
+    /// The one that waits for its broker, and since when.
+    starting: Option<Starting>
+    not_before: i64
+    pub features: Features
+    facts: Vec<Fact>
+}
+
+pub fn Producer.new<W: std.Storable>(options: Options, seed: u64) -> Producer<W> {
+    Producer {
+        options: options.clone(), known: kafka.cluster.Metadata.new(options.retry, 0), lanes: [], lane_of: std.Map.new(), topics: std.Map.new(), new_topics: []
+        topics_changed: false, wanted: .Nothing, led_by: std.Map.new(), drain_from: std.Map.new(), latencies: [], ratios: std.Map.new(), used: 0, waiting_for_memory: 0
+        flushes: 0, is_closed: false, next_id: 0, dice: kafka.Dice.new(seed), ends: [], txn: Transactions.new(), asked: .None, starting: .None, not_before: 0, features: Features { epoch: -1, transaction_version: 0 }, facts: []
+    }
+}
+
+/// Records that have ended, in the order in which Java would call their callbacks.
+pub fn Producer.take_ends<W: std.Storable>(mut p: Producer<W>) -> Vec<End<W>> { std.mem.replace(mut p.ends, []) }
+
+fn Producer.take_facts<W: std.Storable>(mut p: Producer<W>) -> Vec<Fact> { std.mem.replace(mut p.facts, []) }
+
+pub fn Producer.available_memory<W: std.Storable>(p: Producer<W>) -> u64 { p.options.buffer_memory - std.num.min<u64>(p.used, p.options.buffer_memory) }
+
+pub fn Producer.has_incomplete<W: std.Storable>(p: Producer<W>) -> bool { p.lanes.any({ l => l.waiting.len() > 0 || l.flying.len() > 0 }) }
+
+pub fn Producer.has_waiting<W: std.Storable>(p: Producer<W>) -> bool { p.lanes.any({ l => l.waiting.len() > 0 }) }
+
+/// Whether a batch has not ended that was there when `next_batch` gave this number.
+pub fn Producer.has_before<W: std.Storable>(p: Producer<W>, limit: u64) -> bool {
+    for l in p.lanes {
+        if l.flying.any({ b => b.since < limit }) { return true }
+        for i in 0u64..l.waiting.len() { if l.waiting.get(i) is .Some(b) && b.since < limit { return true } }
+    }
+    false
+}
+
+pub fn Producer.next_batch<W: std.Storable>(p: Producer<W>) -> u64 { p.next_id }
+
+/// Asks for news of a topic that a caller waits for. Only the first question about a topic goes out at once: later
+/// ones wait like every other refresh, or a topic that is being created would be asked for without a pause.
+pub fn Producer.want_topic<W: std.Storable>(mut p: Producer<W>, topic: str, now: i64) {
+    let _ = p.use_topic(topic, now)
+    if !p.new_topics.contains(topic) { p.wanted = .All } else if p.wanted != .All { p.wanted = .New }
+}
+
+/// Takes what the network has learned about the cluster.
+pub fn Producer.learn<W: std.Storable>(mut p: Producer<W>, metadata: kafka.cluster.Metadata, now: i64) {
+    p.known = metadata.clone()
+    p.led_by = std.Map.new()
+    for (name, topic) in metadata.topics.entries() {
+        for one in topic.partitions {
+            if one.leader is .Some(leader) { p.led_by.push_entry(leader, kafka.cluster.TopicPartition { topic: name.clone(), partition: one.partition }) }
+        }
+    }
+    for name in p.topics.keys() {
+        let shape = p.shape(name)
+        let _ = p.topics.modify(name, { mut t => t.shape = shape.clone() })
+    }
+    let expired: Vec<str> = []
+    for (name, topic) in p.topics.entries() {
+        if topic.expires_at <= now && !p.new_topics.contains(name) && topic.lanes.all({ l => p.lanes[l].waiting.len() == 0 && p.lanes[l].flying.len() == 0 }) { expired.push(name.clone()) }
+    }
+    p.new_topics.retain({ name => !metadata.topics.contains(name) && metadata.error(name) == 0 })
+    for name in expired {
+        let _ = p.topics.remove(name)
+        p.topics_changed = true
+    }
+}
+
+fn Producer.shape<W: std.Storable>(p: Producer<W>, name: str) -> kafka.partition.Topic {
+    let partitions: Vec<kafka.partition.Partition> = []
+    if p.known.topic(name) is .Some(t) {
+        for one in t.partitions { partitions.push(kafka.partition.Partition { id: one.partition, leader: p.leader_of(one) }) }
+    }
+    kafka.partition.Topic { name: name.clone(), partitions }
+}
+
+fn Producer.leader_of<W: std.Storable>(p: Producer<W>, one: kafka.cluster.Partition) -> Option<kafka.partition.Node> {
+    let .Some(id) = one.leader else { return .None }
+    let .Some(node) = p.known.node(id) else { return .None }
+    .Some(kafka.partition.Node { id, rack: node.rack.clone() })
+}
+
+/// Notes that a topic is in use. Answers whether it is new.
+pub fn Producer.use_topic<W: std.Storable>(mut p: Producer<W>, topic: str, now: i64) -> bool {
+    let expires_at = now + p.options.metadata_max_idle_ms
+    if p.topics.modify(topic, { mut t => t.expires_at = expires_at }) { return false }
+    let rack: Option<str> = if p.options.rack_aware { .Some(p.options.rack.clone()) } else { .None }
+    let choice = kafka.partition.Sticky.new(std.num.max<u64>(p.options.batch_size, 1).to_i32(), rack) catch { _ => return false }
+    let lanes: Vec<u64> = []
+    for i in 0u64..p.lanes.len() { if p.lanes[i].tp.topic == topic { lanes.push(i) } }
+    let _ = p.topics.insert(topic.clone(), Topic { lanes, choice, shape: p.shape(topic), expires_at })
+    p.new_topics.push(topic.clone())
+    p.topics_changed = true
+    true
+}
+
+fn Producer.lane<W: std.Storable>(mut p: Producer<W>, topic: str, partition: i32) -> u64 {
+    let tp = kafka.cluster.TopicPartition { topic: topic.clone(), partition }
+    if p.lane_of.lookup(tp) is .Some(i) { return i }
+    let i = p.lanes.len()
+    p.lanes.push(Lane {
+        tp: tp.clone(), waiting: std.VecDeque.new(), flying: [], is_muted: false, identity: Identity {}, next_sequence: 0
+        acked: -1, acked_offset: -1, unresolved: .None, must_renumber: false
+    })
+    let _ = p.lane_of.insert(tp, i)
+    let _ = p.topics.modify(topic, { mut t => t.lanes.push(i) })
+    i
+}
+
+/// What became of a record that was handed in.
+pub enum Added<W> {
+    In {
+        partition: i32
+        /// Whether there is now something to send.
+        wake: bool
+    }
+    /// There is no memory for another batch. The record can be handed in again once some is free.
+    Full { waiter: W, size: u64 }
+}
+
+pub struct Entry {
+    pub topic: str
+    /// None lets the producer choose.
+    pub partition: Option<i32>
+    pub timestamp: i64
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<kafka.records.Header>
+}
+
+/// Adds a record to the last batch of its partition, or to a new one.
+pub fn Producer.add<W: std.Storable>(mut p: Producer<W>, entry: Entry, move waiter: W, now: i64) -> Added<W> fails { kafka.records.Error } {
+    let partition = entry.partition ?? p.sticky(entry.topic)
+    let i = p.lane(entry.topic, partition)
+    if entry.partition.is_none() && p.is_last_full(i) {
+        p.count_sticky(entry.topic, 0, true)
+        let next = p.sticky(entry.topic)
+        if next != partition { return p.add(entry, move waiter, now)? }
+    }
+    let note = Note { timestamp: entry.timestamp, key_size: size_of(entry.key), value_size: size_of(entry.value) }
+    let most = kafka.records.most_size(entry.key, entry.value, entry.headers)
+    let last = p.lanes[i].waiting.pop_back()
+    if move last is .Some(batch) {
+        let fits = batch.takes_records && (if batch.building is .Some(b) { b.has_room(entry.timestamp, entry.key, entry.value, entry.headers) } else { false })
+        if fits {
+            let before = batch.size
+            let more = p.piece_for(batch, most)
+            if more > 0 && p.used + more > p.options.buffer_memory {
+                p.lanes[i].waiting.push_back(move batch)
+                return .Full { waiter, size: most }
+            }
+            p.used += more
+            batch.reserved += more
+            put(mut batch, entry, note, most, move waiter, now)?
+            let grown = batch.size - before
+            p.lanes[i].waiting.push_back(move batch)
+            return p.added(entry, i, partition, grown, false)
+        }
+        batch.takes_records = false
+        p.lanes[i].waiting.push_back(move batch)
+    }
+    let room = std.num.max<u64>(p.options.batch_size, most)
+    let reserved = if p.options.memory_piece is .Some(piece) { std.num.max<u64>(piece, most) } else { room }
+    if p.used + reserved > p.options.buffer_memory { return .Full { waiter, size: reserved } }
+    let batch = p.batch(entry.topic, room, now, false)
+    put(mut batch, entry, note, most, move waiter, now)?
+    p.used += reserved
+    batch.reserved = reserved
+    let grown = batch.size
+    p.lanes[i].waiting.push_back(move batch)
+    p.added(entry, i, partition, grown, true)
+}
+
+fn size_of(data: Option<Vec<u8>>) -> i32 { if data is .Some(some) { some.len().to_i32() } else { -1 } }
+
+/// How much more memory a batch needs to take another record, when memory is taken in pieces.
+fn Producer.piece_for<W: std.Storable>(p: Producer<W>, batch: Batch<W>, most: u64) -> u64 {
+    let .Some(piece) = p.options.memory_piece else { return 0 }
+    let need = batch.size + most
+    if need <= batch.reserved { 0 } else { (need - batch.reserved + piece - 1) / piece * piece }
+}
+
+fn Producer.added<W: std.Storable>(mut p: Producer<W>, entry: Entry, i: u64, partition: i32, grown: u64, is_new: bool) -> Added<W> {
+    let is_full = p.is_last_full(i)
+    if entry.partition.is_none() { p.count_sticky(entry.topic, grown, is_full) }
+    .In { partition, wake: is_new || is_full || p.lanes[i].waiting.len() > 1 }
+}
+
+fn Producer.batch<W: std.Storable>(mut p: Producer<W>, topic: str, room: u64, now: i64, is_split: bool) -> Batch<W> {
+    let id = p.next_id
+    p.next_id += 1
+    let ratio = p.ratios.lookup_str(topic) ?? 1.0
+    Batch {
+        id, since: id, created_at: now, last_attempt: now, last_append: now, drained_at: 0, attempts: 0, is_retry: false, leader_epoch: .None, attempts_at_new_leader: 0
+        building: .Some(kafka.records.Building.new(p.options.compression, room, ratio, 0)), bytes: [], takes_records: true
+        size: kafka.records.OVERHEAD, ratio: 1.0, count: 0, largest: 0, reserved: 0, is_split
+        origin: kafka.records.Origin {}, was_reset: false, notes: [], waiters: []
+    }
+}
+
+fn put<W: std.Storable>(mut batch: Batch<W>, entry: Entry, note: Note, most: u64, move waiter: W, now: i64) fails { kafka.records.Error } {
+    write(mut batch, entry, note, most, now)?
+    batch.waiters.push(move waiter)
+}
+
+fn write<W: std.Storable>(mut batch: Batch<W>, entry: Entry, note: Note, most: u64, now: i64) fails { kafka.records.Error } {
+    let building = std.mem.replace(mut batch.building, .None)
+    if move building is .Some(b) {
+        let _ = b.append(entry.timestamp, entry.key, entry.value, entry.headers)?
+        batch.size = b.estimated_size()
+        batch.building = .Some(move b)
+    }
+    batch.count += 1
+    batch.largest = std.num.max<u64>(batch.largest, most)
+    batch.last_append = now
+    batch.notes.push(note)
+}
+
+fn is_full<W: std.Storable>(batch: Batch<W>) -> bool {
+    if batch.building is .Some(b) { !batch.takes_records || b.is_full() } else { true }
+}
+
+fn Producer.is_last_full<W: std.Storable>(p: Producer<W>, i: u64) -> bool {
+    if p.lanes[i].waiting.back() is .Some(batch) { is_full(batch) } else { true }
+}
+
+fn Producer.sticky<W: std.Storable>(mut p: Producer<W>, topic: str) -> i32 {
+    let out: i32 = 0
+    let drawn = (p.dice.next() & 0x7fff_ffff).to_i32()
+    let _ = p.topics.modify(topic, { mut t => if t.shape.partitions.len() > 0 { out = t.choice.current(t.shape, { => drawn }).partition } })
+    out
+}
+
+fn Producer.count_sticky<W: std.Storable>(mut p: Producer<W>, topic: str, grown: u64, may_switch: bool) {
+    let drawn = (p.dice.next() & 0x7fff_ffff).to_i32()
+    let _ = p.topics.modify(topic, { mut t => if t.shape.partitions.len() > 0 { t.choice.added(grown.to_i32(), may_switch, t.shape, { => drawn }) } })
+}
+
+/// Which brokers have something to send to, and how long until more is ready.
+pub struct Ready { pub nodes: Vec<i32>, pub wait_ms: i64, pub topics_without_leader: Vec<str> }
+
+pub fn Producer.ready<W: std.Storable>(mut p: Producer<W>, now: i64) -> Ready {
+    let out = Ready { nodes: [], wait_ms: i64.MAX, topics_without_leader: [] }
+    for name in p.topics.keys() { p.ready_topic(name, now, mut out) }
+    out
+}
+
+fn Producer.ready_topic<W: std.Storable>(mut p: Producer<W>, name: str, now: i64, mut out: Ready) {
+    let lanes: Vec<u64> = if p.topics.get_view_str(name) is .Some(t) { t.lanes.clone() } else { [] }
+    if lanes.len() == 0 { return }
+    let known = if p.known.topic(name) is .Some(t) { t.partitions.len() } else { 0 }
+    if p.options.adaptive && lanes.len() >= known { p.weigh(name, lanes) }
+    let is_exhausted = p.waiting_for_memory > 0
+    for i in lanes {
+        let tp = p.lanes[i].tp.clone()
+        let .Some(info) = p.known.partition(tp) else {
+            if p.lanes[i].waiting.len() > 0 && !out.topics_without_leader.contains(name) { out.topics_without_leader.push(name.clone()) }
+            continue
+        }
+        let leader: Option<kafka.cluster.Node> = if info.leader is .Some(id) { p.known.node(id) } else { .None }
+        let first = p.lanes[i].waiting.pop_front()
+        let .Some(batch) = move first else { continue }
+        see_leader(mut batch, info.epoch)
+        let waited = std.num.max<i64>(now - batch.last_attempt, 0)
+        let backs_off = p.backs_off(batch, waited)
+        let attempts = batch.attempts
+        let full = is_full(batch) || p.lanes[i].waiting.len() > 0
+        p.lanes[i].waiting.push_front(move batch)
+        let .Some(node) = leader else {
+            if !out.topics_without_leader.contains(name) { out.topics_without_leader.push(name.clone()) }
+            continue
+        }
+        if out.nodes.contains(node.id) || p.lanes[i].is_muted { continue }
+        let must_wait = if backs_off { p.options.retry.delay(std.num.max<i64>(attempts - 1, 0), p.dice.fraction()) } else { p.options.linger_ms }
+        let sendable = full || waited >= must_wait || is_exhausted || p.is_closed || p.flushes > 0 || p.is_completing()
+        if sendable && !backs_off { out.nodes.push(node.id) } else { out.wait_ms = std.num.min<i64>(out.wait_ms, std.num.max<i64>(must_wait - waited, 0)) }
+    }
+}
+
+/// Makes partitions with a long line, or with a leader that takes nothing, a less likely choice.
+fn Producer.weigh<W: std.Storable>(mut p: Producer<W>, name: str, lanes: [u64]) {
+    let queues: Vec<kafka.partition.Queue> = []
+    for i in lanes {
+        let leader = if p.known.partition(p.lanes[i].tp) is .Some(info) { p.leader_of(info) } else { Option<kafka.partition.Node>.None }
+        let silent = if leader is .Some(node) && p.latencies.find({ l => l.conn == node.id }) is .Some(l) { l.ready_at - l.drained_at } else { 0 }
+        queues.push(kafka.partition.Queue { partition: p.lanes[i].tp.partition, leader, batches: p.lanes[i].waiting.len().to_i32(), leader_silent_ms: silent })
+    }
+    queues.sort_by_key({ q => q.partition })
+    let limit = p.options.availability_timeout_ms
+    let _ = p.topics.modify(name, { mut t => t.choice.weigh(.Some(queues.clone()), limit) })
+}
+
+fn see_leader<W: std.Storable>(mut batch: Batch<W>, epoch: Option<i32>) {
+    if epoch is .Some(new) && (batch.leader_epoch ?? -1) < new {
+        batch.attempts_at_new_leader = batch.attempts
+        batch.leader_epoch = epoch
+    }
+}
+
+/// A retry waits, unless the partition has a new leader to try.
+fn Producer.backs_off<W: std.Storable>(mut p: Producer<W>, batch: Batch<W>, waited: i64) -> bool {
+    if batch.attempts == 0 || batch.attempts == batch.attempts_at_new_leader { return false }
+    waited < p.options.retry.delay(batch.attempts - 1, p.dice.fraction())
+}
+
+/// Notes whether a broker could take what is ready for it.
+pub fn Producer.saw_node<W: std.Storable>(mut p: Producer<W>, conn: i32, now: i64, can_take: bool) {
+    if p.options.availability_timeout_ms <= 0 { return }
+    let i = p.latencies.find_index({ l => l.conn == conn }) ?? p.latencies.len()
+    if i == p.latencies.len() { p.latencies.push(Latency { conn, ready_at: now, drained_at: now }) }
+    p.latencies[i].ready_at = now
+    if can_take { p.latencies[i].drained_at = now }
+}
+
+/// One batch on its way to a broker.
+pub struct Sent { pub lane: u64, pub id: u64, pub tp: kafka.cluster.TopicPartition, pub bytes: Vec<u8>, pub fact: BatchFact }
+
+/// Takes the first batch of each partition that this broker leads, as many as fit into one
+/// request. It starts where it stopped the last time, so that no partition starves.
+pub fn Producer.drain<W: std.Storable>(mut p: Producer<W>, conn: i32, now: i64) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    let parts: Vec<kafka.cluster.TopicPartition> = p.led_by.lookup(conn) ?? []
+    if parts.len() == 0 { return out }
+    let start = (p.drain_from.lookup(conn) ?? 0) % parts.len()
+    let size = 0u64
+    for step in 0u64..parts.len() {
+        let at = (start + step) % parts.len()
+        let _ = p.drain_from.insert(conn, at)
+        let .Some(i) = p.lane_of.lookup(parts[at]) else { continue }
+        if p.lanes[i].is_muted { continue }
+        let first = p.lanes[i].waiting.pop_front()
+        let .Some(batch) = move first else { continue }
+        see_leader(mut batch, if p.known.partition(parts[at]) is .Some(info) { info.epoch } else { .None })
+        if p.backs_off(batch, std.num.max<i64>(now - batch.last_attempt, 0)) {
+            p.lanes[i].waiting.push_front(move batch)
+            continue
+        }
+        if (size + batch.size > p.options.max_request_size && out.len() > 0) || p.must_hold(i, batch) {
+            p.lanes[i].waiting.push_front(move batch)
+            break
+        }
+        p.number(i, mut batch)
+        p.finish(mut batch, p.lanes[i].tp.topic)
+        batch.drained_at = std.num.max<i64>(batch.drained_at, now)
+        size += batch.bytes.len()
+        out.push(Sent { lane: i, id: batch.id, tp: p.lanes[i].tp.clone(), bytes: batch.bytes.clone(), fact: BatchFact {
+            topic: p.lanes[i].tp.topic.clone(), records: batch.count, bytes: batch.size, ratio: batch.ratio, queued_ms: batch.drained_at - batch.created_at
+            largest: batch.largest
+        } })
+        // One request at a time per partition keeps the order when there are no sequence numbers.
+        if p.options.max_in_flight == 1 { p.lanes[i].is_muted = true }
+        p.lanes[i].flying.push(move batch)
+    }
+    out
+}
+
+/// Turns the records into the bytes that are sent.
+fn Producer.finish<W: std.Storable>(mut p: Producer<W>, mut batch: Batch<W>, topic: str) {
+    let building = std.mem.replace(mut batch.building, .None)
+    if move building is .Some(b) {
+        let closed = kafka.records.Building.close(move b, batch.origin, .CreateTime, -1)
+        batch.bytes = closed.bytes
+        batch.ratio = closed.ratio
+        batch.size = batch.bytes.len()
+        batch.takes_records = false
+        p.learn_ratio(topic, closed.ratio)
+    }
+}
+
+/// Goes up at once and down slowly, so that batches are rarely larger than expected.
+fn Producer.learn_ratio<W: std.Storable>(mut p: Producer<W>, topic: str, seen: f32) {
+    let old = p.ratios.lookup_str(topic) ?? 1.0
+    let new = if seen > old { std.num.max<f32>(old + 0.05, seen) } else if seen < old { std.num.max<f32>(old - 0.005, seen) } else { old }
+    let _ = p.ratios.insert(topic.clone(), new)
+}
+
+fn Producer.take_flying<W: std.Storable>(mut p: Producer<W>, lane: u64, id: u64) -> Option<Batch<W>> {
+    let .Some(at) = p.lanes[lane].flying.find_index({ b => b.id == id }) else { return .None }
+    try { .Some(p.lanes[lane].flying.remove(at)?) } catch { _ => .None }
+}
+
+/// Puts a batch back in line, in the order of the sequence numbers if it has one.
+fn Producer.put_back<W: std.Storable>(mut p: Producer<W>, lane: u64, move batch: Batch<W>) {
+    let before: Vec<Batch<W>> = []
+    while batch.origin.sequence >= 0 && (if p.lanes[lane].waiting.front() is .Some(f) { f.origin.sequence >= 0 && f.origin.sequence < batch.origin.sequence } else { false }) {
+        if p.lanes[lane].waiting.pop_front() is .Some(one) { before.push(one) }
+    }
+    p.lanes[lane].waiting.push_front(move batch)
+    while before.len() > 0 { p.lanes[lane].waiting.push_front(before.pop() catch { _ => return }) }
+}
+
+/// How a batch ended: where it was written, or an error for each record.
+enum Fate {
+    Written { offset: i64, append_time: i64 }
+    Failed { error: kafka.Error, single: Vec<(i32, kafka.Error)> }
+}
+
+fn Producer.end_batch<W: std.Storable>(mut p: Producer<W>, tp: kafka.cluster.TopicPartition, move batch: Batch<W>, fate: Fate) {
+    p.used -= std.num.min<u64>(batch.reserved, p.used)
+    let Batch { notes, waiters, .. } = move batch
+    let at = 0u64
+    waiters.drain_with({ move waiter => {
+        let note = notes[at]
+        let result: Result<Written, kafka.Error> = match fate {
+            .Written { offset, append_time } => .Ok(Written {
+                topic: tp.topic.clone(), partition: tp.partition, offset: if offset < 0 { -1 } else { offset + at.to_i64() }
+                timestamp: if append_time >= 0 { append_time } else { note.timestamp }, key_size: note.key_size, value_size: note.value_size
+            })
+            .Failed { error, single } => .Err(if single.len() == 0 { error.clone() } else {
+                single.find({ s => s.0.to_u64() == at }).map({ move s => s.1 })
+                    ?? kafka.Error { kind: .Kafka, message: "Failed to append record because it was part of a batch which had one more more invalid records" }
+            })
+        }
+        p.ends.push(End { waiter, result })
+        at += 1
+    } })
+}
+
+/// Fails everything that has not ended, or only what has never been sent.
+pub fn Producer.abort<W: std.Storable>(mut p: Producer<W>, error: kafka.Error, only_unsent: bool) {
+    for i in 0u64..p.lanes.len() {
+        let kept: std.VecDeque<Batch<W>> = std.VecDeque.new()
+        while p.lanes[i].waiting.pop_front() is .Some(batch) {
+            if only_unsent && (batch.origin.sequence >= 0 || (!p.options.idempotence && batch.building.is_none())) { kept.push_back(batch) } else {
+                p.end_batch(p.lanes[i].tp, move batch, .Failed { error: error.clone(), single: [] })
+            }
+        }
+        p.lanes[i].waiting = kept
+        if only_unsent { continue }
+        let flying = std.mem.replace(mut p.lanes[i].flying, [])
+        flying.drain_with({ move batch => p.end_batch(p.lanes[i].tp, move batch, .Failed { error: error.clone(), single: [] }) })
+        p.lanes[i].is_muted = false
+    }
+}

@@ -1,0 +1,152 @@
+/// The settings of topics, brokers, groups and client metrics.
+namespace kafka.admin
+
+@derive(Copy, Eq, Show, Hash)
+pub enum ConfigType { Unknown, Topic, Broker, BrokerLogger, ClientMetrics, Group }
+
+priv const CONFIG_TYPES: [(ConfigType, i8); 5] = [(.Topic, 2), (.Broker, 4), (.BrokerLogger, 8), (.ClientMetrics, 16), (.Group, 32)]
+
+priv fn code_of_config(kind: ConfigType) -> i8 {
+    for one in CONFIG_TYPES { if one.0 == kind { return one.1 } }
+    0
+}
+
+priv fn config_by_code(code: i8) -> ConfigType {
+    for one in CONFIG_TYPES { if one.1 == code { return one.0 } }
+    .Unknown
+}
+
+/// What has settings. An empty broker name stands for the defaults of all brokers.
+@derive(Eq, Hash)
+pub struct ConfigResource { pub kind: ConfigType, pub name: str }
+
+impl Show for ConfigResource {
+    fn show(r: ConfigResource, mut out: str) { out.push("ConfigResource(type=${constant_name(r.kind)}, name='${r.name}')") }
+}
+
+/// Where a value comes from.
+@derive(Copy, Eq, Show, Hash)
+pub enum ConfigSource {
+    Unknown, DynamicTopicConfig, DynamicBrokerConfig, DynamicDefaultBrokerConfig, StaticBrokerConfig, DefaultConfig
+    DynamicBrokerLoggerConfig, DynamicClientMetricsConfig, DynamicGroupConfig
+}
+
+priv const SOURCES: [ConfigSource; 9] = [
+    .Unknown, .DynamicTopicConfig, .DynamicBrokerConfig, .DynamicDefaultBrokerConfig, .StaticBrokerConfig, .DefaultConfig
+    .DynamicBrokerLoggerConfig, .DynamicClientMetricsConfig, .DynamicGroupConfig
+]
+
+pub fn ConfigSource.of(code: i8) -> ConfigSource { by_code(SOURCES, code) }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum ConfigValueType { Unknown, Boolean, String, Int, Short, Long, Double, List, Class, Password }
+
+priv const VALUE_TYPES: [ConfigValueType; 10] = [.Unknown, .Boolean, .String, .Int, .Short, .Long, .Double, .List, .Class, .Password]
+
+@derive(Eq, Show)
+pub struct ConfigSynonym { pub name: str, pub value: Option<str>, pub source: ConfigSource }
+
+@derive(Eq, Show)
+pub struct ConfigEntry {
+    pub name: str
+    /// Nothing if the value is secret.
+    pub value: Option<str>
+    pub source: ConfigSource
+    pub sensitive: bool
+    pub read_only: bool
+    /// The values that count, in their order, if they were asked for.
+    pub synonyms: Vec<ConfigSynonym> = []
+    pub kind: Option<ConfigValueType> = .None
+    pub documentation: Option<str> = .None
+}
+
+/// Loggers and the settings of one broker are known only there.
+priv fn place_of(r: ConfigResource) -> Spot {
+    if r.kind != .BrokerLogger && (r.kind != .Broker || r.name.is_empty()) { return .At(.AnyOrController) }
+    let id: Option<i64> = try { std.num.parse_i64(r.name)? }
+    if id is .Some(n) { .At(.Broker(n.to_i32())) } else { .Nowhere(kafka.Error { kind: .IllegalArgument, message: "For input string: \"${r.name}\"" }) }
+}
+
+pub struct DescribeConfigsOptions { pub timeout_ms: Option<i32> = .None, pub include_synonyms: bool = false, pub include_documentation: bool = false }
+
+pub fn describe_configs(resources: [ConfigResource], options: DescribeConfigsOptions = DescribeConfigsOptions {}) -> std.OrderedMap<ConfigResource, Result<Vec<ConfigEntry>, kafka.Error>> needs { Admin } {
+    let work = job("describeConfigs", options.timeout_ms)
+    work.on_controllers = true
+    run(work, resources, { r => place_of(r) }, { peer, resources => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeConfigsRequest.API, "DESCRIBE_CONFIGS"), { _ => .Ok(kafka.messages.DescribeConfigsRequest {
+            resources: resources.to_vec().map({ r => kafka.messages.DescribeConfigsRequest.DescribeConfigsResource { resource_type: code_of_config(r.kind), resource_name: r.name.clone(), configuration_keys: .None } })
+            include_synonyms: options.include_synonyms, include_documentation: options.include_documentation
+        }) })?
+    } }, { answer, resources, mut out => try {
+        for r in answer.read<kafka.messages.DescribeConfigsResponse>()?.results {
+            out.settle(ConfigResource { kind: config_by_code(r.resource_type), name: r.resource_name.clone() }, r.error_code, r.error_message, false, r.configs.map({ c => ConfigEntry {
+                name: c.name.clone(), value: c.value.clone(), source: ConfigSource.of(c.config_source), sensitive: c.is_sensitive, read_only: c.read_only
+                synonyms: c.synonyms.map({ s => ConfigSynonym { name: s.name.clone(), value: s.value.clone(), source: ConfigSource.of(s.source) } })
+                kind: .Some(by_code(VALUE_TYPES, c.config_type)), documentation: c.documentation.clone()
+            } }))
+        }
+        out.fail_rest(resources, { r => "The node response did not contain a result for config resource $r" })
+    } })
+}
+
+@derive(Eq, Show)
+pub enum ConfigChange {
+    Set { value: str }
+    /// Back to the default.
+    Delete
+    /// Adds to a list, or takes away from it.
+    Append { value: str }
+    Subtract { value: str }
+}
+
+pub struct AlterConfigsOptions { pub timeout_ms: Option<i32> = .None, pub validate_only: bool = false }
+
+pub fn incremental_alter_configs(changes: std.OrderedMap<ConfigResource, Vec<(str, ConfigChange)>>, options: AlterConfigsOptions = AlterConfigsOptions {}) -> std.OrderedMap<ConfigResource, Result<(), kafka.Error>> needs { Admin } {
+    let work = job("incrementalAlterConfigs", options.timeout_ms)
+    work.on_controllers = true
+    let has_controllers = Admin.limits().has_controllers
+    run(work, changes.keys(), { r => if has_controllers && r.kind != .BrokerLogger { .At(.AnyOrController) } else { place_of(r) } }, { peer, resources => try {
+        peer.ask(Rpc.of(kafka.messages.IncrementalAlterConfigsRequest.API, "INCREMENTAL_ALTER_CONFIGS"), { _ => .Ok(kafka.messages.IncrementalAlterConfigsRequest {
+            validate_only: options.validate_only
+            resources: resources.to_vec().map({ r => kafka.messages.IncrementalAlterConfigsRequest.AlterConfigsResource {
+                resource_type: code_of_config(r.kind), resource_name: r.name.clone()
+                configs: (changes.get_cloned(r) ?? []).map({ c =>
+                    let (config_operation, value): (i8, Option<str>) = match c.1 {
+                        .Set(value) => (0, .Some(value.clone()))
+                        .Delete => (1, .None)
+                        .Append(value) => (2, .Some(value.clone()))
+                        .Subtract(value) => (3, .Some(value.clone()))
+                    }
+                    kafka.messages.IncrementalAlterConfigsRequest.AlterableConfig { name: c.0.clone(), config_operation, value }
+                })
+            } })
+        }) })?
+    } }, { answer, resources, mut out => try {
+        let got = answer.read<kafka.messages.IncrementalAlterConfigsResponse>()?
+        for r in got.responses { answer.check_controller(r.error_code)? }
+        for r in got.responses { out.settle(ConfigResource { kind: config_by_code(r.resource_type), name: r.resource_name.clone() }, r.error_code, r.error_message, false, ()) }
+        out.fail_rest(resources, { r => "The node response did not contain a result for config resource $r" })
+    } })
+}
+
+/// The resources that have settings, of the given types or of all.
+pub fn list_config_resources(kinds: [ConfigType], timeout_ms: Option<i32> = .None) -> Vec<ConfigResource> needs { Admin } fails { kafka.Error } {
+    run_one(job("listConfigResources", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.ListConfigResourcesRequest.API, "LIST_CONFIG_RESOURCES"), { version => try {
+            if version == 0 {
+                // The first version can list only client metrics, and does not say so.
+                if kinds.len() != 1 || kinds[0] != .ClientMetrics { fail kafka.Error { kind: .UnsupportedVersion, message: "The v0 ListConfigResources only supports CLIENT_METRICS" } }
+                kafka.messages.ListConfigResourcesRequest {}
+            } else { kafka.messages.ListConfigResourcesRequest { resource_types: kinds.to_vec().map({ kind => code_of_config(kind) }) } }
+        } })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.ListConfigResourcesResponse>()?
+        check(got.error_code, .None)?
+        got.config_resources.map({ r => ConfigResource { kind: config_by_code(r.resource_type), name: r.resource_name.clone() } })
+    } })?
+}
+
+/// The names of the client metrics that are asked for. Older than `list_config_resources`.
+pub fn list_client_metrics_resources(timeout_ms: Option<i32> = .None) -> Vec<str> needs { Admin } fails { kafka.Error } {
+    list_config_resources([.ClientMetrics], timeout_ms)?.map({ r => r.name.clone() })
+}

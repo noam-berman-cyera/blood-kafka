@@ -1,0 +1,70 @@
+/// The metrics of a client's connections, which are the same for every kind of client.
+namespace kafka.metrics
+
+pub struct Links {
+    priv prefix: str
+    priv all: Set<Network>
+    priv nodes: std.Map<i32, Set<Node>>
+    /// How many connections have each cipher. One that no connection has any more stays, with 0.
+    priv ciphers: std.Map<str, (Set<Cipher>, u64)>
+}
+
+/// `prefix` is the kind of client: `producer`, `consumer` or `admin-client`.
+pub fn Links.open(mut m: Metrics, prefix: str, now: i64) -> Links {
+    Links { prefix: prefix.clone(), all: m.open<Network>(prefix, [], now), nodes: std.Map.new(), ciphers: std.Map.new() }
+}
+
+priv fn of_node(what: Network) -> Option<Node> {
+    match what {
+        .BytesSent => .Some(.BytesSent)
+        .BytesReceived => .Some(.BytesReceived)
+        .RequestsSent => .Some(.RequestsSent)
+        .ResponsesReceived => .Some(.ResponsesReceived)
+        _ => .None
+    }
+}
+
+/// A group's coordinator has a connection of its own, whose number counts down from the largest one. Java calls it `+` and the broker's id.
+priv fn name_of(conn: i32) -> str { if conn > i32.MAX / 2 { "node-+${i32.MAX - conn}" } else { "node-$conn" } }
+
+/// Records what a `Cluster` has noted. A node gets metrics of its own with its first connection.
+pub fn Links.record(mut l: Links, mut m: Metrics, readings: kafka.cluster.Readings) {
+    for c in readings.ciphers { l.record_cipher(mut m, c.cipher, c.has_begun, c.at) }
+    for r in readings.all {
+        m.record(l.all, r.what, r.value, r.at)
+        match r.what {
+            .BytesSent | .BytesReceived => m.record(l.all, Network.BytesSentReceived, r.value, r.at)
+            .ConnectionsCreated | .ConnectionsClosed => if !l.nodes.contains(r.conn) {
+                let _ = l.nodes.insert(r.conn, m.open<Node>(l.prefix, [("node-id", name_of(r.conn))], r.at))
+            }
+            _ => {}
+        }
+        if of_node(r.what) is .Some(sensor) { l.record_node(mut m, r.conn, sensor, r.value, r.at) }
+    }
+}
+
+priv fn Links.record_cipher(mut l: Links, mut m: Metrics, cipher: str, has_begun: bool, now: i64) {
+    // TLS 1.3 is the only version that this client speaks.
+    let (set, count) = match move l.ciphers.remove(cipher) { .Some(known) => known, .None => (m.open<Cipher>(l.prefix, [("cipher", cipher.clone()), ("protocol", "TLSv1.3")], now), 0u64) }
+    let count = if has_begun { count + 1 } else { std.u64.saturating_sub(count, 1) }
+    m.record(set, .Connections, count.to_f64(), now)
+    let _ = l.ciphers.insert(cipher.clone(), (set, count))
+}
+
+priv fn Links.record_node(l: Links, mut m: Metrics, conn: i32, sensor: Node, value: f64, now: i64) {
+    if l.nodes.get_view(conn) is .Some(set) { m.record(set, sensor, value, now) }
+}
+
+/// How long a node took to answer. Java's clients note it for the requests that carry records.
+pub fn Links.record_latency(l: Links, mut m: Metrics, conn: i32, ms: i64, now: i64) { l.record_node(mut m, conn, .Latency, ms.to_f64(), now) }
+
+/// The gauge of the open connections, which has to be set before anybody looks.
+pub fn Links.set_open(l: Links, mut m: Metrics, count: u64, now: i64) { m.record(l.all, Network.ConnectionCount, count.to_f64(), now) }
+
+/// For how long each answer held the client back: Java counts the ones that did not, too.
+pub fn throttles(readings: kafka.cluster.Readings) -> Vec<f64> {
+    let answers = readings.all.count({ r => r.what == .ResponsesReceived })
+    let out: Vec<f64> = readings.throttles.map({ ms => ms.to_f64() })
+    while out.len() < answers { out.push(0.0) }
+    out
+}

@@ -1,0 +1,729 @@
+/// A Kafka cluster in memory, for tests that need no broker. It takes the bytes of requests and
+/// answers with bytes, so everything above the sockets runs as it does against a real cluster.
+namespace kafka.memory
+
+/// Something that goes wrong with the next request of a kind.
+pub enum Fault {
+    /// Every partition, or the whole request, ends with this error code.
+    Code { code: i16 }
+    /// The request is carried out, and nobody hears of it.
+    NoAnswer
+    /// The request is not carried out, and the connection breaks.
+    HangUp
+}
+
+pub enum Reply {
+    Answer { frame: Vec<u8> }
+    Nothing
+    /// Not yet: the same request has to come again.
+    Later
+    HangUp
+}
+
+struct Stored { base: i64, last: i64, latest: i64, origin: kafka.records.Origin, bytes: Vec<u8> }
+
+struct Aborted { producer_id: i64, first: i64, last: i64 }
+
+struct Log {
+    leader: i32
+    epoch: i32
+    stored: Vec<Stored>
+    end: i64
+    /// The first offset of each open transaction.
+    open: std.Map<i64, i64>
+    aborted: Vec<Aborted>
+}
+
+struct Topic { name: str, id: kafka.wire.Uuid, logs: Vec<Log> }
+
+struct Offset { group: str, topic: str, partition: i32, offset: i64, epoch: i32, metadata: str }
+
+struct Transaction {
+    id: str
+    producer_id: i64
+    epoch: i16
+    is_open: bool
+    partitions: Vec<(u64, u64)>
+    offsets: Vec<Offset>
+}
+
+pub struct Broker {
+    pub nodes: i32
+    /// Whether producers may use the second version of transactions.
+    pub transaction_v2: bool
+    pub auto_create_partitions: i32
+    /// Why nobody may connect, if so.
+    pub refuses: Option<kafka.Error> = .None
+    /// How often clients came to see whether there is anything to do.
+    pub looks: u64 = 0
+    topics: Vec<Topic>
+    transactions: Vec<Transaction>
+    offsets: Vec<Offset>
+    faults: Vec<(i16, Fault)>
+    next_producer: i64
+    /// The kinds of the requests that came, with their versions.
+    pub seen: Vec<(i16, i16)>
+    /// What the brokers want to know of their clients. With `None` they do not offer telemetry, like brokers without a plugin for it.
+    pub telemetry: Option<kafka.messages.GetTelemetrySubscriptionsResponse>
+    /// What clients pushed.
+    pub pushes: Vec<kafka.messages.PushTelemetryRequest>
+    next_client: u64
+    pub shares: Shares
+    pub groups: Groups
+}
+
+pub fn Broker.new(nodes: i32) -> Broker {
+    Broker { nodes, transaction_v2: true, auto_create_partitions: 1, topics: [], transactions: [], offsets: [], faults: [], next_producer: 1000, seen: [], telemetry: .None, pushes: [], next_client: 1, shares: Shares {}, groups: Groups {} }
+}
+
+fn empty_log(leader: i32) -> Log { Log { leader, epoch: 0, stored: [], end: 0, open: std.Map.new(), aborted: [] } }
+
+pub fn Broker.create_topic(mut b: Broker, name: str, partitions: i32) {
+    let logs: Vec<Log> = []
+    for i in 0..partitions { logs.push(empty_log(i % b.nodes)) }
+    b.topics.push(Topic { name: name.clone(), id: kafka.wire.Uuid { hi: 77, lo: b.topics.len() + 1 }, logs })
+}
+
+/// The next request of this kind goes wrong. Faults of one kind happen in the order in which they were added.
+pub fn Broker.fail_next(mut b: Broker, api: kafka.wire.Api, fault: Fault) { b.faults.push((api.key, fault.clone())) }
+
+pub fn Broker.forget_faults(mut b: Broker) { b.faults = [] }
+
+/// Gives a partition to another node.
+pub fn Broker.move_leader(mut b: Broker, topic: str, partition: u64, node: i32) {
+    let .Some(t) = b.topics.find_index({ t => t.name == topic }) else { return }
+    b.topics[t].logs[partition].leader = node
+    b.topics[t].logs[partition].epoch += 1
+}
+
+/// The records of a partition, those of aborted transactions left out.
+pub fn Broker.records(b: Broker, topic: str, partition: u64) -> Vec<kafka.records.Record> {
+    let out: Vec<kafka.records.Record> = []
+    let .Some(t) = b.topics.find({ t => t.name == topic }) else { return out }
+    let log = t.logs[partition].clone()
+    for one in log.stored {
+        if log.aborted.any({ a => a.producer_id == one.origin.producer_id && a.first <= one.base && one.base <= a.last }) { continue }
+        try { for batch in kafka.records.batches(one.bytes)? { if !batch.control { out.append_move(batch.records()?) } } } catch { _ => {} }
+    }
+    out
+}
+
+/// Who wrote each batch of a partition.
+pub fn Broker.origins(b: Broker, topic: str, partition: u64) -> Vec<kafka.records.Origin> {
+    if b.topics.find({ t => t.name == topic }) is .Some(t) { t.logs[partition].stored.map({ one => one.origin }) } else { [] }
+}
+
+pub fn Broker.committed(b: Broker, group: str, topic: str, partition: i32) -> Option<i64> {
+    b.offsets.find({ o => o.group == group && o.topic == topic && o.partition == partition }).map({ move o => o.offset })
+}
+
+/// The group starts over as one that never committed anything.
+pub fn Broker.forget_offsets(mut b: Broker, group: str) { b.offsets.retain({ o => o.group != group }) }
+
+/// Carries out one request that came to `node`, given without its length.
+pub fn Broker.answer(mut b: Broker, node: i32, frame: [u8], now: i64) -> Reply {
+    let api = std.bytes.load_u16_be(frame, 0).to_i16()
+    let version = std.bytes.load_u16_be(frame, 2).to_i16()
+    let correlation = std.bytes.load_u32_be(frame, 4).to_i32()
+    b.seen.push((api, version))
+    let code: i16 = 0
+    let is_silent = false
+    if b.faults.find_index({ f => f.0 == api }) is .Some(at) {
+        let fault = b.faults.remove(at) catch { _ => return .HangUp }
+        match fault.1 {
+            .Code { code: c } => code = c
+            .NoAnswer => is_silent = true
+            .HangUp => return .HangUp
+        }
+    }
+    if api == 78 {
+        let answer = try { b.share_fetch(node, Call { api, version, correlation, code, now }, read<kafka.messages.ShareFetchRequest>(frame.to_vec(), kafka.messages.ShareFetchRequest.API, version)?) } catch { _ => return .HangUp }
+        let .Some(response) = answer else {
+            let _ = b.seen.pop() catch { _ => return .Later }
+            return .Later
+        }
+        if is_silent { return .Nothing }
+        return .Answer { frame: kafka.net.encode_answer(response, kafka.messages.ShareFetchRequest.API, version, correlation) catch { _ => return .HangUp } }
+    }
+    if api == 11 || api == 14 {
+        let call = Call { api, version, correlation, code, now }
+        let answer = try { b.meet(call, frame.to_vec())? } catch { _ => return .HangUp }
+        let .Some(bytes) = answer else {
+            // The request comes again, and then with the same fault.
+            let _ = b.seen.pop() catch { _ => return .Later }
+            if is_silent { b.faults.push((api, .NoAnswer)) }
+            return .Later
+        }
+        return if is_silent { .Nothing } else { .Answer { frame: bytes } }
+    }
+    let answer = try { b.carry_out(node, Call { api, version, correlation, code, now }, frame.to_vec())? } catch { _ => return .HangUp }
+    if is_silent { return .Nothing }
+    if answer is .Some(bytes) { .Answer { frame: bytes } } else { .Nothing }
+}
+
+@derive(Copy)
+struct Call { api: i16, version: i16, correlation: i32, code: i16, now: i64 }
+
+fn read<Q: kafka.wire.Request + kafka.wire.Message>(move frame: Vec<u8>, api: kafka.wire.Api, version: i16) -> Q fails { kafka.wire.Error } {
+    let source = kafka.wire.Reader.of(move frame)
+    let _ = kafka.wire.Message.take<kafka.messages.RequestHeader>(mut source, if version >= api.flexible { 2 } else { 1 })?
+    kafka.wire.Message.take<Q>(mut source, version)?
+}
+
+fn Broker.carry_out(mut b: Broker, node: i32, call: Call, move frame: Vec<u8>) -> Option<Vec<u8>> fails { kafka.wire.Error } {
+    let v = call.version
+    match call.api {
+        18 => .Some(kafka.net.encode_answer(b.versions(), kafka.messages.ApiVersionsRequest.API, v, call.correlation)?)
+        3 => {
+            let api = kafka.messages.MetadataRequest.API
+            let q = read<kafka.messages.MetadataRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.metadata(q), api, v, call.correlation)?)
+        }
+        0 => {
+            let api = kafka.messages.ProduceRequest.API
+            let q = read<kafka.messages.ProduceRequest>(move frame, api, v)?
+            let answer = b.produce(node, call, q)
+            if q.acks == 0 { .None } else { .Some(kafka.net.encode_answer(answer, api, v, call.correlation)?) }
+        }
+        1 => {
+            let api = kafka.messages.FetchRequest.API
+            let q = read<kafka.messages.FetchRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.fetch(node, call, q), api, v, call.correlation)?)
+        }
+        2 => {
+            let api = kafka.messages.ListOffsetsRequest.API
+            let q = read<kafka.messages.ListOffsetsRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.list_offsets(node, call, q), api, v, call.correlation)?)
+        }
+        10 => {
+            let api = kafka.messages.FindCoordinatorRequest.API
+            let q = read<kafka.messages.FindCoordinatorRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.coordinators(call, q), api, v, call.correlation)?)
+        }
+        22 => {
+            let api = kafka.messages.InitProducerIdRequest.API
+            let q = read<kafka.messages.InitProducerIdRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.init_producer(call, q)?, api, v, call.correlation)?)
+        }
+        24 => {
+            let api = kafka.messages.AddPartitionsToTxnRequest.API
+            let q = read<kafka.messages.AddPartitionsToTxnRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.add_partitions(call, q), api, v, call.correlation)?)
+        }
+        25 => {
+            let api = kafka.messages.AddOffsetsToTxnRequest.API
+            let q = read<kafka.messages.AddOffsetsToTxnRequest>(move frame, api, v)?
+            let code = if call.code != 0 { call.code } else { b.check(q.transactional_id, q.producer_id, q.producer_epoch, true) }
+            .Some(kafka.net.encode_answer(kafka.messages.AddOffsetsToTxnResponse { error_code: code }, api, v, call.correlation)?)
+        }
+        26 => {
+            let api = kafka.messages.EndTxnRequest.API
+            let q = read<kafka.messages.EndTxnRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.end_transaction(call, q), api, v, call.correlation)?)
+        }
+        28 => {
+            let api = kafka.messages.TxnOffsetCommitRequest.API
+            let q = read<kafka.messages.TxnOffsetCommitRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.commit_offsets(call, q), api, v, call.correlation)?)
+        }
+        8 => {
+            let api = kafka.messages.OffsetCommitRequest.API
+            let q = read<kafka.messages.OffsetCommitRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.commit(call, q), api, v, call.correlation)?)
+        }
+        9 => {
+            let api = kafka.messages.OffsetFetchRequest.API
+            let q = read<kafka.messages.OffsetFetchRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.offsets_of(call, q), api, v, call.correlation)?)
+        }
+        12 => {
+            let api = kafka.messages.HeartbeatRequest.API
+            let q = read<kafka.messages.HeartbeatRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.heartbeat(call, q), api, v, call.correlation)?)
+        }
+        13 => {
+            let api = kafka.messages.LeaveGroupRequest.API
+            let q = read<kafka.messages.LeaveGroupRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.leave(call, q), api, v, call.correlation)?)
+        }
+        68 => {
+            let api = kafka.messages.ConsumerGroupHeartbeatRequest.API
+            let q = read<kafka.messages.ConsumerGroupHeartbeatRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.member_heartbeat(call, q), api, v, call.correlation)?)
+        }
+        76 => {
+            let api = kafka.messages.ShareGroupHeartbeatRequest.API
+            let q = read<kafka.messages.ShareGroupHeartbeatRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.share_heartbeat(call, q), api, v, call.correlation)?)
+        }
+        79 => {
+            let api = kafka.messages.ShareAcknowledgeRequest.API
+            let q = read<kafka.messages.ShareAcknowledgeRequest>(move frame, api, v)?
+            .Some(kafka.net.encode_answer(b.share_acknowledge(node, call, q), api, v, call.correlation)?)
+        }
+        71 => {
+            let api = kafka.messages.GetTelemetrySubscriptionsRequest.API
+            let q = read<kafka.messages.GetTelemetrySubscriptionsRequest>(move frame, api, v)?
+            let answer = b.telemetry.clone() ?? kafka.messages.GetTelemetrySubscriptionsResponse {}
+            answer.error_code = call.code
+            answer.client_instance_id = q.client_instance_id
+            if q.client_instance_id == kafka.wire.NO_UUID {
+                answer.client_instance_id = kafka.wire.Uuid { hi: 0, lo: b.next_client }
+                b.next_client += 1
+            }
+            .Some(kafka.net.encode_answer(answer, api, v, call.correlation)?)
+        }
+        72 => {
+            let api = kafka.messages.PushTelemetryRequest.API
+            b.pushes.push(read<kafka.messages.PushTelemetryRequest>(move frame, api, v)?)
+            .Some(kafka.net.encode_answer(kafka.messages.PushTelemetryResponse { error_code: call.code }, api, v, call.correlation)?)
+        }
+        _ => b.manage(call, move frame)?
+    }
+}
+
+/// The requests that wait for the other members of a group: `None` until they are there.
+fn Broker.meet(mut b: Broker, call: Call, move frame: Vec<u8>) -> Option<Vec<u8>> fails { kafka.wire.Error } {
+    if call.api == 11 {
+        let api = kafka.messages.JoinGroupRequest.API
+        let .Some(answer) = b.join(call, read<kafka.messages.JoinGroupRequest>(move frame, api, call.version)?) else { return .None }
+        return .Some(kafka.net.encode_answer(answer, api, call.version, call.correlation)?)
+    }
+    let api = kafka.messages.SyncGroupRequest.API
+    let .Some(answer) = b.sync(call, read<kafka.messages.SyncGroupRequest>(move frame, api, call.version)?) else { return .None }
+    .Some(kafka.net.encode_answer(answer, api, call.version, call.correlation)?)
+}
+
+fn Broker.versions(b: Broker) -> kafka.messages.ApiVersionsResponse {
+    let apis = [kafka.messages.ProduceRequest.API, kafka.messages.FetchRequest.API, kafka.messages.ListOffsetsRequest.API, kafka.messages.MetadataRequest.API
+        kafka.messages.FindCoordinatorRequest.API, kafka.messages.InitProducerIdRequest.API, kafka.messages.AddPartitionsToTxnRequest.API
+        kafka.messages.AddOffsetsToTxnRequest.API, kafka.messages.EndTxnRequest.API, kafka.messages.TxnOffsetCommitRequest.API, kafka.messages.ApiVersionsRequest.API
+        kafka.messages.CreateTopicsRequest.API, kafka.messages.DeleteTopicsRequest.API, kafka.messages.CreatePartitionsRequest.API, kafka.messages.DescribeClusterRequest.API
+        kafka.messages.ShareGroupHeartbeatRequest.API, kafka.messages.ShareFetchRequest.API, kafka.messages.ShareAcknowledgeRequest.API
+        kafka.messages.OffsetCommitRequest.API, kafka.messages.OffsetFetchRequest.API, kafka.messages.JoinGroupRequest.API, kafka.messages.SyncGroupRequest.API
+        kafka.messages.HeartbeatRequest.API, kafka.messages.LeaveGroupRequest.API, kafka.messages.ConsumerGroupHeartbeatRequest.API].to_vec()
+    if b.telemetry.is_some() { for a in [kafka.messages.GetTelemetrySubscriptionsRequest.API, kafka.messages.PushTelemetryRequest.API] { apis.push(a) } }
+    kafka.messages.ApiVersionsResponse {
+        api_keys: apis.map({ a => kafka.messages.ApiVersionsResponse.ApiVersion { api_key: a.key, min_version: if a.key == 9 { 8 } else { a.min }, max_version: a.max } })
+        finalized_features_epoch: 1
+        finalized_features: [kafka.messages.ApiVersionsResponse.FinalizedFeatureKey { name: "transaction.version", max_version_level: if b.transaction_v2 { 2 } else { 0 } }]
+    }
+}
+
+const UNKNOWN_TOPIC: i16 = 3
+const NOT_LEADER: i16 = 6
+const OFFSET_OUT_OF_RANGE: i16 = 1
+const OUT_OF_ORDER: i16 = 45
+const OLD_EPOCH: i16 = 47
+const NO_TRANSACTION: i16 = 48
+const UNKNOWN_MAPPING: i16 = 49
+const FENCED: i16 = 90
+const UNKNOWN_TOPIC_ID: i16 = 100
+
+fn Broker.metadata(mut b: Broker, q: kafka.messages.MetadataRequest) -> kafka.messages.MetadataResponse {
+    let topics: Vec<kafka.messages.MetadataResponse.MetadataResponseTopic> = []
+    if q.topics is .Some(asked) {
+        for one in asked {
+            // Who only knows the id of a topic asks for its name.
+            if one.topic_id != kafka.wire.NO_UUID {
+                topics.push(if b.topics.find({ t => t.id == one.topic_id && !t.name.is_empty() }) is .Some(t) { described(t) } else {
+                    kafka.messages.MetadataResponse.MetadataResponseTopic { error_code: UNKNOWN_TOPIC_ID, topic_id: one.topic_id }
+                })
+                continue
+            }
+            let name = one.name.clone() ?? ""
+            if !b.topics.any({ t => t.name == name }) && q.allow_auto_topic_creation && b.auto_create_partitions > 0 { b.create_topic(name, b.auto_create_partitions) }
+            if b.topics.find({ t => t.name == name }) is .Some(t) { topics.push(described(t)) } else {
+                topics.push(kafka.messages.MetadataResponse.MetadataResponseTopic { error_code: UNKNOWN_TOPIC, name: .Some(name) })
+            }
+        }
+    } else { for t in b.topics { if !t.name.is_empty() { topics.push(described(t)) } } }
+    let brokers: Vec<kafka.messages.MetadataResponse.MetadataResponseBroker> = []
+    for id in 0..b.nodes { brokers.push(kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: id, host: HOST, port: FIRST_PORT + id }) }
+    kafka.messages.MetadataResponse { cluster_id: .Some("memory"), controller_id: 0, brokers, topics }
+}
+
+/// Where the cluster says it is: node n has port `FIRST_PORT + n`.
+pub const HOST: str = "memory"
+pub const FIRST_PORT: i32 = 9000
+
+fn described(t: Topic) -> kafka.messages.MetadataResponse.MetadataResponseTopic {
+    let partitions: Vec<kafka.messages.MetadataResponse.MetadataResponsePartition> = []
+    for i in 0u64..t.logs.len() {
+        partitions.push(kafka.messages.MetadataResponse.MetadataResponsePartition {
+            partition_index: i.to_i32(), leader_id: t.logs[i].leader, leader_epoch: t.logs[i].epoch, replica_nodes: [t.logs[i].leader], isr_nodes: [t.logs[i].leader]
+        })
+    }
+    kafka.messages.MetadataResponse.MetadataResponseTopic { name: .Some(t.name.clone()), topic_id: t.id, partitions }
+}
+
+/// The place of a topic that a request names or gives the id of.
+fn Broker.find(b: Broker, name: str, id: kafka.wire.Uuid) -> Option<u64> {
+    if id != kafka.wire.NO_UUID { b.topics.find_index({ t => t.id == id }) } else { b.topics.find_index({ t => t.name == name }) }
+}
+
+/// The log of a partition, or the error for a request that came to the wrong node.
+fn Broker.log(b: Broker, node: i32, topic: Option<u64>, partition: i32, by_id: bool) -> Result<(u64, u64), i16> {
+    let .Some(t) = topic else { return .Err(if by_id { UNKNOWN_TOPIC_ID } else { UNKNOWN_TOPIC }) }
+    if partition < 0 || partition.to_u64() >= b.topics[t].logs.len() { return .Err(UNKNOWN_TOPIC) }
+    if b.topics[t].logs[partition.to_u64()].leader != node { return .Err(NOT_LEADER) }
+    .Ok((t, partition.to_u64()))
+}
+
+fn Broker.produce(mut b: Broker, node: i32, call: Call, q: kafka.messages.ProduceRequest) -> kafka.messages.ProduceResponse {
+    let out = kafka.messages.ProduceResponse {}
+    for topic in q.topic_data {
+        let by_id = call.version >= 13
+        let at = b.find(topic.name, topic.topic_id)
+        let answers: Vec<kafka.messages.ProduceResponse.PartitionProduceResponse> = []
+        for one in topic.partition_data {
+            let answer = kafka.messages.ProduceResponse.PartitionProduceResponse { index: one.index, base_offset: -1, error_code: call.code }
+            if call.code == 0 {
+                match b.log(node, at, one.index, by_id) {
+                    .Err(code) => {
+                        answer.error_code = code
+                        if code == NOT_LEADER && at is .Some(t) {
+                            let log = b.topics[t].logs[one.index.to_u64()].clone()
+                            answer.current_leader = kafka.messages.ProduceResponse.LeaderIdAndEpoch { leader_id: log.leader, leader_epoch: log.epoch }
+                            out.node_endpoints = [kafka.messages.ProduceResponse.NodeEndpoint { node_id: log.leader, host: HOST, port: FIRST_PORT + log.leader }]
+                        }
+                    }
+                    .Ok(place) => match b.write(place, call, q.transactional_id, one.records.clone() ?? []) {
+                        .Ok(base) => {
+                            answer.base_offset = base
+                            answer.log_start_offset = 0
+                        }
+                        .Err(code) => answer.error_code = code
+                    }
+                }
+            }
+            answers.push(answer)
+        }
+        out.responses.push(kafka.messages.ProduceResponse.TopicProduceResponse { name: topic.name.clone(), topic_id: topic.topic_id, partition_responses: answers })
+    }
+    out
+}
+
+/// Adds batches to a partition. Answers the offset of the first record.
+fn Broker.write(mut b: Broker, place: (u64, u64), call: Call, transactional_id: Option<str>, data: Vec<u8>) -> Result<i64, i16> {
+    let batches: Vec<kafka.records.Batch> = kafka.records.batches(data) catch { _ => return .Err(2) }
+    let first: Option<i64> = .None
+    for batch in batches {
+        try { batch.verify()? } catch { _ => return .Err(2) }
+        let origin = batch.origin
+        if origin.sequence >= 0 {
+            let before = b.topics[place.0].logs[place.1].stored.filter({ s => s.origin.producer_id == origin.producer_id && s.origin.sequence >= 0 })
+            if before.len() > 0 {
+                let last = before[before.len() - 1].clone()
+                if origin.epoch < last.origin.epoch { return .Err(OLD_EPOCH) }
+                if origin.epoch == last.origin.epoch {
+                    if before.find({ s => s.origin == origin }) is .Some(same) {
+                        first = .Some(first ?? same.base)
+                        continue
+                    }
+                    if origin.sequence != kafka.records.later_sequence(last.origin.sequence, (last.last - last.base + 1).to_i32()) { return .Err(OUT_OF_ORDER) }
+                } else if origin.sequence != 0 { return .Err(OUT_OF_ORDER) }
+            }
+        }
+        if transactional_id is .Some(id) {
+            let code = b.check(id, origin.producer_id, origin.epoch, false)
+            if code != 0 { return .Err(code) }
+            let at = b.transactions.find_index({ t => t.id == id }) ?? 0
+            if !b.transactions[at].partitions.contains(place) {
+                if call.version < 12 { return .Err(NO_TRANSACTION) }
+                b.transactions[at].is_open = true
+                b.transactions[at].partitions.push(place)
+            }
+            let end = b.topics[place.0].logs[place.1].end
+            if !b.topics[place.0].logs[place.1].open.contains(origin.producer_id) { let _ = b.topics[place.0].logs[place.1].open.insert(origin.producer_id, end) }
+        }
+        let base = b.store(place, batch.base_offset, batch.last_offset, batch.max_timestamp, origin, data[..].to_vec())
+        first = .Some(first ?? base)
+        // One batch per partition is what every producer sends.
+        break
+    }
+    .Ok(first ?? -1)
+}
+
+fn Broker.store(mut b: Broker, place: (u64, u64), from_offset: i64, to_offset: i64, latest: i64, origin: kafka.records.Origin, move bytes: Vec<u8>) -> i64 {
+    let base = b.topics[place.0].logs[place.1].end
+    let last = base + to_offset - from_offset
+    kafka.records.set_place(mut bytes, base, b.topics[place.0].logs[place.1].epoch)
+    b.topics[place.0].logs[place.1].stored.push(Stored { base, last, latest, origin, bytes })
+    b.topics[place.0].logs[place.1].end = last + 1
+    base
+}
+
+fn Log.stable(l: Log) -> i64 {
+    let out = l.end
+    for (_, first) in l.open.entries() { out = std.num.min<i64>(out, first) }
+    out
+}
+
+fn Broker.fetch(b: Broker, node: i32, call: Call, q: kafka.messages.FetchRequest) -> kafka.messages.FetchResponse {
+    // A session of 0 asks the client to name every partition each time.
+    let out = kafka.messages.FetchResponse {}
+    for topic in q.topics {
+        let at = b.find(topic.topic, topic.topic_id)
+        let parts: Vec<kafka.messages.FetchResponse.PartitionData> = []
+        for one in topic.partitions {
+            let part = kafka.messages.FetchResponse.PartitionData { partition_index: one.partition, error_code: call.code, high_watermark: -1 }
+            if call.code == 0 {
+                match b.log(node, at, one.partition, call.version >= 13) {
+                    .Err(code) => part.error_code = code
+                    .Ok(place) => fill(mut part, b.topics[place.0].logs[place.1], one, q.isolation_level == 1)
+                }
+            }
+            parts.push(part)
+        }
+        out.responses.push(kafka.messages.FetchResponse.FetchableTopicResponse { topic: topic.topic.clone(), topic_id: topic.topic_id, partitions: parts })
+    }
+    out
+}
+
+fn fill(mut part: kafka.messages.FetchResponse.PartitionData, log: Log, q: kafka.messages.FetchRequest.FetchPartition, only_committed: bool) {
+    part.high_watermark = log.end
+    part.last_stable_offset = log.stable()
+    part.log_start_offset = 0
+    if q.fetch_offset < 0 || q.fetch_offset > log.end {
+        part.error_code = OFFSET_OUT_OF_RANGE
+        return
+    }
+    let limit = if only_committed { log.stable() } else { log.end }
+    let bytes: Vec<u8> = []
+    for one in log.stored {
+        if one.last < q.fetch_offset || one.base >= limit { continue }
+        if bytes.len() > 0 && bytes.len() + one.bytes.len() > q.partition_max_bytes.to_u64() { break }
+        bytes.append_move(one.bytes.clone())
+    }
+    part.records = .Some(bytes)
+    if only_committed {
+        part.aborted_transactions = .Some(log.aborted.filter({ a => a.last >= q.fetch_offset }).map({ a => kafka.messages.FetchResponse.AbortedTransaction { producer_id: a.producer_id, first_offset: a.first } }))
+    }
+}
+
+fn Broker.list_offsets(b: Broker, node: i32, call: Call, q: kafka.messages.ListOffsetsRequest) -> kafka.messages.ListOffsetsResponse {
+    let out = kafka.messages.ListOffsetsResponse {}
+    for topic in q.topics {
+        let at = b.find(topic.name, kafka.wire.NO_UUID)
+        let parts: Vec<kafka.messages.ListOffsetsResponse.ListOffsetsPartitionResponse> = []
+        for one in topic.partitions {
+            let part = kafka.messages.ListOffsetsResponse.ListOffsetsPartitionResponse { partition_index: one.partition_index, error_code: call.code }
+            if call.code == 0 {
+                match b.log(node, at, one.partition_index, false) {
+                    .Err(code) => part.error_code = code
+                    .Ok(place) => look_up(mut part, b.topics[place.0].logs[place.1], one.timestamp, q.isolation_level == 1)
+                }
+            }
+            parts.push(part)
+        }
+        out.topics.push(kafka.messages.ListOffsetsResponse.ListOffsetsTopicResponse { name: topic.name.clone(), partitions: parts })
+    }
+    out
+}
+
+const LATEST: i64 = -1
+const EARLIEST: i64 = -2
+
+fn look_up(mut part: kafka.messages.ListOffsetsResponse.ListOffsetsPartitionResponse, log: Log, timestamp: i64, only_committed: bool) {
+    part.leader_epoch = log.epoch
+    if timestamp == LATEST {
+        part.offset = if only_committed { log.stable() } else { log.end }
+        return
+    }
+    if timestamp == EARLIEST {
+        part.offset = 0
+        return
+    }
+    for one in log.stored {
+        if one.latest < timestamp { continue }
+        try {
+            for batch in kafka.records.batches(one.bytes)? {
+                for r in batch.records()? {
+                    if r.timestamp < timestamp { continue }
+                    part.offset = r.offset
+                    part.timestamp = r.timestamp
+                    return
+                }
+            }
+        } catch { _ => {} }
+    }
+}
+
+fn Broker.coordinators(b: Broker, call: Call, q: kafka.messages.FindCoordinatorRequest) -> kafka.messages.FindCoordinatorResponse {
+    if call.version < 4 { return kafka.messages.FindCoordinatorResponse { error_code: call.code, error_message: .None, host: HOST, port: FIRST_PORT } }
+    let out = kafka.messages.FindCoordinatorResponse {}
+    for key in q.coordinator_keys {
+        out.coordinators.push(kafka.messages.FindCoordinatorResponse.Coordinator { key: key.clone(), node_id: 0, host: HOST, port: FIRST_PORT, error_code: call.code, error_message: .None })
+    }
+    out
+}
+
+/// Whether a transaction belongs to this producer. Opens it when asked to.
+fn Broker.check(mut b: Broker, id: str, producer_id: i64, epoch: i16, opens: bool) -> i16 {
+    let .Some(at) = b.transactions.find_index({ t => t.id == id }) else { return UNKNOWN_MAPPING }
+    if b.transactions[at].producer_id != producer_id { return UNKNOWN_MAPPING }
+    if b.transactions[at].epoch != epoch { return FENCED }
+    if opens { b.transactions[at].is_open = true }
+    0
+}
+
+fn Broker.init_producer(mut b: Broker, call: Call, q: kafka.messages.InitProducerIdRequest) -> kafka.messages.InitProducerIdResponse fails { kafka.wire.Error } {
+    if call.code != 0 { return kafka.messages.InitProducerIdResponse { error_code: call.code } }
+    let .Some(id) = q.transactional_id else {
+        b.next_producer += 1
+        return kafka.messages.InitProducerIdResponse { producer_id: b.next_producer, producer_epoch: 0 }
+    }
+    let at = b.transactions.find_index({ t => t.id == id }) ?? b.transactions.len()
+    if at == b.transactions.len() {
+        b.next_producer += 1
+        b.transactions.push(Transaction { id: id.clone(), producer_id: b.next_producer, epoch: -1, is_open: false, partitions: [], offsets: [] })
+    }
+    if q.producer_id != -1 && (q.producer_id != b.transactions[at].producer_id || q.producer_epoch != b.transactions[at].epoch) {
+        return kafka.messages.InitProducerIdResponse { error_code: FENCED }
+    }
+    b.finish(at, false, call.now)
+    b.transactions[at].epoch += 1
+    kafka.messages.InitProducerIdResponse { producer_id: b.transactions[at].producer_id, producer_epoch: b.transactions[at].epoch }
+}
+
+fn Broker.add_partitions(mut b: Broker, call: Call, q: kafka.messages.AddPartitionsToTxnRequest) -> kafka.messages.AddPartitionsToTxnResponse {
+    let id = q.v3_and_below_transactional_id
+    let code = if call.code != 0 { call.code } else { b.check(id, q.v3_and_below_producer_id, q.v3_and_below_producer_epoch, true) }
+    let out = kafka.messages.AddPartitionsToTxnResponse {}
+    for topic in q.v3_and_below_topics {
+        if code == 0 && b.find(topic.name, kafka.wire.NO_UUID) is .Some(t) {
+            let at = b.transactions.find_index({ x => x.id == id }) ?? 0
+            for p in topic.partitions { if !b.transactions[at].partitions.contains((t, p.to_u64())) { b.transactions[at].partitions.push((t, p.to_u64())) } }
+        }
+        out.results_by_topic_v3_and_below.push(kafka.messages.AddPartitionsToTxnResponse.AddPartitionsToTxnTopicResult {
+            name: topic.name.clone()
+            results_by_partition: topic.partitions.map({ p => kafka.messages.AddPartitionsToTxnResponse.AddPartitionsToTxnPartitionResult { partition_index: p, partition_error_code: code } })
+        })
+    }
+    out
+}
+
+fn Broker.commit_offsets(mut b: Broker, call: Call, q: kafka.messages.TxnOffsetCommitRequest) -> kafka.messages.TxnOffsetCommitResponse {
+    let code = if call.code != 0 { call.code } else { b.check(q.transactional_id, q.producer_id, q.producer_epoch, call.version >= 5) }
+    if code == 0 { code = b.may_commit(q.group_id, q.member_id, q.group_instance_id, q.generation_id_or_member_epoch, true) }
+    let out = kafka.messages.TxnOffsetCommitResponse {}
+    for topic in q.topics {
+        let name = if b.find(topic.name, topic.topic_id) is .Some(t) { b.topics[t].name.clone() } else { topic.name.clone() }
+        for one in topic.partitions {
+            if code != 0 { continue }
+            let at = b.transactions.find_index({ x => x.id == q.transactional_id }) ?? 0
+            b.transactions[at].offsets.push(Offset {
+                group: q.group_id.clone(), topic: name.clone(), partition: one.partition_index, offset: one.committed_offset, epoch: one.committed_leader_epoch, metadata: one.committed_metadata.clone() ?? ""
+            })
+        }
+        out.topics.push(kafka.messages.TxnOffsetCommitResponse.TxnOffsetCommitResponseTopic {
+            name: topic.name.clone(), topic_id: topic.topic_id
+            partitions: topic.partitions.map({ p => kafka.messages.TxnOffsetCommitResponse.TxnOffsetCommitResponsePartition { partition_index: p.partition_index, error_code: code } })
+        })
+    }
+    out
+}
+
+fn Broker.end_transaction(mut b: Broker, call: Call, q: kafka.messages.EndTxnRequest) -> kafka.messages.EndTxnResponse {
+    if call.code != 0 { return kafka.messages.EndTxnResponse { error_code: call.code } }
+    let code = b.check(q.transactional_id, q.producer_id, q.producer_epoch, false)
+    if code != 0 { return kafka.messages.EndTxnResponse { error_code: code } }
+    let at = b.transactions.find_index({ t => t.id == q.transactional_id }) ?? 0
+    if !b.transactions[at].is_open && call.version < 5 { return kafka.messages.EndTxnResponse { error_code: NO_TRANSACTION } }
+    b.finish(at, q.committed, call.now)
+    if call.version < 5 { return kafka.messages.EndTxnResponse {} }
+    b.transactions[at].epoch += 1
+    kafka.messages.EndTxnResponse { producer_id: b.transactions[at].producer_id, producer_epoch: b.transactions[at].epoch }
+}
+
+fn Broker.finish(mut b: Broker, at: u64, commit: bool, now: i64) {
+    let producer_id = b.transactions[at].producer_id
+    let epoch = b.transactions[at].epoch
+    for place in b.transactions[at].partitions.clone() {
+        let mark = kafka.records.marker(producer_id, epoch, commit, now) catch { _ => continue }
+        let end = b.topics[place.0].logs[place.1].end
+        if b.topics[place.0].logs[place.1].open.lookup(producer_id) is .Some(first) && !commit {
+            b.topics[place.0].logs[place.1].aborted.push(Aborted { producer_id, first, last: end - 1 })
+        }
+        let _ = b.topics[place.0].logs[place.1].open.remove(producer_id)
+        let _ = b.store(place, 0, 0, now, kafka.records.Origin { producer_id, epoch, sequence: -1, transactional: true }, move mark)
+    }
+    let offsets = std.mem.replace(mut b.transactions[at].offsets, [])
+    if commit {
+        for one in offsets { b.keep(one) }
+    }
+    b.transactions[at].partitions = []
+    b.transactions[at].is_open = false
+}
+
+/// Does what a client's connections would do: connects, carries the requests over, and
+/// brings the answers back. Answers whether there was anything to do.
+pub fn Broker.serve<T: std.Storable>(mut b: Broker, mut c: kafka.cluster.Cluster<T>, now: i64) -> bool {
+    b.looks += 1
+    let later: Vec<kafka.cluster.Step> = []
+    let has_done = false
+    for _ in 0..MOST_ROUNDS {
+        let steps = c.take_steps()
+        if steps.len() == 0 { break }
+        for i in 0..steps.len() {
+            match steps[i] {
+                .Connect { conn, .. } => {
+                    if b.refuses is .Some(why) {
+                        c.note(.FailedAuthentication, conn, 1, now)
+                        c.lost(conn, .Some(why.clone()), now)
+                    } else {
+                        c.note(.ConnectionsCreated, conn, 1, now)
+                        c.connected(conn, now)
+                    }
+                    has_done = true
+                }
+                .Close { conn } => {
+                    c.note(.ConnectionsClosed, conn, 1, now)
+                    later.retain({ s => !is_write(s, conn) })
+                }
+                .Write { conn, bytes } => {
+                    // A connection answers in turn, so what comes after a request that waits does too.
+                    if later.any({ s => is_write(s, conn) }) {
+                        later.push(steps[i].clone())
+                        continue
+                    }
+                    if b.holds(if conn < 0 { 0 } else { conn }, bytes[4..], now) {
+                        // It has arrived, so the connection is free for the next request.
+                        c.sent(conn, now)
+                        later.push(steps[i].clone())
+                        continue
+                    }
+                    // Nobody is there any more to hear the answer.
+                    if steps[i..steps.len()].any({ s => s is .Close { conn: closed } && closed == conn }) { continue }
+                    c.sent(conn, now)
+                    let reply = b.answer(if conn < 0 { 0 } else { conn }, bytes[4..], now)
+                    // A request that waits comes here again.
+                    if !(reply is .Later) { c.note(.BytesSent, conn, bytes.len(), now) }
+                    match move reply {
+                        .Answer { frame } => {
+                            c.note(.BytesReceived, conn, frame.len() + kafka.net.PREFIX, now)
+                            c.received(conn, frame, now)
+                        }
+                        .Nothing => {}
+                        .Later => {
+                            later.push(steps[i].clone())
+                            continue
+                        }
+                        .HangUp => {
+                            c.note(.ConnectionsClosed, conn, 1, now)
+                            c.lost(conn, .None, now)
+                        }
+                    }
+                    has_done = true
+                }
+            }
+        }
+    }
+    c.put_back(later)
+    has_done
+}
+
+fn is_write(s: kafka.cluster.Step, to: i32) -> bool { s is .Write { conn, .. } && conn == to }
+
+const MOST_ROUNDS: i32 = 100

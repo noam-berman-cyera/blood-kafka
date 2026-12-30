@@ -1,0 +1,145 @@
+/// A fetch session with one broker: after the first request only what changed is sent. The rules
+/// are derived from Apache Kafka 4.4.0 (Apache License 2.0), `FetchSessionHandler`.
+namespace kafka.consumer
+
+@derive(Eq)
+pub struct Wanted {
+    pub topic_id: kafka.wire.Uuid
+    pub offset: i64
+    pub max_bytes: i32
+    pub leader_epoch: Option<i32>
+}
+
+priv const NEW: i32 = 0
+priv const LAST: i32 = -1
+
+pub struct Session {
+    priv id: i32 = 0
+    priv epoch: i32 = 0
+    priv partitions: std.OrderedMap<kafka.cluster.TopicPartition, Wanted>
+    priv names: Map<kafka.wire.Uuid, str>
+}
+
+pub struct SessionTopic { pub id: kafka.wire.Uuid, pub tp: kafka.cluster.TopicPartition }
+
+pub struct SessionRequest {
+    pub id: i32
+    pub epoch: i32
+    pub send: Vec<(kafka.cluster.TopicPartition, Wanted)> = []
+    pub forget: Vec<SessionTopic> = []
+    pub replace: Vec<SessionTopic> = []
+    /// Versions from 13 name topics by id, which needs the id of each.
+    pub has_ids: bool
+    /// Where the fetch of each partition of the session starts.
+    pub offsets: Map<kafka.cluster.TopicPartition, i64>
+}
+
+pub fn Session.new() -> Session {
+    Session { partitions: std.OrderedMap.new<kafka.cluster.TopicPartition, Wanted>(), names: Map.new<kafka.wire.Uuid, str>() }
+}
+
+priv fn Session.is_full(s: Session) -> bool { s.epoch == NEW || s.epoch == LAST }
+
+pub fn Session.next(mut s: Session, wanted: [(kafka.cluster.TopicPartition, Wanted)]) -> SessionRequest {
+    let names = Map.new<kafka.wire.Uuid, str>()
+    let has_ids = true
+    for (tp, w) in wanted {
+        if w.topic_id == kafka.wire.NO_UUID { has_ids = false } else if !names.contains(w.topic_id) { names.insert(w.topic_id, tp.topic.clone()) }
+    }
+    let out = SessionRequest { id: s.id, epoch: s.epoch, has_ids, offsets: Map.new<kafka.cluster.TopicPartition, i64>() }
+    if s.is_full() {
+        s.partitions = std.OrderedMap.new<kafka.cluster.TopicPartition, Wanted>()
+        for (tp, w) in wanted {
+            s.partitions.insert(tp.clone(), w.clone())
+            out.send.push((tp.clone(), w.clone()))
+        }
+    } else {
+        let now = Set.new<kafka.cluster.TopicPartition>()
+        for (tp, _) in wanted { let _ = now.insert(tp.clone()) }
+        for (tp, before) in s.partitions.entries() {
+            if now.contains(tp) { continue }
+            let _ = s.partitions.remove(tp)
+            if before.topic_id == kafka.wire.NO_UUID { out.has_ids = false }
+            out.forget.push(SessionTopic { id: before.topic_id, tp: tp.clone() })
+        }
+        let added: Vec<(kafka.cluster.TopicPartition, Wanted)> = []
+        for (tp, w) in wanted {
+            let Option.Some(before) = s.partitions.get_cloned(tp) else {
+                added.push((tp.clone(), w.clone()))
+                continue
+            }
+            if before == w { continue }
+            if before.topic_id != w.topic_id && before.topic_id != kafka.wire.NO_UUID && w.topic_id != kafka.wire.NO_UUID {
+                out.replace.push(SessionTopic { id: before.topic_id, tp: tp.clone() })
+            }
+            s.partitions.insert(tp.clone(), w.clone())
+            out.send.push((tp.clone(), w.clone()))
+        }
+        for (tp, w) in added {
+            s.partitions.insert(tp.clone(), w.clone())
+            out.send.push((tp.clone(), w.clone()))
+        }
+    }
+    s.names = if out.has_ids { names } else { Map.new<kafka.wire.Uuid, str>() }
+    s.partitions.for_each({ tp, w => out.offsets.insert(tp.clone(), w.offset) })
+    out
+}
+
+/// What the session makes of an answer: the name of each topic in it. Nothing when the answer
+/// cannot be used, and then the next request starts a new session.
+pub fn Session.answered(mut s: Session, answer: kafka.messages.FetchResponse, version: i16) -> bool {
+    if answer.error_code != 0 {
+        if answer.error_code == NOT_FOUND { s.restart() } else { s.epoch = NEW }
+        return false
+    }
+    let count = 0u64
+    let fits = true
+    for t in answer.responses {
+        let name = s.name_of(t, version)
+        if version >= 13 && t.topic_id != kafka.wire.NO_UUID && name is .None { fits = false }
+        if name is .Some(topic) {
+            for p in t.partitions {
+                count += 1
+                if !s.partitions.contains(kafka.cluster.TopicPartition { topic: topic.clone(), partition: p.partition_index }) { fits = false }
+            }
+        }
+    }
+    if s.is_full() {
+        if count == 0 && answer.throttle_time_ms > 0 {
+            s.restart()
+            return false
+        }
+        if !fits || count != s.partitions.len() {
+            s.restart()
+            return false
+        }
+        s.id = answer.session_id
+        s.epoch = if answer.session_id == 0 { NEW } else { 1 }
+        return true
+    }
+    if !fits {
+        s.epoch = NEW
+        return false
+    }
+    if answer.session_id == 0 { s.restart() } else { s.epoch = if s.epoch == i32.MAX { 1 } else { s.epoch + 1 } }
+    true
+}
+
+priv const NOT_FOUND: i16 = 70
+
+pub fn Session.name_of(s: Session, t: kafka.messages.FetchResponse.FetchableTopicResponse, version: i16) -> Option<str> {
+    if version < 13 { .Some(t.topic.clone()) } else { s.names.lookup(t.topic_id) }
+}
+
+priv fn Session.restart(mut s: Session) {
+    s.id = 0
+    s.epoch = NEW
+}
+
+/// The request did not get an answer: the next one replaces the session.
+pub fn Session.failed(mut s: Session) { s.epoch = NEW }
+
+/// The next request, for no partitions, ends the session.
+pub fn Session.finish(mut s: Session) { s.epoch = LAST }
+
+pub fn Session.assigned(s: Session) -> Vec<kafka.cluster.TopicPartition> { s.partitions.keys() }

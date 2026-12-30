@@ -1,0 +1,402 @@
+/// Which partitions to fetch from which broker, and handing out what came back. The rules are
+/// derived from Apache Kafka 4.4.0 (Apache License 2.0), `AbstractFetch` and `FetchCollector`.
+namespace kafka.consumer
+
+pub struct Fetcher {
+    priv sessions: Map<i32, Session>
+    /// Brokers that have not answered yet.
+    priv busy: Set<i32>
+    priv current: Option<Fetched> = .None
+    priv buffer: Vec<Fetched> = []
+    /// Brokers whose sessions are being ended.
+    pub ending: Vec<i32> = []
+    /// The answers that the user does not have all of.
+    priv open: Map<u64, Open>
+    priv last_answer: u64 = 0
+    /// What the last calls handed out. It counts once it is certain that the caller could use it.
+    priv done: Vec<Fetched> = []
+    priv reached: Vec<Reached> = []
+    facts: Vec<Fact> = []
+}
+
+/// What the user got of one answer, and how many of its partitions are left.
+priv struct Open { left: u64, topics: Vec<(str, Amount)> = [] }
+
+/// How far the user got in a partition, from the offset `start` on.
+priv struct Reached { tp: kafka.cluster.TopicPartition, start: i64, lag: Option<i64>, lead: Option<i64> }
+
+/// Records of one partition, and where to go on after them.
+pub struct Taken {
+    pub tp: kafka.cluster.TopicPartition
+    pub records: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>
+    /// The position that these records were read from, and the one after them.
+    pub start: OffsetAndMetadata
+    pub next: OffsetAndMetadata
+}
+
+pub struct Collected { pub parts: Vec<Taken> = [], pub count: u64 = 0, pub advanced: bool = false }
+
+pub fn Collected.is_empty(c: Collected) -> bool { c.count == 0 && !c.advanced }
+
+pub fn Fetcher.new() -> Fetcher { Fetcher { sessions: Map.new<i32, Session>(), busy: Set.new<i32>(), open: Map.new<u64, Open>() } }
+
+/// Counts what the last calls handed out.
+fn Fetcher.settle(mut f: Fetcher) {
+    for one in std.mem.replace(mut f.done, []) { f.count(one) }
+    for r in std.mem.replace(mut f.reached, []) { f.facts.push(.Reached { tp: r.tp.clone(), lag: r.lag, lead: r.lead }) }
+}
+
+priv fn Fetcher.count(mut f: Fetcher, one: Fetched) {
+    let .Some(open) = f.open.remove(one.answer) else { return }
+    open.left -= 1
+    let i = open.topics.find_index({ t => t.0 == one.tp.topic }) ?? open.topics.len()
+    if i == open.topics.len() { open.topics.push((one.tp.topic.clone(), Amount {})) }
+    open.topics[i].1.records += one.got.records
+    open.topics[i].1.bytes += one.got.bytes
+    if open.left > 0 { f.open.insert(one.answer, open) } else { f.facts.push(.Fetched { topics: open.topics }) }
+}
+
+priv const FETCH_LATEST_WITHOUT_IDS: i16 = 12
+
+/// Asks every broker that has no request and no unread answer for the partitions that need records.
+/// Whether anything was asked.
+pub fn Fetcher.ask(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, mut post: Post, o: Options, now: i64) -> bool fails { kafka.Error } {
+    let buffered = f.buffered()
+    let todo = s.fetchable()
+    todo.retain({ tp => !buffered.contains(tp) })
+    if todo.len() == 0 { return false }
+    let full: Vec<i32> = []
+    for tp in buffered.items_view().to_vec() {
+        if !s.is_fetchable(tp) { continue }
+        if source(mut s, mut c, tp, now) is .Some(node) { full.push(node.id) }
+    }
+    let nodes: std.OrderedMap<i32, kafka.cluster.Node> = std.OrderedMap.new<i32, kafka.cluster.Node>()
+    let wanted: Map<i32, Vec<(kafka.cluster.TopicPartition, Wanted)>> = Map.new<i32, Vec<(kafka.cluster.TopicPartition, Wanted)>>()
+    for tp in todo {
+        let .Some(node) = source(mut s, mut c, tp, now) else { continue }
+        let .Some(position) = s.position(tp) else { continue }
+        if c.is_waiting(node.id, now) {
+            if c.refusal(node.id) is .Some(e) { fail e }
+            continue
+        }
+        if f.busy.contains(node.id) || full.contains(node.id) { continue }
+        nodes.insert(node.id, node.clone())
+        let list = wanted.remove(node.id) ?? []
+        list.push((tp.clone(), Wanted {
+            topic_id: if c.metadata.topic(tp.topic) is .Some(t) { t.id } else { kafka.wire.NO_UUID }
+            offset: position.offset, max_bytes: o.max_partition_fetch_bytes, leader_epoch: position.leader.epoch
+        }))
+        wanted.insert(node.id, list)
+    }
+    for (id, node) in nodes.entries() {
+        let session = f.sessions.remove(id) ?? Session.new()
+        let next = session.next(wanted.lookup(id) ?? [])
+        f.sessions.insert(id, session)
+        let _ = f.busy.insert(id)
+        post.push(Outgoing {
+            node: node.clone(), what: .Fetch { body: request_of(next, o), latest: if next.has_ids { kafka.messages.FetchRequest.API.max } else { FETCH_LATEST_WITHOUT_IDS } }
+            tag: .Fetch { node: id, offsets: next.offsets }, since: now, timeout_ms: o.request_timeout_ms
+        })
+    }
+    nodes.len() > 0
+}
+
+/// The broker to read a partition from: the preferred replica while it is online, else the leader.
+priv fn source(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition, now: i64) -> Option<kafka.cluster.Node> {
+    let .Some(position) = s.position(tp) else { return .None }
+    let .Some(leader) = position.leader.node else {
+        c.metadata.want(false)
+        return .None
+    }
+    let .Some(replica) = s.preferred(tp, now) else { return .Some(leader) }
+    if c.metadata.partition(tp) is .Some(p) && p.replicas.contains(replica) && !p.offline.contains(replica) {
+        if c.metadata.node(replica) is .Some(node) { return .Some(node) }
+    }
+    stale(mut s, mut c, tp)
+    .Some(leader)
+}
+
+priv fn stale(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition) {
+    c.metadata.want(false)
+    let _ = s.forget_preferred(tp)
+}
+
+priv fn request_of(next: SessionRequest, o: Options) -> kafka.messages.FetchRequest {
+    let topics: Vec<kafka.messages.FetchRequest.FetchTopic> = []
+    for (tp, w) in next.send {
+        if topics.len() == 0 || topics[topics.len() - 1].topic != tp.topic {
+            topics.push(kafka.messages.FetchRequest.FetchTopic { topic: tp.topic.clone(), topic_id: w.topic_id })
+        }
+        topics[topics.len() - 1].partitions.push(kafka.messages.FetchRequest.FetchPartition {
+            partition: tp.partition, current_leader_epoch: w.leader_epoch ?? -1, fetch_offset: w.offset, partition_max_bytes: w.max_bytes
+        })
+    }
+    let forgotten: Vec<kafka.messages.FetchRequest.ForgottenTopic> = []
+    let gone = next.forget.clone()
+    if next.has_ids { gone.append_cloned(next.replace) }
+    for one in gone {
+        let i = forgotten.find_index({ t => t.topic == one.tp.topic && t.topic_id == one.id }) ?? forgotten.len()
+        if i == forgotten.len() { forgotten.push(kafka.messages.FetchRequest.ForgottenTopic { topic: one.tp.topic.clone(), topic_id: one.id }) }
+        forgotten[i].partitions.push(one.tp.partition)
+    }
+    kafka.messages.FetchRequest {
+        max_wait_ms: o.fetch_max_wait_ms, min_bytes: o.fetch_min_bytes, max_bytes: o.fetch_max_bytes
+        isolation_level: if o.isolation == .ReadCommitted { 1 } else { 0 }
+        session_id: next.id, session_epoch: next.epoch, topics, forgotten_topics_data: forgotten, rack_id: o.client_rack.clone()
+    }
+}
+
+/// Ends every session, when the consumer closes.
+pub fn Fetcher.finish(mut f: Fetcher, mut c: kafka.cluster.Cluster<Tag>, mut post: Post, o: Options, now: i64) {
+    let ids = f.sessions.keys_view().to_vec()
+    for id in ids {
+        let session = f.sessions.remove(id) ?? Session.new()
+        session.finish()
+        let .Some(node) = c.metadata.node(id) else { continue }
+        if c.is_waiting(id, now) { continue }
+        let next = session.next([])
+        f.ending.push(id)
+        post.push(Outgoing {
+            node, what: .Fetch { body: request_of(next, o), latest: if next.has_ids { kafka.messages.FetchRequest.API.max } else { FETCH_LATEST_WITHOUT_IDS } }
+            tag: .EndSession { node: id }, since: now, timeout_ms: o.request_timeout_ms
+        })
+    }
+}
+
+/// A broker heard that its session ended, or cannot be told.
+pub fn Fetcher.ended(mut f: Fetcher, node: i32) { f.ending.retain({ id => id != node }) }
+
+/// Takes an answer in. The partitions whose leader changed are returned.
+pub fn Fetcher.answered(mut f: Fetcher, node: i32, offsets: Map<kafka.cluster.TopicPartition, i64>, move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>) -> Vec<kafka.cluster.TopicPartition> {
+    let _ = f.busy.remove(node)
+    let .Some(session) = f.sessions.remove(node) else { return [] }
+    let version = if outcome is .Answered { version, .. } { version } else { 0i16 }
+    let got = try { read<kafka.messages.FetchResponse>(move outcome)? }
+    match move got {
+        .Err(_) => {
+            session.failed()
+            for tp in session.assigned() { let _ = s.forget_preferred(tp) }
+            f.sessions.insert(node, session)
+            []
+        }
+        .Ok(answer) => {
+            let usable = session.answered(answer, version)
+            if !usable {
+                if answer.error_code == SESSION_TOPIC_ID { c.metadata.want(false) }
+                f.sessions.insert(node, session)
+                return []
+            }
+            f.last_answer += 1
+            let count = 0u64
+            let moves: Vec<kafka.cluster.Moved> = []
+            for t in answer.responses {
+                let .Some(topic) = session.name_of(t, version) else { continue }
+                for p in t.partitions {
+                    let tp = kafka.cluster.TopicPartition { topic: topic.clone(), partition: p.partition_index }
+                    let .Some(offset) = offsets.lookup(tp) else { continue }
+                    if (p.error_code == NOT_LEADER || p.error_code == FENCED_EPOCH) && p.current_leader.leader_id != -1 && p.current_leader.leader_epoch != -1 {
+                        moves.push(kafka.cluster.Moved { to: tp.clone(), leader: p.current_leader.leader_id, epoch: p.current_leader.leader_epoch })
+                    }
+                    let one = Fetched.of(tp, offset, p.clone())
+                    one.answer = f.last_answer
+                    f.buffer.push(move one)
+                    count += 1
+                }
+            }
+            if count > 0 { f.open.insert(f.last_answer, Open { left: count }) }
+            f.sessions.insert(node, session)
+            if moves.len() == 0 { return [] }
+            c.metadata.moved(moves, answer.node_endpoints.map({ e => kafka.cluster.Node { id: e.node_id, host: e.host.clone(), port: e.port, rack: e.rack.clone() } }))
+        }
+    }
+}
+
+priv const NOT_LEADER: i16 = 6
+priv const FENCED_EPOCH: i16 = 74
+priv const SESSION_TOPIC_ID: i16 = 106
+
+pub fn Fetcher.buffered(f: Fetcher) -> Set<kafka.cluster.TopicPartition> {
+    let out: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+    if f.current is .Some(one) && !one.is_done { let _ = out.insert(one.tp.clone()) }
+    for one in f.buffer { let _ = out.insert(one.tp.clone()) }
+    out
+}
+
+/// Whether records of a partition that may be read wait here.
+pub fn Fetcher.has_records(f: Fetcher, s: Positions) -> bool { f.buffer.any({ one => s.is_fetchable(one.tp) }) }
+
+pub fn Fetcher.is_busy(f: Fetcher) -> bool { f.busy.len() > 0 }
+
+/// Drops what was fetched for partitions that are not in `keep`.
+pub fn Fetcher.retain(mut f: Fetcher, keep: [kafka.cluster.TopicPartition]) {
+    let kept: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+    for tp in keep { let _ = kept.insert(tp.clone()) }
+    let left: Vec<Fetched> = []
+    for one in std.mem.replace(mut f.buffer, []) { if kept.contains(one.tp) { left.push(one.clone()) } else { f.count(one) } }
+    f.buffer = left
+    let is_dropped = if f.current is .Some(one) { !kept.contains(one.tp) } else { false }
+    if is_dropped { if std.mem.replace(mut f.current, .None) is .Some(one) { f.count(one) } }
+}
+
+/// Up to `max.poll.records` records from what was fetched, moving the positions past them.
+/// A failure is kept for the next call when there are records to return first.
+pub fn Fetcher.collect(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, o: Options, now: i64) -> Collected fails { kafka.Error } {
+    let out = Collected {}
+    let left = o.max_poll_records.to_u64()
+    let paused: Vec<Fetched> = []
+    let failure: Option<kafka.Error> = .None
+    while left > 0 {
+        let took = try { f.step(mut s, mut c, mut out, mut paused, left, o, now)? }
+        match move took {
+            .Err(e) => {
+                failure = .Some(e.clone())
+                break
+            }
+            .Ok(.None) => break
+            .Ok(.Some(n)) => left -= n
+        }
+    }
+    while paused.len() > 0 { f.buffer.push(paused.remove(0) catch { _ => break }) }
+    if out.is_empty() { if failure is .Some(e) { fail e } }
+    out
+}
+
+/// One step of `collect`: how many records it gave, or nothing when there is nothing left to read.
+priv fn Fetcher.step(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, mut out: Collected, mut paused: Vec<Fetched>, left: u64, o: Options, now: i64) -> Option<u64> fails { kafka.Error } {
+    let has_current = if f.current is .Some(one) { !one.is_done } else { false }
+    if !has_current {
+        if f.buffer.len() == 0 { return .None }
+        if !f.buffer[0].is_ready {
+            let ready = f.prepare(mut s, mut c, o, now) catch { e => {
+                if out.is_empty() && f.buffer[0].size() == 0 { f.count(f.buffer.remove(0) catch { _ => return .None }) }
+                fail e
+            } }
+            if !ready {
+                f.count(f.buffer.remove(0) catch { _ => return .None })
+                return .Some(0)
+            }
+        }
+        f.current = .Some(f.buffer.remove(0) catch { _ => return .None })
+        return .Some(0)
+    }
+    let .Some(one) = std.mem.replace(mut f.current, .None) else { return .None }
+    let fetched = one
+    if s.is_paused(fetched.tp) {
+        paused.push(move fetched)
+        return .Some(0)
+    }
+    let taken = try { read_from(mut fetched, mut s, left, o)? }
+    if fetched.is_done { f.done.push(move fetched) } else { f.current = .Some(move fetched) }
+    let part = (move taken)?
+    let .Some(p) = move part else { return .Some(0) }
+    let (records, advanced, start, next) = move p
+    f.reached.push(Reached { tp: next.0.clone(), start: start.offset, lag: s.lag(next.0, o.isolation)?, lead: s.lead(next.0) })
+    let n = records.len()
+    if n == 0 && !advanced { return .Some(0) }
+    out.count += n
+    if advanced { out.advanced = true }
+    let tp = next.0
+    let at = out.parts.find_index({ q => q.tp == tp }) ?? out.parts.len()
+    if at == out.parts.len() { out.parts.push(Taken { tp, records: [], start, next: next.1.clone() }) }
+    out.parts[at].records.append_move(move records)
+    out.parts[at].next = next.1
+    .Some(n)
+}
+
+/// Reads on from one answer, if the user still is where it starts.
+priv fn read_from(mut one: Fetched, mut s: Positions, left: u64, o: Options) -> Option<(Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>, bool, OffsetAndMetadata, (kafka.cluster.TopicPartition, OffsetAndMetadata))> fails { kafka.Error } {
+    let position = s.position(one.tp)
+    if !s.is_fetchable(one.tp) || (position ?? Position { offset: -1 }).offset != one.offset {
+        one.finish(mut s)
+        return .None
+    }
+    let .Some(at) = move position else { return .None }
+    let records = one.take(left, Reading { check_crcs: o.check_crcs, isolation: o.isolation })?
+    let advanced = one.offset > at.offset
+    if advanced { s.advance(one.tp, Position { offset: one.offset, epoch: one.epoch, leader: at.leader })? }
+    let next = (one.tp.clone(), OffsetAndMetadata { offset: one.offset, epoch: one.epoch })
+    if one.is_exhausted { one.finish(mut s) }
+    .Some((move records, advanced, OffsetAndMetadata { offset: at.offset, epoch: at.epoch }, next))
+}
+
+/// Gives the other partitions their turn, if this one gave something.
+priv fn Fetched.finish(mut f: Fetched, mut s: Positions) {
+    if f.is_done { return }
+    f.is_done = true
+    if f.gave { s.move_to_end(f.tp) }
+}
+
+/// Looks at the first answer in the buffer before its records are read. False when it is of no use.
+priv fn Fetcher.prepare(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, o: Options, now: i64) -> bool fails { kafka.Error } {
+    let tp = f.buffer[0].tp.clone()
+    let offset = f.buffer[0].offset
+    let code = f.buffer[0].error
+    if !s.has_valid(tp) {
+        if code != 0 { s.move_to_end(tp) }
+        return false
+    }
+    if code != 0 {
+        s.move_to_end(tp)
+        refused(mut s, mut c, tp, offset, code)?
+        return false
+    }
+    if (s.position(tp) ?? Position { offset: -1 }).offset != offset { return false }
+    if f.buffer[0].is_stuck()? {
+        fail problem(.Kafka, "Failed to make progress reading messages at $tp=$offset. Received a non-empty fetch response from the server, but no complete records were found.")
+    }
+    s.saw_ends(tp, f.buffer[0].ends)
+    if f.buffer[0].preferred is .Some(replica) { s.prefer(tp, replica, plus(now, o.metadata_max_age_ms)) }
+    f.buffer[0].is_ready = true
+    true
+}
+
+/// What a consumer does with the error of one partition.
+priv fn refused(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition, offset: i64, code: i16) fails { kafka.Error } {
+    match code {
+        // Not the leader, replica not available, storage error, fenced epoch, offset not available,
+        // unknown topic, unknown topic id, inconsistent topic id.
+        6 | 9 | 56 | 74 | 78 | 3 | 100 | 103 => stale(mut s, mut c, tp)
+        1 => {
+            if s.forget_preferred(tp) is .Some(_) { return }
+            let .Some(position) = s.position(tp) else { return }
+            if position.offset != offset { return }
+            if s.default_reset == .None { fail problem(.OffsetOutOfRange, "Fetch position $position is out of range for partition $tp") }
+            let how = s.default_reset
+            s.request_reset(tp, how)?
+        }
+        29 => fail problem(.TopicAuthorization, "Not authorized to access topics: [${tp.topic}]")
+        75 | -1 => {}
+        2 => fail problem(.Kafka, "Encountered corrupt message when fetching offset $offset for topic-partition $tp")
+        _ => fail problem(.IllegalState, "Unexpected error code $code while fetching at offset $offset from topic-partition $tp")
+    }
+}
+
+/// Records that the caller could not use go back to where they came from: the position of each of
+/// these partitions is again `start`.
+pub fn Fetcher.put_back(mut f: Fetcher, mut s: Positions, move parts: Vec<Taken>, isolation: Isolation) fails { kafka.Error } {
+    let left = move parts
+    while left.len() > 0 {
+        let Taken { tp, records, start, .. } = left.pop() catch { _ => break }
+        if records.len() == 0 { continue }
+        let leader = (s.position(tp) ?? Position { offset: start.offset }).leader
+        if s.has_valid(tp) { s.advance(tp, Position { offset: start.offset, epoch: start.epoch, leader })? }
+        // As if the user had come only as far as the record before these.
+        f.reached.retain({ r => r.tp != tp || r.start < start.offset })
+        for r in mut f.reached {
+            if r.tp != tp { continue }
+            r.lag = s.lag(tp, isolation)?
+            r.lead = s.lead(tp)
+        }
+        let is_current = if f.current is .Some(one) { one.tp == tp } else { false }
+        if !is_current {
+            let .Some(i) = f.done.find_index({ one => one.tp == tp && one.got.records > 0 }) else { continue }
+            let again = f.done.remove(i) catch { _ => continue }
+            if f.current is .Some(one) && !one.is_done { f.buffer.insert(0, one.clone()) catch { _ => continue } }
+            f.current = .Some(move again)
+        }
+        let .Some(one) = std.mem.replace(mut f.current, .None) else { continue }
+        let fetched = one
+        fetched.put_back(move records, start)
+        f.current = .Some(move fetched)
+    }
+}

@@ -1,0 +1,35 @@
+namespace kafka.assign
+
+priv fn crowded_key(mut d: kafka.javarandom.Dice) -> str {
+    match d.below(3) {
+        0 => "k${d.below(1000)}"
+        1 => std.text.from_scalar((5 + 64 * d.below(200)).to_u32())
+        _ => {
+            let key = ""
+            for _ in 0..5 { key.push(["Aa", "BB"][d.below(2)]) }
+            key.push("${d.below(3)}")
+            key
+        }
+    }
+}
+
+test "a walk has the order of Java's HashMap for 500 maps in which many keys share a place" {
+    provide { std.sys.SystemFs } {
+        let d = kafka.javarandom.Dice.new(7)
+        let row: u64 = 0
+        for line in std.sys.Fs.read_text("kafka/testdata/assign_maps.txt")?.lines() {
+            let map: Walk<str> = if d.one(3) { walk_with_room(d.below(100)) } else { walk() }
+            let compute = d.one(2)
+            for _ in 0..1 + d.below(150) {
+                let key = crowded_key(mut d)
+                let hash = hash_of(key)
+                if compute { map.compute(key, hash) } else { map.put(key, hash) }
+            }
+            let all = ""
+            for key in map.order_by({ a, b => compare(a, b) == .Less }) { all.push("$key,") }
+            assert "$row ${kafka.javarandom.hex(std.hash.crc32(std.bytes.of_str(all)))}" == "$row $line"
+            row += 1
+        }
+        assert row == 500
+    }
+}

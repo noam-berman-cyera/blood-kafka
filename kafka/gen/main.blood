@@ -1,0 +1,50 @@
+/// Writes the messages of Kafka's protocol from Kafka's own definition files.
+namespace kafka_gen
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 3 || !(args[0] == "generate" || args[0] == "check") {
+        std.sys.Stdio.eprintln("usage: generate|check <definitions folder> <messages folder>")
+        return 1
+    }
+    try {
+        let stale: u64 = 0
+        for file in files(args[1])? {
+            let path = std.path.join(args[2], file.0)
+            let now = std.sys.Fs.read_text(path) catch { _ => "" }
+            if now == file.1 { continue }
+            stale += 1
+            std.sys.Stdio.eprintln(if args[0] == "check" { "$path is out of date" } else { "wrote $path" })
+            if args[0] == "generate" { std.sys.write_text(path, file.1) catch { e => fail Failed.File { path, why: "$e" } } }
+        }
+        if args[0] == "check" && stale > 0 { 1 } else { 0 }
+    } catch { e => {
+        std.sys.Stdio.eprintln("$e")
+        1
+    } }
+}
+
+/// Every file to write, by name.
+priv fn files(folder: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Failed } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) catch { e => fail .File { path: folder.clone(), why: "$e" } } {
+        if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let groups: std.OrderedMap<str, Vec<Definition>> = std.OrderedMap.new()
+    for name in names {
+        let path = std.path.join(folder, name)
+        let text = std.sys.Fs.read_text(path) catch { _ => fail .File { path, why: "cannot be read" } }
+        let one = Definition.parse(text)?
+        let base = snake(if one.key is .None { one.name.clone() } else { one.name.replace("Request", "").replace("Response", "") })
+        let group = groups.remove(base) ?? []
+        group.push(one)
+        groups.insert(base, group)
+    }
+    let out: Vec<(str, str)> = []
+    for pair in std.OrderedMap.into_entries(move groups) { out.push(("${pair.0}.blood", render(pair.1))) }
+    let all: Vec<str> = []
+    for name in names { all.push(name.replace(".json", "")) }
+    out.push(("messages_tests.blood", render_tests(all)))
+    out
+}

@@ -1,0 +1,134 @@
+/// The `range` and `roundrobin` assignors.
+/// Derived from RangeAssignor.java and RoundRobinAssignor.java of Apache Kafka 4.4.0 (Apache License 2.0).
+namespace kafka.assign
+
+/// Static members first, by their instance id; the others by their member id.
+priv fn sort_by_instance(mut members: Vec<u64>, g: Group) {
+    members.sort_by { a, b =>
+        match (g.instances[a], g.instances[b]) {
+            (.Some(x), .Some(y)) => compare(x, y)
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => a.cmp(b)
+        }
+    }
+}
+
+priv fn round_robin(g: Group) -> Vec<Assigned> {
+    let held: Vec<Vec<At>> = Vec.filled(g.ids.len(), [])
+    let line = g.walk.clone()
+    sort_by_instance(mut line, g)
+    let turn: u64 = 0
+    for t in 0..g.topics.len() {
+        // Java counts the partitions here and does not look at their numbers.
+        for p in 0..g.partitions[t].len() {
+            while !g.wants[line[turn]].contains(t) { turn = (turn + 1) % line.len() }
+            held[line[turn]].push(At { topic: t, partition: p.to_i32() })
+            turn = (turn + 1) % line.len()
+        }
+    }
+    g.answer(g.walk_again(g.walk, walk()), held)
+}
+
+/// One topic, while it is shared out.
+priv struct Share {
+    topic: u64
+    /// Who wants it, in the order in which they get their ranges.
+    takers: Vec<u64>
+    taken: Vec<u64>
+    left: Vec<At>
+    each: u64
+    /// How many takers can still get one more than `each`.
+    extra: u64
+    /// The partitions whose racks are looked at: none if no taker has a rack.
+    in_racks: u64
+    racks_matter: bool
+}
+
+priv fn Share.room(s: Share, taker: u64) -> u64 {
+    let most = s.each + if s.extra > 0 { 1 } else { 0 }
+    if most > s.taken[taker] { most - s.taken[taker] } else { 0 }
+}
+
+priv fn Share.give(mut s: Share, taker: u64, partitions: Vec<At>, mut held: Vec<Vec<At>>) {
+    for at in partitions { held[s.takers[taker]].push(at) }
+    s.taken[taker] += partitions.len()
+    if s.taken[taker] > s.each && s.extra > 0 { s.extra -= 1 }
+    s.left.retain { at => !partitions.contains(at) }
+}
+
+priv fn Share.give_ranges(mut s: Share, g: Group, near_only: bool, mut held: Vec<Vec<At>>) {
+    for taker in 0..s.takers.len() {
+        if s.left.is_empty() { return }
+        let room = s.room(taker)
+        let range: Vec<At> = []
+        for at in s.left {
+            if range.len() == room { break }
+            if !near_only || g.near(s.takers[taker], at) { range.push(at) }
+        }
+        if !range.is_empty() { s.give(taker, range, mut held) }
+    }
+}
+
+/// Topics with the same takers and as many partitions: partition 0 of all of them goes to one
+/// member that is near all of these, and so on.
+priv fn give_together(mut shares: Vec<Share>, together: [u64], g: Group, mut held: Vec<Vec<At>>) {
+    let takers = shares[together[0]].takers.clone()
+    let open = [taker for taker in 0..takers.len()]
+    for p in 0..shares[together[0]].in_racks {
+        let found = open.find_index { taker =>
+            let fits = true
+            for i in together {
+                if shares[i].room(taker) == 0 || !g.near(takers[taker], At { topic: shares[i].topic, partition: p.to_i32() }) { fits = false }
+            }
+            fits
+        }
+        let .Some(at) = found else { continue }
+        let taker = open[at]
+        let more = false
+        for i in together {
+            let one = At { topic: shares[i].topic, partition: p.to_i32() }
+            shares[i].give(taker, [one], mut held)
+        }
+        for i in together { if shares[i].room(taker) > 0 { more = true } }
+        if !more { let _ = try { open.remove(at)? } }
+        if open.is_empty() { return }
+    }
+}
+
+priv fn range(g: Group) -> Vec<Assigned> {
+    let shares: Vec<Share> = []
+    for t in g.known {
+        let takers = [m for m in g.walk if g.wants[m].contains(t)]
+        sort_by_instance(mut takers, g)
+        let left = [At { topic: t, partition: p } for p in g.partitions[t]]
+        let count = left.len()
+        let any_rack = takers.find_index({ m => g.racks[m] is .Some(_) }) is .Some(_)
+        shares.push(Share {
+            topic: t
+            taken: Vec.filled(takers.len(), 0)
+            each: count / takers.len()
+            extra: count % takers.len()
+            in_racks: if any_rack { count } else { 0 }
+            racks_matter: any_rack && g.racks_matter(takers, left)
+            takers
+            left
+        })
+    }
+    let held: Vec<Vec<At>> = Vec.filled(g.ids.len(), [])
+    let by_rack = shares.find_index({ s => s.racks_matter }) is .Some(_)
+    if by_rack {
+        let alike: std.Map<(Vec<u64>, u64), Vec<u64>> = std.Map.new()
+        for i in 0..shares.len() { alike.push_entry((shares[i].takers.clone(), shares[i].in_racks), i) }
+        for together in alike.values_view() {
+            if together.len() > 1 {
+                give_together(mut shares, together, g, mut held)
+            } else if shares[together[0]].racks_matter {
+                shares[together[0]].give_ranges(g, true, mut held)
+            }
+        }
+    }
+    for i in 0..shares.len() { shares[i].give_ranges(g, false, mut held) }
+    if by_rack { for m in 0..held.len() { held[m].sort() } }
+    g.answer(g.walk_again(g.walk, walk()), held)
+}

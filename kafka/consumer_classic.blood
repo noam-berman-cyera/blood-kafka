@@ -1,0 +1,726 @@
+/// The classic group protocol: joining, sharing the partitions out as the leader, heartbeats and
+/// leaving. As in Java a rebalance only goes on while the user polls. The rules are derived from
+/// Apache Kafka 4.4.0 (Apache License 2.0), `AbstractCoordinator`, `ConsumerCoordinator` and `Heartbeat`.
+namespace kafka.consumer
+
+@derive(Copy, Eq)
+priv enum MemberStage { Unjoined, Preparing, Completing, Stable }
+
+/// What came of the last request to join.
+priv enum Joining {
+    No
+    /// The assignors are asked what to say to the leader.
+    Asked
+    Sent
+    /// This member shares the partitions out, once it has the metadata of all topics.
+    Leading { members: Vec<kafka.assign.Member>, skip: bool }
+    Got { assignment: Vec<u8> }
+    Failed { error: kafka.Error }
+}
+
+/// How far the steps before a new join are.
+priv enum Preparing { No, Committing { id: u64, until: i64 }, Resting { until: i64, at: i64 }, Told { keep: Vec<kafka.cluster.TopicPartition> } }
+
+@derive(Copy, Eq)
+priv enum Completing { No, Revoked, Taking, Assigned }
+
+pub struct Classic {
+    priv stage: MemberStage = .Unjoined
+    pub generation: Generation = Generation {}
+    pub metadata: GroupMetadata = GroupMetadata { group_id: "" }
+    priv joining: Joining = .No
+    priv join_at: i64 = 0
+    priv preparing: Preparing = .No
+    priv completing: Completing = .No
+    priv first_error: Option<kafka.Error> = .None
+    priv must_join: bool = true
+    priv must_prepare: bool = true
+    priv reason: str = ""
+    priv is_leader: bool = false
+    /// The metadata that the last assignment was made with, on the leader.
+    priv assigned_with: Option<kafka.assign.Snapshot> = .None
+    priv snapshot: Option<kafka.assign.Snapshot> = .None
+    priv snapshot_version: u64 = 0
+    /// The subscription that the last join sent.
+    priv joined: Option<Vec<str>> = .None
+    /// Whether heartbeats are sent.
+    priv is_enabled: bool = false
+    priv failure: Option<kafka.Error> = .None
+    priv beat_at: i64 = 0
+    priv beat_failures: i64 = 0
+    priv session_until: i64 = 0
+    priv poll_until: i64 = 0
+}
+
+/// What a step of a call leads to.
+priv enum Turn {
+    Go
+    /// The group is not ready, but records that are here already may be handed out.
+    Rest
+    /// Nothing can be done before the coordinator is known.
+    Wait
+    Call { what: Callback }
+    Ask { what: AssignorCall }
+}
+
+priv fn own(tp: kafka.cluster.TopicPartition) -> kafka.assign.TopicPartition { kafka.assign.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }
+
+priv fn theirs(tp: kafka.assign.TopicPartition) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }
+
+/// What the user's thread has to have done by its assignors, which it owns.
+pub enum AssignorCall {
+    /// This member joins.
+    Join { mine: kafka.assign.Subscription }
+    /// This member shares the partitions out.
+    Lead { name: str, protocol: Option<kafka.assign.Protocol>, topics: Vec<kafka.partition.Topic>, members: Vec<kafka.assign.Member> }
+    /// This member got its part.
+    Took { name: str, assignment: kafka.assign.Assignment, generation: i32 }
+}
+
+pub enum AssignorAnswer {
+    Protocols { protocols: Result<Vec<(str, Vec<u8>)>, kafka.Error> }
+    Led { led: Result<kafka.assign.Led, kafka.Error> }
+    Took { error: Option<kafka.Error> }
+}
+
+pub fn AssignorCall.run(call: AssignorCall) -> AssignorAnswer needs { kafka.assign.Assignors } {
+    match call {
+        .Join { mine } => .Protocols { protocols: try { kafka.assign.join_protocols(mine)? } }
+        .Lead { name, protocol, topics, members } => .Led { led: try { kafka.assign.lead(name, protocol, topics, members)? } }
+        .Took { name, assignment, generation } => {
+            let told = try { kafka.assign.Assignors.on_assignment(name, assignment, generation)? }
+            .Took { error: if told is .Err(e) { .Some(e.clone()) } else { .None } }
+        }
+    }
+}
+
+/// Partitions in the order in which Java tells a listener about them.
+priv fn in_order(partitions: [kafka.cluster.TopicPartition]) -> Vec<kafka.cluster.TopicPartition> {
+    let all = partitions.to_vec().map({ tp => own(tp) })
+    all.sort()
+    all.map({ tp => theirs(tp) })
+}
+
+/// The topics as the assignors want them.
+priv fn topics_known(c: kafka.cluster.Cluster<Tag>) -> Vec<kafka.partition.Topic> {
+    let out: Vec<kafka.partition.Topic> = []
+    for (name, topic) in c.metadata.topics.entries() {
+        out.push(kafka.partition.Topic { name: name.clone(), partitions: topic.partitions.map({ p => kafka.partition.Partition {
+            id: p.partition
+            leader: if p.leader is .Some(id) { .Some(node_of(c, id)) } else { .None }
+            replicas: p.replicas.map({ id => node_of(c, id) })
+        } }) })
+    }
+    out
+}
+
+priv fn node_of(c: kafka.cluster.Cluster<Tag>, id: i32) -> kafka.partition.Node {
+    if c.metadata.node(id) is .Some(n) { kafka.partition.Node { id, rack: n.rack.clone() } } else { kafka.partition.Node { id, online: false } }
+}
+
+pub fn Core.request_rejoin(mut k: Core, reason: str) {
+    k.classic.reason = reason.clone()
+    k.classic.must_join = true
+}
+
+/// This member is out of the group. It forgets its id too, unless only its generation was wrong.
+pub fn Core.reset_member(mut k: Core, forget_id: bool, reason: str) {
+    k.classic.stage = .Unjoined
+    k.classic.generation = Generation { member: if forget_id { "" } else { k.classic.generation.member.clone() } }
+    k.request_rejoin(reason)
+    k.classic.must_prepare = true
+}
+
+/// Notes what the newest metadata changed for the subscription.
+pub fn Core.see_metadata(mut k: Core, mut c: kafka.cluster.Cluster<Tag>) {
+    if c.metadata.version <= k.classic.snapshot_version { return }
+    k.match_pattern(mut c)
+    k.classic.snapshot_version = c.metadata.version
+    let rack: Option<str> = if k.options.client_rack == "" { .None } else { .Some(k.options.client_rack.clone()) }
+    k.classic.snapshot = .Some(kafka.assign.Snapshot.of(c.metadata.version.to_i32(), rack, k.positions.metadata_topics(), topics_known(c)))
+}
+
+/// The topics that match the pattern now, if there is one.
+pub fn Core.match_pattern(mut k: Core, mut c: kafka.cluster.Cluster<Tag>) {
+    if !(k.positions.by is .Pattern { .. }) { return }
+    let found: Vec<str> = []
+    for (name, topic) in c.metadata.topics.entries() { if k.is_match(name, topic.internal) { found.push(name.clone()) } }
+    if k.positions.matched(found) { c.metadata.want_new_topics() }
+}
+
+pub fn Core.is_match(mut k: Core, topic: str, is_internal: bool) -> bool {
+    if is_internal && k.options.exclude_internal_topics { return false }
+    let made = if k.positions.by is .Pattern { pattern } { try { pattern.matches(topic)? } } else { return false }
+    match made {
+        .Ok(yes) => yes
+        .Err(e) => {
+            k.pattern_error = .Some(e.clone())
+            false
+        }
+    }
+}
+
+pub fn Core.must_rejoin(mut k: Core) -> bool {
+    if !k.positions.is_auto() { return false }
+    let is_outdated = if k.classic.assigned_with is .Some(then) && k.classic.snapshot is .Some(now) { !then.matches(now) } else { false }
+    if is_outdated {
+        if !k.classic.must_join { k.request_rejoin("cached metadata has changed") }
+        return true
+    }
+    if k.classic.joined is .Some(topics) && !same_topics(topics, k.positions.topics) {
+        if !k.classic.must_join { k.request_rejoin("subscription has changed") }
+        return true
+    }
+    k.classic.must_join || !(k.classic.joining is .No)
+}
+
+/// The classic group's part of a poll.
+pub fn Core.classic_turn(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: i64) -> Turn fails { kafka.Error } {
+    k.see_metadata(mut c)
+    if !k.positions.is_auto() { return .Go }
+    let returned = std.mem.replace(mut k.jobs[i].returned, .None)
+    let given = std.mem.replace(mut k.jobs[i].given, .None)
+    if k.classic.failure is .Some(e) {
+        let failure = e.clone()
+        k.classic.failure = .None
+        fail failure
+    }
+    k.classic.poll_until = plus(now, k.options.max_poll_interval_ms.to_i64())
+    if returned.is_none() && given.is_none() && k.coordinator(c) is .None {
+        k.check_coordinator()?
+        return .Wait
+    }
+    let round: i32 = 0
+    while k.must_rejoin() || returned.is_some() || given.is_some() {
+        round += 1
+        if round > 20 { return .Rest }
+        if given.is_none() && (k.classic.must_prepare || !(k.classic.preparing is .No)) {
+            match k.prepare(mut c, returned, now)? {
+                .Go => k.classic.must_prepare = false
+                other => return other
+            }
+            returned = .None
+        }
+        if now < k.classic.join_at { return .Rest }
+        match std.mem.replace(mut k.classic.joining, .No) {
+            .No => {
+                k.classic.joining = .Asked
+                k.classic.joined = .Some(k.positions.topics.clone())
+                return .Ask { what: .Join { mine: k.joining_with() } }
+            }
+            .Asked => {
+                if std.mem.replace(mut given, .None) is .Some(answer) && answer is .Protocols { protocols } {
+                    k.send_join(mut c, protocols.clone()?, now)
+                    return .Rest
+                }
+            }
+            .Leading { members, skip } => {
+                k.classic.joining = .Leading { members: members.clone(), skip }
+                if std.mem.replace(mut given, .None) is .Some(answer) && answer is .Led { led } {
+                    k.led(mut c, led.clone(), now)
+                    return .Rest
+                }
+                if c.metadata.is_wanted() { return .Rest }
+                k.see_metadata(mut c)
+                k.classic.is_leader = true
+                if !skip { return .Ask { what: .Lead { name: k.classic.generation.protocol.clone() ?? "", protocol: k.protocol, topics: topics_known(c), members } } }
+                k.classic.assigned_with = k.classic.snapshot.clone()
+                k.send_sync([], now)
+                return .Rest
+            }
+            .Failed { error } => {
+                k.classic.joining = .No
+                if error.kind != .MemberIdRequired { k.request_rejoin("rebalance failed due to ${error.kind.name()}") }
+                match error.kind {
+                    .UnknownMemberId | .IllegalGeneration | .RebalanceInProgress | .MemberIdRequired => {}
+                    _ => {
+                        if !error.kind.is_retriable() { fail error.clone() }
+                        k.classic.join_at = now + k.options.retry_backoff_ms
+                        return .Rest
+                    }
+                }
+            }
+            .Got { assignment } => {
+                k.classic.joining = .Got { assignment: assignment.clone() }
+                if k.classic.completing == .No && (k.classic.stage != .Stable || (k.classic.generation.id == -1 && k.classic.generation.protocol.is_none())) {
+                    k.reset_member(true, "rebalance failed since the generation/state was modified by heartbeat thread before the rebalance callback triggered")
+                    k.classic.joining = .No
+                    continue
+                }
+                match k.complete(mut c, assignment, returned, std.mem.replace(mut given, .None), now)? {
+                    .Go => {
+                        k.classic.joining = .No
+                        k.classic.must_prepare = true
+                    }
+                    other => return other
+                }
+                returned = .None
+            }
+            busy => {
+                k.classic.joining = busy.clone()
+                return .Rest
+            }
+        }
+    }
+    .Go
+}
+
+/// Before a join: commits what was read, and tells the listener which partitions go.
+pub fn Core.prepare(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, returned: Option<Option<kafka.Error>>, now: i64) -> Turn fails { kafka.Error } {
+    match k.classic.preparing.clone() {
+        .Told { keep } => {
+            let .Some(error) = returned else { return .Wait }
+            k.classic.preparing = .No
+            k.classic.must_prepare = false
+            if error is .Some(e) && e.kind == .Wakeup { fail e.clone() }
+            k.positions.assign_from_group(keep)
+            k.joined_anew()
+            if error is .Some(e) { fail callback_failed(e) }
+            return .Go
+        }
+        .No => {
+            let until = plus(now, k.options.max_poll_interval_ms.to_i64())
+            if k.options.auto_commit {
+                if k.protocol == .Some(kafka.assign.Protocol.Eager) { k.positions.mark_revoked(k.positions.assigned()) }
+                k.classic.preparing = .Committing { id: k.commit(mut c, .Prepare, k.positions.consumed(), until, now), until }
+            }
+        }
+        .Resting { until, at } => {
+            if now < at { return .Rest }
+            k.classic.preparing = .Committing { id: k.commit(mut c, .Prepare, k.positions.consumed(), until, now), until }
+        }
+        _ => {}
+    }
+    if k.classic.preparing is .Committing { id, until } {
+        let done = k.take_commit(id)
+        if done is .None && now < until { return .Rest }
+        if done is .Some(one) && one.error is .Some(e) && now < until && (e.kind.is_retriable() || e.kind == .RetriableCommitFailed) {
+            k.classic.preparing = .Resting { until, at: now + k.options.retry_backoff_ms }
+            return .Rest
+        }
+        if done is .None { k.drop_commit(id) }
+        k.classic.preparing = .No
+    }
+    let had = k.positions.assigned()
+    let generation = k.classic.generation
+    if generation.id == -1 || generation.member == "" {
+        if had.len() > 0 {
+            k.classic.preparing = .Told { keep: [] }
+            return .Call { what: .Lost { partitions: in_order(had) } }
+        }
+    } else if k.protocol == .Some(kafka.assign.Protocol.Cooperative) {
+        let gone = had.filter({ tp => !k.positions.topics.contains(tp.topic) })
+        if gone.len() > 0 {
+            k.classic.preparing = .Told { keep: had.filter({ tp => k.positions.topics.contains(tp.topic) }) }
+            return .Call { what: .Revoked { partitions: in_order(gone) } }
+        }
+    } else {
+        k.classic.preparing = .Told { keep: [] }
+        return .Call { what: .Revoked { partitions: in_order(had) } }
+    }
+    k.joined_anew()
+    .Go
+}
+
+pub fn Core.joined_anew(mut k: Core) {
+    k.classic.is_leader = false
+    k.positions.group_topics = []
+}
+
+priv fn callback_failed(e: kafka.Error) -> kafka.Error { kafka.Error { kind: .Kafka, message: "User rebalance callback throws an error", cause: "$e" } }
+
+/// Takes the new assignment over and tells the listener.
+pub fn Core.complete(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, bytes: Vec<u8>, returned: Option<Option<kafka.Error>>, given: Option<AssignorAnswer>, now: i64) -> Turn fails { kafka.Error } {
+    if returned is .Some(ended) && ended is .Some(e) {
+        if e.kind == .Wakeup {
+            k.classic.completing = .No
+            k.classic.first_error = .None
+            fail e.clone()
+        }
+        if k.classic.first_error.is_none() { k.classic.first_error = .Some(e.clone()) }
+    }
+    if k.classic.completing == .Assigned {
+        if returned is .None { return .Wait }
+        k.classic.completing = .No
+        if std.mem.replace(mut k.classic.first_error, .None) is .Some(e) { fail if e.kind.is_a(.Kafka) { e } else { callback_failed(e) } }
+        return .Go
+    }
+    let name = k.classic.generation.protocol.clone() ?? ""
+    let assignment = kafka.assign.received(bytes)?
+    let now_mine: Vec<kafka.cluster.TopicPartition> = assignment.partitions.map({ tp => theirs(tp) })
+    let owned = k.positions.assigned()
+    if k.classic.completing == .No {
+        if !k.classic.is_leader { k.classic.assigned_with = .None }
+        k.classic.metadata = GroupMetadata { group_id: k.group_name(), generation: k.classic.generation.id, member_id: k.classic.generation.member.clone(), instance_id: k.options.group_instance_id.clone() }
+        if !k.positions.fits(now_mine) {
+            k.request_rejoin("received assignment does not match the current subscription")
+            return .Go
+        }
+        let gone = owned.filter({ tp => !now_mine.contains(tp) })
+        if k.protocol == .Some(kafka.assign.Protocol.Cooperative) && gone.len() > 0 {
+            k.classic.completing = .Revoked
+            return .Call { what: .Revoked { partitions: in_order(gone) } }
+        }
+    } else if k.classic.completing == .Revoked {
+        if returned is .None { return .Wait }
+        k.request_rejoin("need to revoke partitions and re-join")
+    }
+    if k.classic.completing != .Taking {
+        k.widen(mut c, now_mine)
+        k.classic.completing = .Taking
+        return .Ask { what: .Took { name, assignment, generation: k.classic.generation.id } }
+    }
+    if given is .Some(answer) && answer is .Took { error } && k.classic.first_error.is_none() { k.classic.first_error = error.clone() }
+    if k.options.auto_commit { k.group.auto_at = now + k.options.auto_commit_interval_ms.to_i64() }
+    k.positions.assign_from_group(in_order(now_mine))
+    k.classic.completing = .Assigned
+    .Call { what: .Assigned { partitions: in_order(now_mine.filter({ tp => !owned.contains(tp) })) } }
+}
+
+/// The leader can know topics of a pattern that this member has not seen yet.
+pub fn Core.widen(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) {
+    if !(k.positions.by is .Pattern { .. }) { return }
+    let joined = k.classic.joined.clone() ?? []
+    let added: Vec<str> = []
+    for tp in partitions { if !joined.contains(tp.topic) && !added.contains(tp.topic) { added.push(tp.topic.clone()) } }
+    if added.len() == 0 { return }
+    let topics = k.positions.topics.clone()
+    for t in added {
+        topics.push(t.clone())
+        joined.push(t.clone())
+    }
+    if k.positions.matched(topics) { c.metadata.want_new_topics() }
+    k.classic.joined = .Some(joined)
+}
+
+/// What this member tells the leader.
+pub fn Core.joining_with(k: Core) -> kafka.assign.Subscription {
+    kafka.assign.Subscription {
+        topics: k.positions.topics.clone(), owned: k.positions.assigned().map({ tp => own(tp) })
+        generation: if k.classic.generation.id >= 0 { .Some(k.classic.generation.id) } else { .None }
+        rack: if k.options.client_rack == "" { .None } else { .Some(k.options.client_rack.clone()) }
+    }
+}
+
+pub fn Core.send_join(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, offered: [(str, Vec<u8>)], now: i64) {
+    k.classic.joining = .No
+    let .Some(node) = k.coordinator(c) else { return }
+    k.classic.stage = .Preparing
+    if k.diary.rebalance_began.is_none() { k.diary.begin_rebalance(now) }
+    let o = k.options.clone()
+    let protocols: Vec<kafka.messages.JoinGroupRequest.JoinGroupRequestProtocol> = []
+    for (name, metadata) in offered { protocols.push(kafka.messages.JoinGroupRequest.JoinGroupRequestProtocol { name: name.clone(), metadata: metadata.clone() }) }
+    k.classic.joining = .Sent
+    k.post.push(Outgoing {
+        node, tag: .Join { was: k.classic.generation.clone() }, since: now
+        timeout_ms: std.num.max<i64>(o.request_timeout_ms, o.max_poll_interval_ms.to_i64() + 5_000)
+        what: .Join { body: kafka.messages.JoinGroupRequest {
+            group_id: k.group_name(), session_timeout_ms: o.session_timeout_ms, rebalance_timeout_ms: o.max_poll_interval_ms
+            member_id: k.classic.generation.member.clone(), group_instance_id: o.group_instance_id.clone(), protocol_type: kafka.assign.PROTOCOL_TYPE, protocols
+            reason: .Some(short(k.classic.reason))
+        } }
+    })
+}
+
+/// A reason may have 255 characters on the wire.
+priv fn short(reason: str) -> str {
+    let out = ""
+    let n: i32 = 0
+    for ch in reason.chars() {
+        if n == 255 { break }
+        out.push_char(ch)
+        n += 1
+    }
+    out
+}
+
+pub fn Core.join_failed(mut k: Core, error: kafka.Error) {
+    k.classic.joining = .Failed { error: error.clone() }
+    k.diary.note(.RebalanceFailed)
+}
+
+pub fn Core.joined(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, was: Generation, move outcome: Outcome, ms: i64, now: i64) {
+    if outcome is .Failed { error } && error.kind == .Disconnect { k.lose_coordinator(mut c, true, now) }
+    // The member has left in the meantime.
+    if !(k.classic.joining is .Sent) {
+        k.diary.note(.RebalanceFailed)
+        return
+    }
+    let answer = read<kafka.messages.JoinGroupResponse>(move outcome) catch { e => {
+        k.join_failed(e)
+        return
+    } }
+    let group = k.group_name()
+    match answer.error_code {
+        0 => {}
+        25 => {
+            if k.classic.generation == was { k.reset_member(true, "encountered UNKNOWN_MEMBER_ID from JOIN_GROUP response") }
+            k.join_failed(broker_error(25))
+            return
+        }
+        15 | 16 => {
+            k.lose_coordinator(mut c, false, now)
+            k.join_failed(broker_error(answer.error_code))
+            return
+        }
+        81 => {
+            k.join_failed(problem(.GroupMaxSizeReached, "Consumer group $group already has the configured maximum number of members."))
+            return
+        }
+        GROUP_DENIED => {
+            k.join_failed(group_denied(group))
+            return
+        }
+        79 => {
+            k.classic.generation = Generation { member: answer.member_id.clone() }
+            k.request_rejoin("need to re-join with the given member-id: ${answer.member_id}")
+            k.join_failed(broker_error(79))
+            return
+        }
+        // Loading, fenced instance, inconsistent protocol, session timeout, group id, version, rebalance.
+        14 | 82 | 23 | 26 | 24 | 35 | 27 => {
+            k.join_failed(broker_error(answer.error_code))
+            return
+        }
+        code => {
+            k.join_failed(problem(.Kafka, "Unexpected error in join group response: ${error_text(code)}"))
+            return
+        }
+    }
+    if answer.protocol_type is .Some(kind) && kind != kafka.assign.PROTOCOL_TYPE {
+        k.join_failed(broker_error(23))
+        return
+    }
+    k.diary.note(.Joined { ms })
+    if k.classic.stage != .Preparing {
+        k.join_failed(problem(.RebalanceInProgress, ""))
+        return
+    }
+    k.classic.stage = .Completing
+    k.classic.generation = Generation { id: answer.generation_id, member: answer.member_id.clone(), protocol: answer.protocol_name.clone() }
+    k.meters.name_member(answer.member_id)
+    k.classic.is_enabled = true
+    k.classic.beat_at = now + k.options.heartbeat_interval_ms.to_i64()
+    k.classic.session_until = plus(now, k.options.session_timeout_ms.to_i64())
+    k.classic.poll_until = plus(now, k.options.max_poll_interval_ms.to_i64())
+    if answer.leader != answer.member_id {
+        k.send_sync([], now)
+        return
+    }
+    let members = kafka.assign.members_of(answer.members) catch { e => {
+        k.join_failed(e)
+        return
+    } }
+    if k.positions.group_subscribe(kafka.assign.topics_of(members)) { c.metadata.want_new_topics() }
+    k.classic.joining = .Leading { members, skip: answer.skip_assignment }
+}
+
+/// The assignor has shared the partitions out.
+pub fn Core.led(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, made: Result<kafka.assign.Led, kafka.Error>, now: i64) {
+    match made {
+        .Ok(led) => {
+            if led.added.len() > 0 {
+                let topics = k.positions.group_topics.clone()
+                topics.append_cloned(led.added)
+                if k.positions.group_subscribe(topics) { c.metadata.want_new_topics() }
+            }
+            k.classic.assigned_with = k.classic.snapshot.clone()
+            k.send_sync(led.assignments, now)
+        }
+        .Err(e) => k.join_failed(e)
+    }
+}
+
+pub fn Core.send_sync(mut k: Core, assignments: [(str, Vec<u8>)], now: i64) {
+    let .Some(node) = k.group.coordinator.clone() else {
+        k.join_failed(broker_error(15))
+        return
+    }
+    let me = k.classic.generation.clone()
+    k.classic.joining = .Sent
+    k.post.push(Outgoing {
+        node, tag: .Sync { was: me.clone() }, since: now, timeout_ms: k.options.request_timeout_ms
+        what: .Sync { body: kafka.messages.SyncGroupRequest {
+            group_id: k.group_name(), generation_id: me.id, member_id: me.member.clone(), group_instance_id: k.options.group_instance_id.clone()
+            protocol_type: .Some(kafka.assign.PROTOCOL_TYPE), protocol_name: me.protocol.clone()
+            assignments: assignments.to_vec().map({ a => kafka.messages.SyncGroupRequest.SyncGroupRequestAssignment { member_id: a.0.clone(), assignment: a.1.clone() } })
+        } }
+    })
+}
+
+pub fn Core.synced(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, was: Generation, move outcome: Outcome, ms: i64, now: i64) {
+    if outcome is .Failed { error } && error.kind == .Disconnect { k.lose_coordinator(mut c, true, now) }
+    // The member has left in the meantime.
+    if !(k.classic.joining is .Sent) {
+        k.diary.note(.RebalanceFailed)
+        return
+    }
+    let answer = read<kafka.messages.SyncGroupResponse>(move outcome) catch { e => {
+        k.join_failed(e)
+        return
+    } }
+    match answer.error_code {
+        0 => {
+            let me = k.classic.generation
+            if answer.protocol_type is .Some(kind) && kind != kafka.assign.PROTOCOL_TYPE {
+                k.join_failed(broker_error(23))
+                return
+            }
+            k.diary.note(.Synced { ms })
+            if (me.id == -1 && me.protocol.is_none()) || k.classic.stage != .Completing {
+                k.join_failed(broker_error(22))
+            } else if answer.protocol_name.is_some() && answer.protocol_name != me.protocol {
+                k.join_failed(broker_error(23))
+            } else {
+                k.classic.stage = .Stable
+                k.diary.end_rebalance(now)
+                k.classic.reason = ""
+                k.classic.must_join = false
+                k.classic.joining = .Got { assignment: answer.assignment.clone() }
+            }
+        }
+        GROUP_DENIED => k.join_failed(group_denied(k.group_name()))
+        27 | 82 => k.join_failed(broker_error(answer.error_code))
+        22 | 25 => {
+            if k.classic.generation == was { k.reset_member(answer.error_code == 25, "encountered ${kafka.code_name(answer.error_code)} from SYNC_GROUP response") }
+            k.join_failed(broker_error(answer.error_code))
+        }
+        15 | 16 => {
+            k.lose_coordinator(mut c, false, now)
+            k.join_failed(broker_error(answer.error_code))
+        }
+        code => k.join_failed(problem(.Kafka, "Unexpected error from SyncGroup: ${error_text(code)}"))
+    }
+}
+
+/// Keeps the membership alive. This goes on while the user is busy with the records.
+pub fn Core.beat(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    if !k.classic.is_enabled { return }
+    if k.classic.stage == .Unjoined || k.classic.stage == .Preparing || k.classic.failure.is_some() {
+        k.classic.is_enabled = false
+        return
+    }
+    let .Some(node) = k.coordinator(c) else { return }
+    if now >= k.classic.session_until {
+        k.lose_coordinator(mut c, false, now)
+    } else if now >= k.classic.poll_until {
+        k.leave(mut c, .Default, "consumer poll timeout has expired.", now)
+    } else if now >= k.classic.beat_at {
+        k.classic.beat_at = now + k.options.heartbeat_interval_ms.to_i64()
+        k.diary.beaten_at = .Some(now)
+        let me = k.classic.generation.clone()
+        k.post.push(Outgoing {
+            node, tag: .Beat { was: me.clone() }, since: now, timeout_ms: k.options.request_timeout_ms
+            what: .Beat { body: kafka.messages.HeartbeatRequest { group_id: k.group_name(), generation_id: me.id, member_id: me.member.clone(), group_instance_id: k.options.group_instance_id.clone() } }
+        })
+    }
+}
+
+pub fn Core.beat_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, was: Generation, move outcome: Outcome, now: i64) {
+    let is_lost = outcome is .Failed { error } && error.kind == .Disconnect
+    if is_lost { k.lose_coordinator(mut c, true, now) }
+    let result = try { read<kafka.messages.HeartbeatResponse>(move outcome)? }
+    let code: i16 = if result is .Ok(answer) { answer.error_code } else { -2 }
+    let is_mine = k.classic.generation == was
+    let is_alive = match code {
+        0 => true
+        27 => {
+            if k.classic.stage == .Stable { k.request_rejoin("group is already rebalancing") }
+            true
+        }
+        15 | 16 => {
+            k.lose_coordinator(mut c, false, now)
+            false
+        }
+        22 | 25 | 82 => {
+            if is_mine {
+                k.reset_member(code != 22, "encountered ${kafka.code_name(code)} from HEARTBEAT response")
+                if code == 82 { k.classic.failure = .Some(broker_error(82)) }
+            }
+            !is_mine
+        }
+        _ => false
+    }
+    if is_alive {
+        k.classic.session_until = plus(now, k.options.session_timeout_ms.to_i64())
+        k.classic.beat_failures = 0
+    } else {
+        k.classic.beat_at = now + k.delay(k.classic.beat_failures)
+        k.classic.beat_failures += 1
+    }
+}
+
+/// `CloseOptions.GroupMembershipOperation`: whether a member tells the group that it goes.
+@derive(Copy, Eq)
+pub enum Membership {
+    /// Only a member without an instance id does.
+    Default
+    Leave
+    Remain
+}
+
+pub fn Core.leave(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, how: Membership, reason: str, now: i64) {
+    let me = k.classic.generation.clone()
+    let says_so = how == .Leave || (how == .Default && k.options.group_instance_id.is_none())
+    if says_so && k.classic.stage != .Unjoined && me.member != "" {
+        if k.coordinator(c) is .Some(node) {
+            k.post.push(Outgoing {
+                node, tag: .Leave, since: now, timeout_ms: k.options.request_timeout_ms
+                what: .Leave { group: k.group_name(), member: me.member, reason: short(reason) }
+            })
+        }
+    }
+    k.classic.joining = .No
+    k.reset_member(true, "consumer pro-actively leaving the group")
+}
+
+/// What the listener hears when this member gives everything up.
+pub fn Core.farewell(k: Core) -> Option<Callback> {
+    let had = k.positions.assigned()
+    if !k.positions.is_auto() || had.len() == 0 { return .None }
+    let me = k.classic.generation
+    let is_lost = me.id == -1 || me.member == "" || k.classic.stage == .Preparing || k.classic.stage == .Completing
+    .Some(if is_lost { .Lost { partitions: in_order(had) } } else { .Revoked { partitions: in_order(had) } })
+}
+
+/// In whose name offsets are committed.
+pub fn Core.commit_generation(k: Core) -> Generation fails { kafka.Error } {
+    if !k.positions.is_auto() { return Generation {} }
+    match k.classic.stage {
+        .Stable => k.classic.generation.clone()
+        .Unjoined => fail problem(.CommitFailed, "Offset commit cannot be completed since the consumer is not part of an active group for auto partition assignment; it is likely that the consumer was kicked out of the group.")
+        _ => fail problem(.RebalanceInProgress, "Offset commit cannot be completed since the consumer is undergoing a rebalance for auto partition assignment. You can try completing the rebalance by calling poll() and then retry the operation.")
+    }
+}
+
+/// What a refused commit means for the membership and for the user.
+pub fn Core.classic_commit_error(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, code: i16, was: Generation, now: i64) -> kafka.Error {
+    let is_mine = k.classic.generation == was
+    match code {
+        GROUP_DENIED => group_denied(k.group_name())
+        // Metadata too large, commit too large, loading, unknown partition.
+        12 | 28 | 14 | 3 => broker_error(code)
+        15 | 16 | 7 => {
+            k.lose_coordinator(mut c, false, now)
+            broker_error(code)
+        }
+        82 => {
+            if is_mine { return broker_error(82) }
+            if k.classic.stage == .Preparing {
+                problem(.RebalanceInProgress, "Offset commit cannot be completed since the consumer member's old generation is fenced by its group instance id, it is possible that this consumer has already participated in another rebalance and got a new generation")
+            } else { commit_failed() }
+        }
+        27 => {
+            k.request_rejoin("offset commit failed since group is already rebalancing")
+            problem(.RebalanceInProgress, "Offset commit cannot be completed since the consumer group is executing a rebalance at the moment. You can try completing the rebalance by calling poll() and then retry commit again")
+        }
+        22 | 25 => {
+            if !is_mine && k.classic.stage == .Preparing {
+                return problem(.RebalanceInProgress, "Offset commit cannot be completed since the consumer member's generation is already stale, meaning it has already participated another rebalance and got a new generation. You can try completing the rebalance by calling poll() and then retry commit again")
+            }
+            k.reset_member(code == 25, "encountered ${kafka.code_name(code)} from OFFSET_COMMIT response")
+            commit_failed()
+        }
+        _ => problem(.Kafka, "Unexpected error in commit: ${error_text(code)}")
+    }
+}

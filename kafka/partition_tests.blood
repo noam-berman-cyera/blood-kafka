@@ -1,0 +1,82 @@
+namespace kafka.partition
+
+/// What Java's `ThreadLocalRandom` gives after its seed was set to the next number of `d`.
+@overflow(wrap)
+priv fn draw_with(mut d: kafka.javarandom.Dice) -> i32 {
+    // Java adds twice the number of the thread, which is 1 for the main one.
+    let z = d.long().to_u64() + 2 + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 33)) * 0xff51afd7ed558ccd
+    z = (z ^ (z >> 33)) * 0xc4ceb9fe1a85ec53
+    (z >> 32).to_i32()
+}
+
+test "3,000 random keys have the same hash and partition as in Java, and 750 topics the same choices" {
+    provide { std.sys.SystemFs } {
+        let rows = std.sys.Fs.read_text("kafka/testdata/partition.txt")?.lines()
+        assert rows.len() == 3750
+        let d = kafka.javarandom.Dice.new(3)
+        for i in 0u64..3000 {
+            let count = d.below(40)
+            let key = d.bytes(count)
+            assert "$i k ${kafka.javarandom.hex(murmur2(key).to_u32())} ${for_key(key, 1 + d.below(1000))}" == "$i ${rows[i]}"
+        }
+        for i in 3000u64..3750 { assert "$i ${choices(mut d)?}" == "$i ${rows[i]}" }
+    }
+}
+
+priv fn choices(mut d: kafka.javarandom.Dice) -> str fails { kafka.Error } {
+    let count = 1 + d.below(8)
+    let batch = 1 + d.below(200).to_i32()
+    let rack_aware = d.one(2)
+    let timeout: i64 = if d.one(2) { 0 } else { 100 }
+    let no_leaders = d.one(8)
+    let topic = Topic { name: "t" }
+    for p in 0..count {
+        let rack = d.below(4)
+        let leader: Option<Node> = if no_leaders || d.one(6) { .None } else {
+            .Some(Node { id: p.to_i32(), rack: if rack == 3 { .None } else { .Some("r$rack") } })
+        }
+        topic.partitions.push(Partition { id: p.to_i32(), leader })
+    }
+    let out = "p"
+    let in_turn = RoundRobin.new()
+    for _ in 0..5 { out.push(" ${in_turn.choose(topic)}") }
+
+    let sticky = Sticky.new(batch, if rack_aware { .Some("r0") } else { .None })?
+    let sizes: Vec<Option<u64>> = Vec.filled(count, .None)
+    sizes[0] = .Some(0)
+    for _ in 0..12 {
+        if d.one(3) {
+            for p in 0..count {
+                if p > 0 && d.one(30) { continue }
+                sizes[p] = .Some(d.below(4))
+            }
+            let queues: Vec<Queue> = []
+            for p in 0..count {
+                let leader_silent_ms = if d.one(4) { 50 + d.below(100).to_i64() } else { 0 }
+                if sizes[p] is .Some(size) {
+                    queues.push(Queue { partition: p.to_i32(), leader: topic.partitions[p].leader.clone(), batches: size.to_i32(), leader_silent_ms })
+                }
+            }
+            sticky.weigh(if queues.len() == count { .Some(queues) } else { .None }, timeout)
+        }
+        let first = draw_with(mut d)
+        let chosen = sticky.current(topic, { => first })
+        out.push(" ${chosen.partition}")
+        let bytes = d.below(batch.to_u64() + 1).to_i32()
+        let may_move = d.one(2)
+        let second = draw_with(mut d)
+        sticky.added(bytes, may_move, topic, { => second })
+        if !sticky.is_current(chosen) { out.push("!") }
+    }
+    out
+}
+
+test "a record goes to the partition it names, or that of its key unless keys are ignored" {
+    let topic = Topic { name: "t", partitions: [Partition { id: p } for p in 0i32..7] }
+    let key: Option<Vec<u8>> = .Some(std.bytes.of_str("key"))
+    assert for_record(.Some(5), key, true, topic) == .Some(5)
+    assert for_record(.None, key, false, topic) == .Some(for_key(std.bytes.of_str("key"), 7))
+    assert for_record(.None, key, true, topic) == .None
+    assert for_record(.None, .None, false, topic) == .None
+}

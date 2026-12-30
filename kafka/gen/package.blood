@@ -1,0 +1,1 @@
+Package { name: "kafka_gen", entry: "kafka_gen.main" }

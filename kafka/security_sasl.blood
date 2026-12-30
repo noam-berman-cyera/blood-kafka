@@ -1,0 +1,300 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// The client's side of each SASL mechanism: a machine that takes the server's tokens and gives the
+/// client's. Its randomness, the nonce, is given to it.
+namespace kafka.security
+
+@derive(Copy, Eq, Show)
+pub enum Mechanism { Plain, ScramSha256, ScramSha512, OAuthBearer }
+
+pub fn Mechanism.of(name: str) -> Option<Mechanism> {
+    match name {
+        "PLAIN" => .Some(.Plain),
+        "SCRAM-SHA-256" => .Some(.ScramSha256),
+        "SCRAM-SHA-512" => .Some(.ScramSha512),
+        "OAUTHBEARER" => .Some(.OAuthBearer),
+        _ => .None,
+    }
+}
+
+pub fn Mechanism.name(m: Mechanism) -> str {
+    match m {
+        .Plain => "PLAIN",
+        .ScramSha256 => "SCRAM-SHA-256",
+        .ScramSha512 => "SCRAM-SHA-512",
+        .OAuthBearer => "OAUTHBEARER",
+    }
+}
+
+/// A token of the mechanism OAUTHBEARER, with what the client needs to know of it.
+@derive(Eq)
+pub struct Token {
+    pub value: str
+    pub principal: str
+    pub scope: Vec<str> = []
+    /// When it stops being valid, in ms since the epoch.
+    pub expires_ms: i64
+    pub starts_ms: Option<i64> = .None
+}
+
+/// Who the client says it is.
+@derive(Eq)
+pub enum Credentials {
+    /// `delegation` is true when they are the id and the HMAC of a delegation token (`tokenauth=true`).
+    Password { username: Option<str>, password: Option<str>, delegation: bool }
+    Bearer { token: Option<Token>, extensions: Vec<(str, str)> }
+}
+
+@derive(Copy, Eq)
+enum State { SendFirst, ReceiveFirst, ReceiveFinal, AfterFailure, Complete, Failed }
+
+priv fn State.name(s: State) -> str {
+    match s {
+        .SendFirst => "SEND_CLIENT_FIRST_MESSAGE",
+        .ReceiveFirst => "RECEIVE_SERVER_FIRST_MESSAGE",
+        .ReceiveFinal => "RECEIVE_SERVER_FINAL_MESSAGE",
+        .AfterFailure => "RECEIVE_SERVER_MESSAGE_AFTER_FAILURE",
+        .Complete => "COMPLETE",
+        .Failed => "FAILED",
+    }
+}
+
+pub struct Client {
+    mechanism: Mechanism
+    credentials: Credentials
+    nonce: str
+    state: State = .SendFirst
+    /// SCRAM: the client's first message without its `n,,`.
+    first: str = ""
+    /// SCRAM: what a server that knows the password signs its last message with.
+    signature: Vec<u8> = []
+}
+
+const NO_PASSWORD: str = "Could not login: the client is being asked for a password, but the Kafka client code does not currently support obtaining a password from the user."
+
+priv fn unusable(mechanism: Mechanism, why: str) -> kafka.Error {
+    kafka.Error { kind: .SaslAuthentication, message: "Failed to configure SaslClientAuthenticator: Failed to create SaslClient with mechanism ${mechanism.name()}: $why" }
+}
+
+/// Fails when `credentials` cannot be used with `mechanism`. `nonce` is used by SCRAM only.
+pub fn Client.new(mechanism: Mechanism, move credentials: Credentials, move nonce: str) -> Client fails { kafka.Error } {
+    match credentials {
+        .Password { username, password, .. } => match mechanism {
+            .Plain => {
+                if password.is_none() { fail unusable(mechanism, "Cannot get userid/password: $NO_PASSWORD") }
+                if username.is_none() { fail unusable(mechanism, "PLAIN: authorization ID and password must be specified") }
+            },
+            // Java throws a NullPointerException without a name, for every connection.
+            .ScramSha256 | .ScramSha512 => if username.is_none() { fail unusable(mechanism, "username is not set") },
+            .OAuthBearer => fail unusable(mechanism, "the login module has no token"),
+        },
+        .Bearer => if mechanism != .OAuthBearer { fail unusable(mechanism, "the login module has no username") },
+    }
+    Client { mechanism, credentials: move credentials, nonce: move nonce }
+}
+
+/// 130 random bits in base 36, as Java makes the nonce of SCRAM.
+pub fn scram_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } { nonce_of(std.sys.Random.bytes(17)?) }
+
+priv fn nonce_of(move bits: Vec<u8>) -> str {
+    bits[0] &= 3
+    let n = std.bigint.BigInt.parse_radix(std.enc.hex_str(bits), 16) catch { _ => return "0" }
+    n.to_str_radix(36)
+}
+
+pub fn Client.is_complete(c: Client) -> bool { c.state == .Complete }
+
+priv fn refused(why: str) -> kafka.Error {
+    let error = "An error: (java.util.concurrent.CompletionException: javax.security.sasl.SaslException: $why) occurred when evaluating SASL token received from the Kafka Broker."
+    kafka.Error { kind: .SaslAuthentication, message: "$error Kafka Client will go to AUTHENTICATION_FAILED state." }
+}
+
+/// Takes a token of the server, the empty one to begin with, and gives the client's answer if there is one.
+pub fn Client.answer(mut c: Client, challenge: [u8]) -> Option<Vec<u8>> fails { kafka.Error } {
+    let before = c.state
+    c.state = .Failed
+    let (after, answer) = match c.mechanism {
+        .Plain => plain_answer(c, before)?,
+        .ScramSha256 | .ScramSha512 => scram_answer(mut c, before, challenge)?,
+        .OAuthBearer => bearer_answer(c, before, challenge)?,
+    }
+    c.state = after
+    answer
+}
+
+priv fn unexpected(state: State) -> kafka.Error {
+    kafka.Error { kind: .IllegalSaslState, message: "Unexpected challenge in Sasl client state ${state.name()}" }
+}
+
+priv fn plain_answer(c: Client, state: State) -> (State, Option<Vec<u8>>) fails { kafka.Error } {
+    let .Password { username, password, .. } = c.credentials else { fail unexpected(state) }
+    if state != .SendFirst { fail unexpected(state) }
+    let text = "\0${username ?? ""}\0${password ?? ""}"
+    (.Complete, .Some(std.bytes.of_str(text)))
+}
+
+/// The parts of `message`, which must be `name=value` separated by commas. None when they are not.
+priv fn attributes(message: str) -> Option<Vec<(str, str)>> {
+    let all: Vec<(str, str)> = []
+    for part in message.split(",") {
+        let at = part.find("=") catch { _ => return .None }
+        all.push((part[..at].clone(), part[at + 1..].clone()))
+    }
+    .Some(all)
+}
+
+priv fn is_name(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if !std.text.is_ascii_alpha(b) { return false } }
+    !s.is_empty()
+}
+
+/// Whether every character is between `low` and 0x7f. A comma cannot be in it: the message was split there.
+priv fn is_value(s: str, low: u8, high: u8) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b < low || b > high { return false } }
+    !s.is_empty()
+}
+
+priv fn is_base64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() % 4 != 0 { return false }
+    let padding: u64 = if s.ends_with("==") { 2 } else if s.ends_with("=") { 1 } else { 0 }
+    for i in 0..b.len() - padding {
+        if !std.text.is_ascii_alnum(b[i]) && b[i] != '/' && b[i] != '+' { return false }
+    }
+    true
+}
+
+priv fn are_extensions(all: [(str, str)]) -> bool {
+    for (name, value) in all { if !is_name(name) || !is_value(value, 1, 0x7f) { return false } }
+    true
+}
+
+priv fn base64(s: str) -> Vec<u8> { std.enc.base64_decode_vec_with(s, .Standard, .Lenient) ?? [] }
+
+struct ServerFirst { nonce: str, salt: Vec<u8>, iterations: u32 }
+
+priv fn read_first(message: str) -> ServerFirst fails { kafka.Error } {
+    let bad = "Invalid SCRAM server first message format: "
+    let all = attributes(message) ?? []
+    let at: u64 = if all.len() > 0 && all[0].0 == "m" && is_value(all[0].1, 1, 0x7f) { 1 } else { 0 }
+    let shaped = all.len() >= at + 3 && all[at].0 == "r" && is_value(all[at].1, 0x21, 0x7e) && all[at + 1].0 == "s" && is_base64(all[at + 1].1) && all[at + 2].0 == "i" && is_value(all[at + 2].1, '0', '9') && are_extensions(all[at + 3..])
+    if !shaped { fail refused("$bad$message") }
+    let digits = all[at + 2].1.clone()
+    let iterations = std.num.parse_i32(digits) catch { _ => fail refused("${bad}invalid iterations [Caused by java.lang.NumberFormatException: For input string: \"$digits\"]") }
+    if iterations <= 0 { fail refused("${bad}invalid iterations $iterations") }
+    ServerFirst { nonce: all[at].1.clone(), salt: base64(all[at + 1].1), iterations: iterations.to_u32() }
+}
+
+/// The signature in the server's last message.
+priv fn read_final(message: str, mechanism: str) -> Vec<u8> fails { kafka.Error } {
+    let all = attributes(message) ?? []
+    if all.len() == 1 && all[0].0 == "e" && is_value(all[0].1, 1, 0x7f) && !all[0].1.contains("=") {
+        fail refused("Sasl authentication using $mechanism failed with error: ${all[0].1}")
+    }
+    let shaped = all.len() > 0 && all[0].0 == "v" && is_base64(all[0].1) && are_extensions(all[1..])
+    if !shaped { fail refused("Invalid SCRAM server final message format: $message") }
+    base64(all[0].1)
+}
+
+priv fn hmac(m: Mechanism, key: [u8], data: [u8]) -> Vec<u8> {
+    if m == .ScramSha512 { std.crypto.hmac_sha512(key, data).to_vec() } else { std.crypto.hmac_sha256(key, data).to_vec() }
+}
+
+priv fn hash(m: Mechanism, data: [u8]) -> Vec<u8> {
+    if m == .ScramSha512 { std.crypto.sha512(data).to_vec() } else { std.crypto.sha256(data).to_vec() }
+}
+
+priv fn salted(m: Mechanism, password: [u8], first: ServerFirst) -> Vec<u8> fails { std.crypto.Pbkdf2Error } {
+    if m == .ScramSha512 {
+        std.crypto.pbkdf2_hmac_sha512(password, first.salt, first.iterations, 64)?
+    } else {
+        std.crypto.pbkdf2_hmac_sha256(password, first.salt, first.iterations, 32)?
+    }
+}
+
+priv fn scram_first(username: str, nonce: str, delegation: bool) -> str {
+    let name = username.replace("=", "=3D").replace(",", "=2C")
+    "n=$name,r=$nonce${if delegation { ",tokenauth=true" } else { "" }}"
+}
+
+priv fn scram_answer(mut c: Client, state: State, challenge: [u8]) -> (State, Option<Vec<u8>>) fails { kafka.Error } {
+    let .Password { username, password, delegation } = c.credentials.clone() else { fail unexpected(state) }
+    let m = c.mechanism
+    let m_name = if m == .ScramSha512 { "SCRAM_SHA_512" } else { "SCRAM_SHA_256" }
+    match state {
+        .SendFirst => {
+            c.first = scram_first(username ?? "", c.nonce, delegation)
+            (.ReceiveFirst, .Some(std.bytes.of_str("n,,${c.first}")))
+        },
+        .ReceiveFirst => {
+            let server = read_first(std.text.from_utf8_lossy(challenge))?
+            if !server.nonce.starts_with(c.nonce) { fail refused("Invalid server nonce: does not start with client nonce") }
+            if server.iterations < 4096 { fail refused("Requested iterations ${server.iterations} is less than the minimum 4096 for $m_name") }
+            let .Some(secret) = password else {
+                fail refused("User name could not be obtained [Caused by javax.security.auth.callback.UnsupportedCallbackException: $NO_PASSWORD]")
+            }
+            if secret.is_empty() { fail kafka.Error { kind: .IllegalArgument, message: "Empty key" } }
+            let key = salted(m, secret, server) catch { e => fail refused("Client final message could not be created: $e") }
+            let unproven = "c=biws,r=${server.nonce}"
+            let message = "${c.first},r=${server.nonce},s=${std.enc.base64_str(server.salt, .Standard)},i=${server.iterations},$unproven"
+            let proof = hmac(m, key, "Client Key")
+            let mask = hmac(m, hash(m, proof), message)
+            for i in 0..proof.len() { proof[i] ^= mask[i] }
+            c.signature = hmac(m, hmac(m, key, "Server Key"), message)
+            key.zeroize()
+            (.ReceiveFinal, .Some(std.bytes.of_str("$unproven,p=${std.enc.base64_str(proof, .Standard)}")))
+        },
+        .ReceiveFinal => {
+            let signature = read_final(std.text.from_utf8_lossy(challenge), m_name)?
+            if !std.crypto.ct_eq(signature, c.signature) { fail refused("Invalid server signature in server final message") }
+            (.Complete, .None)
+        },
+        _ => fail unexpected(state),
+    }
+}
+
+priv fn is_extension_value(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if !(b >= 0x20 && b <= 0x7e || b == '\t' || b == '\r' || b == '\n') { return false } }
+    !s.is_empty()
+}
+
+/// Why `extensions` cannot be sent with a token, if they cannot.
+pub fn extension_fault(extensions: [(str, str)]) -> Option<str> {
+    for (name, _) in extensions { if name == "auth" { return .Some("Extension name auth is invalid") } }
+    for (name, value) in extensions {
+        if !is_name(name) { return .Some("Extension name $name is invalid") }
+        if !is_extension_value(value) { return .Some("Extension value ($value) for extension $name is invalid") }
+    }
+    .None
+}
+
+priv fn bearer_answer(c: Client, state: State, challenge: [u8]) -> (State, Option<Vec<u8>>) fails { kafka.Error } {
+    let .Bearer { token: given, extensions } = c.credentials else { fail unexpected(state) }
+    match state {
+        .SendFirst => {
+            let .Some(token) = given else {
+                let why = "No OAuth Bearer tokens in Subject's private credentials"
+                fail refused("$why [Caused by java.io.IOException: $why]")
+            }
+            if extension_fault(extensions) is .Some(why) { fail refused(why) }
+            let text = "n,,\u{1}auth=Bearer ${token.value}"
+            for (name, value) in extensions { text.push("\u{1}$name=$value") }
+            text.push("\u{1}\u{1}")
+            (.ReceiveFirst, .Some(std.bytes.of_str(text)))
+        },
+        // The server said why it refuses the token. It says so again, as an error, after this answer.
+        .ReceiveFirst => if challenge.len() > 0 { (.AfterFailure, .Some([1])) } else { (.Complete, .None) },
+        _ => fail unexpected(state),
+    }
+}
+
+/// The user that the options of a login module name.
+pub fn credentials_of(module: LoginModule) -> Credentials {
+    .Password {
+        username: module.options.lookup("username")
+        password: module.options.lookup("password")
+        delegation: std.text.eq_ignore_ascii_case(module.options.lookup("tokenauth") ?? "", "true")
+    }
+}

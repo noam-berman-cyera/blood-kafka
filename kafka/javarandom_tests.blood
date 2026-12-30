@@ -1,0 +1,70 @@
+/// `java.util.Random`, so that a test can make the same random input as a program in `java/`.
+namespace kafka.javarandom
+
+struct Dice { priv state: u64 }
+
+priv const MULTIPLIER: u64 = 0x5deece66d
+priv const MASK: u64 = 0xffff_ffff_ffff
+
+fn Dice.new(seed: u64) -> Dice { Dice { state: (seed ^ MULTIPLIER) & MASK } }
+
+@overflow(wrap)
+priv fn next(mut d: Dice, bits: u64) -> i32 {
+    d.state = (d.state * MULTIPLIER + 11) & MASK
+    (d.state >> (48 - bits)).to_i32()
+}
+
+fn Dice.int(mut d: Dice) -> i32 { next(mut d, 32) }
+
+@overflow(wrap)
+fn Dice.long(mut d: Dice) -> i64 {
+    let high = next(mut d, 32).to_i64() << 32
+    high + next(mut d, 32).to_i64()
+}
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    let drawn = next(mut d, 31)
+    if n & (n - 1) == 0 { return (n * drawn.to_u64()) >> 31 }
+    let bound = n.to_i32()
+    while drawn - drawn % bound + (bound - 1) < 0 { drawn = next(mut d, 31) }
+    (drawn % bound).to_u64()
+}
+
+/// True once in `n` times.
+fn Dice.one(mut d: Dice, n: u64) -> bool { d.below(n) == 0 }
+
+fn Dice.bytes(mut d: Dice, count: u64) -> Vec<u8> {
+    let made: Vec<u8> = []
+    while made.len() < count {
+        let word = d.int().to_u32()
+        for i in 0u32..4 { if made.len() < count { made.push((word >> (8 * i)).to_u8()) } }
+    }
+    made
+}
+
+/// Java's `Collections.swap` for each place from the last one down, with a random one before it.
+fn Dice.shuffle<T>(mut d: Dice, mut list: Vec<T>) {
+    let i = list.len()
+    while i > 1 {
+        i -= 1
+        list.swap(i, d.below(i + 1))
+    }
+}
+
+/// Java's `Integer.toHexString`.
+fn hex(n: u32) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(n)
+    let all = std.enc.hex_str(bytes)
+    let at: u64 = 0
+    while at < 7 && all[at..at + 1] == "0" { at += 1 }
+    all[at..all.len()].clone()
+}
+
+test "the same numbers as java.util.Random" {
+    // new Random(42): nextInt(), nextInt(10), nextInt(8), nextLong()
+    let d = Dice.new(42)
+    assert d.int() == -1170105035
+    assert d.below(10) == 3
+}

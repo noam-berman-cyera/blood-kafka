@@ -1,0 +1,256 @@
+/// Users: their quotas, SCRAM passwords and delegation tokens.
+namespace kafka.admin
+
+/// Who a token or a rule is about, `User` and a name mostly.
+@derive(Eq, Hash)
+pub struct Principal { pub kind: str = "User", pub name: str }
+
+impl Show for Principal {
+    fn show(p: Principal, mut out: str) { out.push("${p.kind}:${p.name}") }
+}
+
+@derive(Eq)
+pub struct DelegationToken {
+    pub id: str
+    pub owner: Principal
+    pub requester: Principal
+    pub renewers: Vec<Principal>
+    pub issued_ms: i64
+    pub max_ms: i64
+    pub expires_ms: i64
+    /// The secret part.
+    pub hmac: Vec<u8>
+}
+
+/// As Java shows it: without the secret.
+impl Show for DelegationToken {
+    fn show(t: DelegationToken, mut out: str) {
+        out.push("TokenInformation{owner=${t.owner}, tokenRequester=${t.requester}, renewers=[${std.text.join(t.renewers.map({ p => "$p" }), ", ")}], issueTimestamp=${t.issued_ms}, maxTimestamp=${t.max_ms}, expiryTimestamp=${t.expires_ms}, tokenId='${t.id}'}")
+    }
+}
+
+pub struct CreateTokenOptions {
+    pub timeout_ms: Option<i32> = .None
+    /// Somebody else than the user who asks.
+    pub owner: Option<Principal> = .None
+    pub renewers: Vec<Principal> = []
+    /// The brokers decide if this is -1.
+    pub max_lifetime_ms: i64 = -1
+}
+
+pub fn create_delegation_token(options: CreateTokenOptions = CreateTokenOptions {}) -> DelegationToken needs { Admin } fails { kafka.Error } {
+    run_one(job("createDelegationToken", options.timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.CreateDelegationTokenRequest.API, "CREATE_DELEGATION_TOKEN"), { _ =>
+            let request = kafka.messages.CreateDelegationTokenRequest {
+                max_lifetime_ms: options.max_lifetime_ms
+                renewers: options.renewers.map({ p => kafka.messages.CreateDelegationTokenRequest.CreatableRenewers { principal_type: p.kind.clone(), principal_name: p.name.clone() } })
+            }
+            if options.owner is .Some(p) {
+                request.owner_principal_type = .Some(p.kind.clone())
+                request.owner_principal_name = .Some(p.name.clone())
+            }
+            .Ok(request)
+        })?
+    } }, { answer => try {
+        let t = answer.read<kafka.messages.CreateDelegationTokenResponse>()?
+        check(t.error_code, .None)?
+        DelegationToken {
+            id: t.token_id.clone(), owner: Principal { kind: t.principal_type.clone(), name: t.principal_name.clone() }
+            requester: Principal { kind: t.token_requester_principal_type.clone(), name: t.token_requester_principal_name.clone() }
+            renewers: options.renewers.clone(), issued_ms: t.issue_timestamp_ms, max_ms: t.max_timestamp_ms, expires_ms: t.expiry_timestamp_ms, hmac: t.hmac.clone()
+        }
+    } })?
+}
+
+/// Makes a token live longer, as long as the brokers allow if `period_ms` is -1. Gives the time when it expires.
+pub fn renew_delegation_token(hmac: [u8], period_ms: i64, timeout_ms: Option<i32> = .None) -> i64 needs { Admin } fails { kafka.Error } {
+    run_one(job("renewDelegationToken", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.RenewDelegationTokenRequest.API, "RENEW_DELEGATION_TOKEN"), { _ => .Ok(kafka.messages.RenewDelegationTokenRequest { hmac: hmac.to_vec(), renew_period_ms: period_ms }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.RenewDelegationTokenResponse>()?
+        check(got.error_code, .None)?
+        got.expiry_timestamp_ms
+    } })?
+}
+
+/// Ends a token after some time, at once if `period_ms` is -1. Gives the time when it expires.
+pub fn expire_delegation_token(hmac: [u8], period_ms: i64, timeout_ms: Option<i32> = .None) -> i64 needs { Admin } fails { kafka.Error } {
+    run_one(job("expireDelegationToken", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.ExpireDelegationTokenRequest.API, "EXPIRE_DELEGATION_TOKEN"), { _ => .Ok(kafka.messages.ExpireDelegationTokenRequest { hmac: hmac.to_vec(), expiry_time_period_ms: period_ms }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.ExpireDelegationTokenResponse>()?
+        check(got.error_code, .None)?
+        got.expiry_timestamp_ms
+    } })?
+}
+
+/// The tokens of these owners, or all that the client may see.
+pub fn describe_delegation_tokens(owners: Option<Vec<Principal>>, timeout_ms: Option<i32> = .None) -> Vec<DelegationToken> needs { Admin } fails { kafka.Error } {
+    run_one(job("describeDelegationToken", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeDelegationTokenRequest.API, "DESCRIBE_DELEGATION_TOKEN"), { _ =>
+            let asked: Option<Vec<kafka.messages.DescribeDelegationTokenRequest.DescribeDelegationTokenOwner>> = .None
+            if owners is .Some(some) { asked = .Some(some.map({ p => kafka.messages.DescribeDelegationTokenRequest.DescribeDelegationTokenOwner { principal_type: p.kind.clone(), principal_name: p.name.clone() } })) }
+            .Ok(kafka.messages.DescribeDelegationTokenRequest { owners: asked })
+        })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.DescribeDelegationTokenResponse>()?
+        check(got.error_code, .None)?
+        got.tokens.map({ t => DelegationToken {
+            id: t.token_id.clone(), owner: Principal { kind: t.principal_type.clone(), name: t.principal_name.clone() }
+            requester: Principal { kind: t.token_requester_principal_type.clone(), name: t.token_requester_principal_name.clone() }
+            renewers: t.renewers.map({ p => Principal { kind: p.principal_type.clone(), name: p.principal_name.clone() } })
+            issued_ms: t.issue_timestamp, max_ms: t.max_timestamp, expires_ms: t.expiry_timestamp, hmac: t.hmac.clone()
+        } })
+    } })?
+}
+
+/// What a quota is for: names by type (`user`, `client-id`, `ip`). No name stands for the default of its type.
+@derive(Eq, Hash, Show)
+pub struct QuotaEntity { priv names: Vec<(str, Option<str>)> }
+
+pub fn QuotaEntity.of(names: [(str, Option<str>)]) -> QuotaEntity {
+    let sorted = names.to_vec()
+    sorted.sort_by_key({ one => one.0.clone() })
+    QuotaEntity { names: sorted }
+}
+
+pub fn QuotaEntity.names(e: QuotaEntity) -> Vec<(str, Option<str>)> { e.names.clone() }
+
+@derive(Eq, Show)
+pub enum QuotaMatch { Exact { name: str }, Default, Any }
+
+/// The quotas of the entities that match, by type. With `strict`, only those that have no other types.
+pub fn describe_client_quotas(filter: [(str, QuotaMatch)], strict: bool, timeout_ms: Option<i32> = .None) -> std.OrderedMap<QuotaEntity, Vec<(str, f64)>> needs { Admin } fails { kafka.Error } {
+    run_one(job("describeClientQuotas", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeClientQuotasRequest.API, "DESCRIBE_CLIENT_QUOTAS"), { _ => .Ok(kafka.messages.DescribeClientQuotasRequest {
+            strict, components: filter.to_vec().map({ one =>
+                let (match_type, name): (i8, Option<str>) = match one.1 { .Exact(name) => (0, .Some(name.clone())), .Default => (1, .None), .Any => (2, .None) }
+                kafka.messages.DescribeClientQuotasRequest.ComponentData { entity_type: one.0.clone(), match_type, r#match: name }
+            })
+        }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.DescribeClientQuotasResponse>()?
+        check(got.error_code, got.error_message)?
+        let found: std.OrderedMap<QuotaEntity, Vec<(str, f64)>> = std.OrderedMap.new()
+        for e in got.entries ?? [] { found.insert(QuotaEntity.of(e.entity.map({ one => (one.entity_type.clone(), one.entity_name.clone()) })), e.values.map({ v => (v.key.clone(), v.value) })) }
+        found
+    } })?
+}
+
+/// Sets quotas. A quota without a value is taken away.
+pub fn alter_client_quotas(changes: std.OrderedMap<QuotaEntity, Vec<(str, Option<f64>)>>, validate_only: bool, timeout_ms: Option<i32> = .None) -> std.OrderedMap<QuotaEntity, Result<(), kafka.Error>> needs { Admin } {
+    run(job("alterClientQuotas", timeout_ms), changes.keys(), { _ => .At(.Any) }, { peer, entities => try {
+        peer.ask(Rpc.of(kafka.messages.AlterClientQuotasRequest.API, "ALTER_CLIENT_QUOTAS"), { _ => .Ok(kafka.messages.AlterClientQuotasRequest {
+            validate_only, entries: entities.to_vec().map({ entity => kafka.messages.AlterClientQuotasRequest.EntryData {
+                entity: entity.names.map({ one => kafka.messages.AlterClientQuotasRequest.EntityData { entity_type: one.0.clone(), entity_name: one.1.clone() } })
+                ops: (changes.get_cloned(entity) ?? []).map({ op => kafka.messages.AlterClientQuotasRequest.OpData { key: op.0.clone(), value: op.1 ?? 0.0, remove: op.1.is_none() } })
+            } })
+        }) })?
+    } }, { answer, entities, mut out => try {
+        for e in answer.read<kafka.messages.AlterClientQuotasResponse>()?.entries {
+            out.settle(QuotaEntity.of(e.entity.map({ one => (one.entity_type.clone(), one.entity_name.clone()) })), e.error_code, e.error_message, false, ())
+        }
+        out.fail_rest(entities, { e => "The broker response did not contain a result for $e" })
+    } })
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum ScramMechanism { Unknown, ScramSha256, ScramSha512 }
+
+priv const MECHANISMS: [ScramMechanism; 3] = [.Unknown, .ScramSha256, .ScramSha512]
+
+priv fn ScramMechanism.code(m: ScramMechanism) -> i8 { match m { .Unknown => 0, .ScramSha256 => 1, .ScramSha512 => 2 } }
+
+@derive(Copy, Eq, Show)
+pub struct ScramCredential { pub mechanism: ScramMechanism, pub iterations: i32 }
+
+/// How the passwords of these users are kept, or of all users if none is named.
+pub fn describe_user_scram_credentials(users: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<Vec<ScramCredential>, kafka.Error>> needs { Admin } fails { kafka.Error } {
+    run_one(job("describeUserScramCredentials", timeout_ms), .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeUserScramCredentialsRequest.API, "DESCRIBE_USER_SCRAM_CREDENTIALS"), { _ => .Ok(kafka.messages.DescribeUserScramCredentialsRequest {
+            users: .Some(users.to_vec().map({ name => kafka.messages.DescribeUserScramCredentialsRequest.UserName { name: name.clone() } }))
+        }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.DescribeUserScramCredentialsResponse>()?
+        check(got.error_code, got.error_message)?
+        let found: std.OrderedMap<str, Result<Vec<ScramCredential>, kafka.Error>> = std.OrderedMap.new()
+        for u in got.results {
+            found.insert(u.user.clone(), match kafka.error_with(u.error_code, u.error_message) {
+                .Some(e) => .Err(e)
+                .None => .Ok(u.credential_infos.map({ c => ScramCredential { mechanism: by_code(MECHANISMS, c.mechanism), iterations: c.iterations } }))
+            })
+        }
+        found
+    } })?
+}
+
+pub enum ScramChange {
+    Set { user: str, mechanism: ScramMechanism, iterations: i32, salt: Vec<u8>, password: std.Redacted<str> }
+    Delete { user: str, mechanism: ScramMechanism }
+}
+
+/// Salt for a new password.
+pub fn random_salt() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } { std.sys.Random.bytes(20)? }
+
+/// Sets and takes away passwords. The passwords themselves are not sent.
+pub fn alter_user_scram_credentials(changes: [ScramChange], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } {
+    let users: std.OrderedMap<str, Option<kafka.Error>> = std.OrderedMap.new()
+    let deletions: Vec<kafka.messages.AlterUserScramCredentialsRequest.ScramCredentialDeletion> = []
+    let upsertions: Vec<kafka.messages.AlterUserScramCredentialsRequest.ScramCredentialUpsertion> = []
+    for change in changes {
+        let (user, wrong) = match change {
+            .Delete { user, mechanism } => {
+                deletions.push(kafka.messages.AlterUserScramCredentialsRequest.ScramCredentialDeletion { name: user.clone(), mechanism: mechanism.code() })
+                (user.clone(), wrong_credential(user, mechanism, false))
+            }
+            .Set { user, mechanism, iterations, salt, password } => {
+                let wrong = wrong_credential(user, mechanism, password.expose().is_empty())
+                if wrong.is_none() {
+                    upsertions.push(kafka.messages.AlterUserScramCredentialsRequest.ScramCredentialUpsertion {
+                        name: user.clone(), mechanism: mechanism.code(), iterations, salt: salt.clone()
+                        salted_password: salted(mechanism, std.bytes.of_str(password.expose()), salt, iterations)
+                    })
+                }
+                (user.clone(), wrong)
+            }
+        }
+        let known = users.get_cloned(user) ?? .None
+        users.insert(user.clone(), if known.is_some() { known } else { wrong })
+    }
+    deletions.retain({ d => users.get_cloned(d.name) == .Some(.None) })
+    upsertions.retain({ u => users.get_cloned(u.name) == .Some(.None) })
+    run(job("alterUserScramCredentials", timeout_ms), users.keys(), { name => if users.get_cloned(name) is .Some(.Some(e)) { .Nowhere(e) } else { .At(.Controller) } }, { peer, _ => try {
+        peer.ask(Rpc.of(kafka.messages.AlterUserScramCredentialsRequest.API, "ALTER_USER_SCRAM_CREDENTIALS"), { _ => .Ok(kafka.messages.AlterUserScramCredentialsRequest {
+            deletions: deletions.clone(), upsertions: upsertions.clone()
+        }) })?
+    } }, { answer, names, mut out => try {
+        let got = answer.read<kafka.messages.AlterUserScramCredentialsResponse>()?
+        for r in got.results { answer.check_controller(r.error_code)? }
+        for r in got.results { out.settle(r.user, r.error_code, r.error_message, false, ()) }
+        out.fail_rest(names, { name => "The broker response did not contain a result for user $name" })
+    } })
+}
+
+priv fn wrong_credential(user: str, mechanism: ScramMechanism, is_empty: bool) -> Option<kafka.Error> {
+    if user.is_empty() { return .Some(kafka.Error { kind: .UnacceptableCredential, message: "Username must not be empty" }) }
+    if is_empty { return .Some(kafka.Error { kind: .UnacceptableCredential, message: "Password must not be empty" }) }
+    if mechanism == .Unknown { return .Some(kafka.Error { kind: .UnsupportedSaslMechanism, message: "Unknown SCRAM mechanism" }) }
+    .None
+}
+
+/// `Hi` of RFC 5802, which is PBKDF2 with one block.
+priv fn salted(mechanism: ScramMechanism, password: [u8], salt: [u8], iterations: i32) -> Vec<u8> {
+    let first = salt.to_vec()
+    first.push_bytes([0, 0, 0, 1])
+    let last = mac(mechanism, password, first)
+    let out = last.clone()
+    for _ in 1..iterations {
+        last = mac(mechanism, password, last)
+        for i in 0..out.len() { out[i] = out[i] ^ last[i] }
+    }
+    out
+}
+
+priv fn mac(mechanism: ScramMechanism, key: [u8], data: [u8]) -> Vec<u8> {
+    if mechanism == .ScramSha512 { std.crypto.hmac_sha512(key, data).to_vec() } else { std.crypto.hmac_sha256(key, data).to_vec() }
+}

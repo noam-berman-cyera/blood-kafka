@@ -1,0 +1,220 @@
+// Its rules and messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// Assertions of OAUTHBEARER: JSON web tokens that a client signs, or reads from a file, to get its token.
+namespace kafka.security
+
+enum Assertion {
+    File { path: str }
+    Signed {
+        algorithm: str
+        key_file: str
+        passphrase: Option<str>
+        /// `aud`, `iss` and `sub`, those that are set.
+        claims: Vec<(str, std.json.Value)>
+        template_file: Option<str>
+        lasts_s: i64
+        valid_before_s: i64
+        with_id: bool
+    }
+}
+
+/// A map in the order in which Java's `HashMap` gives its members.
+struct JavaMap {
+    members: Vec<(str, std.json.Value)> = []
+    buckets: u64 = 0
+}
+
+fn JavaMap.put(mut m: JavaMap, name: str, value: std.json.Value) {
+    if m.buckets == 0 { m.buckets = 16 }
+    for i in 0..m.members.len() {
+        if m.members[i].0 == name {
+            m.members[i].1 = value.clone()
+            return
+        }
+    }
+    m.members.push((name.clone(), value.clone()))
+    if m.members.len() * 4 > m.buckets * 3 { m.buckets *= 2 }
+}
+
+fn JavaMap.put_all(mut m: JavaMap, all: Vec<(str, std.json.Value)>) {
+    if all.is_empty() { return }
+    if m.buckets == 0 { m.buckets = 1 }
+    while m.members.is_empty() && m.buckets * 3 < all.len() * 4 { m.buckets *= 2 }
+    while all.len() * 4 > m.buckets * 3 { m.buckets *= 2 }
+    for (name, value) in all { m.put(name, value) }
+}
+
+fn JavaMap.in_order(m: JavaMap) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for bucket in 0..m.buckets {
+        for (name, value) in m.members { if java_hash(name).to_u64() & (m.buckets - 1) == bucket { out.push((name.clone(), value.clone())) } }
+    }
+    out
+}
+
+priv fn java_hash(text: str) -> u32 {
+    let h: u32 = 0
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar >= 0x10000 {
+            h = h.wrapping_mul(31).wrapping_add(0xd800 + (scalar - 0x10000 >> 10))
+            scalar = 0xdc00 + (scalar - 0x10000 & 0x3ff)
+        }
+        h = h.wrapping_mul(31).wrapping_add(scalar)
+    }
+    h ^ (h >> 16)
+}
+
+/// JSON as Java's client writes it: no spaces, and numbers as Java prints them.
+priv fn write_json(value: std.json.Value, mut out: str) {
+    match value {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Number(n) => out.push(java_number(n.text)),
+        .Str(s) => write_json_text(s, mut out),
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_json(items[i], mut out)
+            }
+            out.push("]")
+        },
+        .Object => write_members(members_of(value), mut out),
+    }
+}
+
+priv fn write_members(members: Vec<(str, std.json.Value)>, mut out: str) {
+    out.push("{")
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        write_json_text(members[i].0, mut out)
+        out.push(":")
+        write_json(members[i].1, mut out)
+    }
+    out.push("}")
+}
+
+priv fn write_json_text(text: str, mut out: str) {
+    out.push("\"")
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        match scalar {
+            0x22 => out.push("\\\""),
+            0x5c => out.push("\\\\"),
+            0x08 => out.push("\\b"),
+            0x09 => out.push("\\t"),
+            0x0a => out.push("\\n"),
+            0x0c => out.push("\\f"),
+            0x0d => out.push("\\r"),
+            other => if other < 0x20 { out.push("\\u00${std.text.ascii_upper_str(std.enc.hex_str([other.to_u8()]))}") } else { out.push_scalar(other) },
+        }
+    }
+    out.push("\"")
+}
+
+/// The members of an object, each name once with its last value. None of them when `value` is no object.
+priv fn members_of(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = value else { return out }
+    for i in 0..keys.len() {
+        let at = out.len()
+        for j in 0..out.len() { if out[j].0 == keys[i] { at = j } }
+        if at < out.len() { out[at].1 = values[i].clone() } else { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+struct Template {
+    header: Vec<(str, std.json.Value)> = []
+    payload: Vec<(str, std.json.Value)> = []
+}
+
+priv fn read_template(json: str) -> Template fails { std.json.Bad, std.Malformed } {
+    let value = json_value(json)?
+    if !(value is .Object { .. }) { fail std.Malformed { at: 0 } }
+    let out = Template {}
+    for (name, part) in members_of(value) {
+        if name != "header" && name != "payload" || part is .Null { continue }
+        if !(part is .Object { .. }) { fail std.Malformed { at: 0 } }
+        if name == "header" { out.header = members_of(part) } else { out.payload = members_of(part) }
+    }
+    out
+}
+
+priv fn number(n: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+priv fn json_text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// The assertion to send now. A file is read each time: the one who renews it does not tell us.
+fn Assertion.make(a: Assertion) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { kafka.Error } {
+    match a {
+        .File { path } => check_token_file(read_oauth_file(path)?)?,
+        .Signed { algorithm, key_file, passphrase, claims, template_file, lasts_s, valid_before_s, with_id } => {
+            let template = match template_file { .Some(path) => template_in(path)?, .None => Template {} }
+            let key = key_in(key_file, algorithm, passphrase)?
+            let now = std.sys.Clock.wall().ns / 1000000000
+            let own_header = JavaMap {}
+            own_header.put("alg", json_text(algorithm))
+            own_header.put("typ", json_text("JWT"))
+            let own = JavaMap {}
+            own.put("iat", number(now))
+            own.put("exp", number(now + lasts_s))
+            own.put("nbf", number(now - valid_before_s))
+            if with_id { own.put("jti", json_text(random_uuid()?)) }
+            let given = JavaMap {}
+            for (name, value) in claims { given.put(name, value) }
+            let header = JavaMap {}
+            header.put_all(template.header)
+            header.put_all(own_header.in_order())
+            let payload = JavaMap {}
+            payload.put_all(given.in_order())
+            payload.put_all(template.payload)
+            payload.put_all(own.in_order())
+            let text = "${part_of(header)}.${part_of(payload)}"
+            let signature = key.sign(text) catch { e => fail kafka.Error { kind: .JwtRetriever, message: e.why } }
+            "$text.${url_text(signature)}"
+        },
+    }
+}
+
+priv fn part_of(m: JavaMap) -> str {
+    let json = ""
+    write_members(m.in_order(), mut json)
+    url_text(json)
+}
+
+/// Reads what the assertion needs, so that a client with a wrong file does not start.
+fn Assertion.check(a: Assertion) needs { std.sys.Fs } fails { kafka.Error } {
+    match a {
+        .File { path } => { let _ = check_token_file(read_oauth_file(path)?)? },
+        .Signed { algorithm, key_file, passphrase, template_file, .. } => {
+            let _ = key_in(key_file, algorithm, passphrase)?
+            if template_file is .Some(path) { let _ = template_in(path)? }
+        },
+    }
+}
+
+priv fn template_in(path: str) -> Template needs { std.sys.Fs } fails { kafka.Error } {
+    let json = read_oauth_file(path)?
+    read_template(json) catch { _ => fail kafka.Error { kind: .Kafka, message: "An error occurred parsing the OAuth assertion template file from $path" } }
+}
+
+/// What is wrong with the key follows Java's text, which does not say it.
+priv fn key_in(path: str, algorithm: str, passphrase: Option<str>) -> SigningKey needs { std.sys.Fs } fails { kafka.Error } {
+    let pem = read_oauth_file(path)?
+    read_key(pem, algorithm, passphrase) catch { e =>
+        fail kafka.Error { kind: .JwtRetriever, message: "An error occurred generating the OAuth assertion private key from $path: ${e.why}" }
+    }
+}
+
+priv fn read_oauth_file(path: str) -> str needs { std.sys.Fs } fails { kafka.Error } {
+    std.sys.Fs.read_text(path) catch { _ => fail kafka.Error { kind: .Kafka, message: "Error reading the file contents of OAuth resource $path for caching" } }
+}
+
+priv fn random_uuid() -> str needs { std.sys.Random } fails { kafka.Error } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail kafka.Error { kind: .Kafka, message: "No random bytes for the id of an assertion" } }
+    bytes[6] = bytes[6] & 0x0f | 0x40
+    bytes[8] = bytes[8] & 0x3f | 0x80
+    let hex = std.enc.hex_str(bytes)
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}

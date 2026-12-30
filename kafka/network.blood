@@ -1,0 +1,431 @@
+/// The sockets of a client: does what `Cluster` decides, and tells it what happened.
+namespace kafka.net
+
+priv linear struct Conn {
+    id: i32
+    fd: std.os.Fd
+    source: std.sync.WaitSource
+    /// Whether the connection waits to be able to write.
+    waits_to_write: bool
+    is_open: bool
+    frames: Frames
+    out: std.bytes.Bytes
+    out_at: u64
+    phase: Phase
+    tls: kafka.security.Tls
+    proof: Option<kafka.security.Handshake>
+    /// Requests that wait until the client has authenticated again.
+    held: std.bytes.Bytes
+    /// From when on the client has to authenticate again before it sends anything.
+    again_at: Option<i64>
+    /// Since when it has been authenticating again, in nanoseconds.
+    again_since: u64
+}
+
+/// How far a connection is. Without TLS and SASL it goes from the first to the last at once.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The TLS handshake.
+    Securing
+    /// Which versions of the authentication requests the broker has.
+    Asking
+    /// SASL, for the first time or again.
+    Proving
+    InUse
+}
+
+/// Where a host is, and which of its addresses to try next.
+priv struct Place { id: i32, host: str, addresses: Vec<std.sys.IpAddr>, next: u64, last: Option<std.sys.IpAddr> }
+
+pub linear struct Network<T> {
+    pub cluster: kafka.cluster.Cluster<T>
+    priv slot: std.sync.IoSlot
+    priv wake: std.sync.WaitSource
+    priv conns: Vec<Conn>
+    priv places: Vec<Place>
+    /// The cluster in memory that stands in for the sockets.
+    priv memory: Option<std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>>
+    priv guard: Guard
+    /// The configured addresses while no name of them has been found.
+    priv search: Option<Search>
+}
+
+pub fn Network.new<T: std.Storable>(move cluster: kafka.cluster.Cluster<T>, move guard: Guard) -> Network<T> {
+    let slot = std.sync.IoSlot.new()
+    let wake = slot.inbox()
+    Network { cluster: move cluster, slot: move slot, wake, conns: [], places: [], memory: .None, guard: move guard, search: .None }
+}
+
+/// The same for a cluster in memory, without any socket.
+pub fn Network.in_memory<T: std.Storable>(move cluster: kafka.cluster.Cluster<T>, move memory: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Network<T> {
+    let slot = std.sync.IoSlot.new()
+    let wake = slot.inbox()
+    Network { cluster: move cluster, slot: move slot, wake, conns: [], places: [], memory: .Some(move memory), guard: Guard.none(), search: .None }
+}
+
+/// The connection of a reading that is not about one.
+const NOBODY: i32 = i32.MIN
+
+/// Ends a wait in `turn` from another thread.
+pub fn Network.waker<T: std.Storable>(n: Network<T>) -> Option<std.sync.InboxSignal> { n.slot.inbox_signal(n.wake) }
+
+/// Milliseconds on a clock that never goes back.
+pub fn now_ms() -> i64 { (std.sync.wait_clock_ns() / 1_000_000).to_i64() }
+
+pub fn Network.close<T: std.Storable>(move n: Network<T>) needs { kafka.Host, std.sys.Threads } {
+    while n.conns.len() > 0 { n.hang_up(0) }
+    let Network { slot, conns, memory, guard, .. } = move n
+    Guard.release(move guard)
+    if move memory is .Some(shared) { std.sync.Shared.release_mutex(move shared) }
+    conns.drain_with({ move conn => {
+        let Conn { fd, tls, .. } = move conn
+        kafka.security.Tls.drop(move tls)
+        std.sys.Net.close_quiet(move fd)
+    } })
+    let _ = try std.sync.IoSlot.close(move slot)
+}
+
+/// Sends what is decided, waits up to `wait_ms` for the network or a wake-up, and handles what came.
+pub fn Network.turn<T: std.Storable>(mut n: Network<T>, wait_ms: i64) needs { kafka.Host } {
+    n.look_up()
+    let was_asking = n.cluster.is_asking
+    let entered = std.sync.wait_clock_ns()
+    let wait = std.num.min<i64>(wait_ms, n.cluster.start(now_ms()))
+    // No connection counts as ready while metadata is due. Now that it is asked for, the caller can send again.
+    if n.cluster.is_asking && !was_asking { wait = 0 }
+    // What ended while it was being sent must be handled before the next wait.
+    if n.work() { wait = 0 }
+    // The cluster in memory has nothing to wake this thread with when it lets a request wait.
+    if n.memory is .Some(_) && n.cluster.has_steps() { wait = std.num.min<i64>(wait, 2) }
+    let sources: Vec<std.sync.WaitSource> = [n.wake]
+    for conn in n.conns { sources.push(conn.source) }
+    let begun = std.sync.wait_clock_ns()
+    let until = begun + std.num.min<i64>(std.num.max<i64>(wait, 0), 3_600_000).to_u64() * 1_000_000
+    let ready: Vec<std.sync.WaitSource> = []
+    let first = std.sync.wait_any(mut n.slot, sources, .Some(until)) catch { _ => .None }
+    let _ = try n.slot.turn(mut ready)
+    let woken = std.sync.wait_clock_ns()
+    n.cluster.note(.SelectTime, NOBODY, woken - begun, now_ms())
+    if first is .Some(i) && !ready.contains(sources[i.to_u64()]) { ready.push(sources[i.to_u64()]) }
+    for source in ready {
+        if n.conns.find_index({ conn => conn.source == source }) is .Some(i) { n.serve(i) }
+    }
+    n.cluster.expire(now_ms())
+    let _ = n.work()
+    n.cluster.note(.IoTime, NOBODY, std.sync.wait_clock_ns() - woken + (begun - entered), now_ms())
+    let news = std.mem.replace(mut n.cluster.news, [])
+    for (level, text) in news { std.Log.log(level, "kafka", text, [.Str("client.id", n.cluster.client_id())]) }
+}
+
+/// Does what the cluster decided. Answers whether something came of it at once.
+priv fn Network.work<T: std.Storable>(mut n: Network<T>) -> bool needs { kafka.Host } {
+    if n.memory is .Some(shared) {
+        return std.sync.Shared.with_mutex(shared, { mut b => b.serve(mut n.cluster, now_ms()) })
+    }
+    // A step can fail at once and lead to more steps.
+    let rounds = 0i32
+    loop {
+        let steps = n.cluster.take_steps()
+        if steps.len() == 0 { return rounds > 1 || n.cluster.has_done() }
+        rounds += 1
+        for step in steps {
+            match step {
+                .Connect { conn, host, port } => n.dial(conn, host, port)
+                .Write { conn, bytes } => if n.find(conn) is .Some(i) {
+                    n.write(i, bytes)
+                }
+                .Close { conn } => if n.find(conn) is .Some(i) { n.hang_up(i) }
+            }
+        }
+    }
+}
+
+priv fn Network.find<T: std.Storable>(n: Network<T>, id: i32) -> Option<u64> { n.conns.find_index({ conn => conn.id == id }) }
+
+priv fn Network.dial<T: std.Storable>(mut n: Network<T>, id: i32, host: str, port: i32) needs { kafka.Host } {
+    if n.find(id) is .Some(i) { n.hang_up(i) }
+    let started = try {
+        let ip = n.next_address(id, host)?
+        std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(ip, port.to_u16())) catch { e => fail Error.Disconnected { why: "$e" } }
+    }
+    match move started {
+        .Err(_) => n.cluster.lost(id, .None, now_ms())
+        .Ok(start) => {
+            let (fd, is_open) = match move start {
+                .Connected { fd } => (move fd, true)
+                .InProgress { fd } => (move fd, false)
+            }
+            let session = try { n.session(host)? }
+            let tls = match move session {
+                .Ok(t) => move t
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return n.cluster.lost(id, .Some(e), now_ms())
+                }
+            }
+            let watched = try { n.slot.io(fd.borrow(), interest(!is_open))? }
+            match watched {
+                .Err(_) => {
+                    kafka.security.Tls.drop(move tls)
+                    std.sys.Net.close_quiet(move fd)
+                    n.cluster.lost(id, .None, now_ms())
+                }
+                .Ok(source) => {
+                    n.conns.push(Conn { id, fd: move fd, source, waits_to_write: !is_open, is_open, frames: Frames.new(), out: std.bytes.Bytes.new(), out_at: 0, phase: .Securing, tls: move tls, proof: .None, held: std.bytes.Bytes.new(), again_at: .None, again_since: 0 })
+                    if is_open { n.opened(n.conns.len() - 1) }
+                }
+            }
+        }
+    }
+}
+
+priv fn interest(writes: bool) -> std.sys.Interest {
+    if writes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+}
+
+/// Goes through the addresses of a host one by one, and asks for them again after the last. It
+/// does not start with the address that was in use when the connection was lost.
+priv fn Network.next_address<T: std.Storable>(mut n: Network<T>, id: i32, host: str) -> std.sys.IpAddr needs { kafka.Host } fails { Error } {
+    let at = n.places.find_index({ p => p.id == id }) ?? n.places.len()
+    if at == n.places.len() { n.places.push(Place { id, host: host.clone(), addresses: [], next: 0, last: .None }) }
+    if n.places[at].host != host { n.places[at] = Place { id, host: host.clone(), addresses: [], next: 0, last: .None } }
+    if n.places[at].next >= n.places[at].addresses.len() {
+        let found = std.sys.Dns.resolve(host) catch { e => fail .Disconnected { why: "$e" } }
+        let addresses: Vec<std.sys.IpAddr> = []
+        for text in found { addresses.push(std.sys.IpAddr.parse(text) catch { _ => continue }) }
+        // As in Java, IPv6 addresses are used only for a host that has no other.
+        if addresses.any({ ip => ip is .V4(_) }) { addresses.retain({ ip => ip is .V4(_) }) }
+        if addresses.len() == 0 { fail .Disconnected { why: "No address for $host" } }
+        n.places[at].next = if addresses.len() > 1 && n.places[at].last == .Some(addresses[0]) { 1 } else { 0 }
+        n.places[at].addresses = addresses
+    }
+    let ip = n.places[at].addresses[n.places[at].next]
+    n.places[at].next += 1
+    n.places[at].last = .Some(ip)
+    ip
+}
+
+priv fn Network.opened<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    n.conns[i].is_open = true
+    n.cluster.note(.ConnectionsCreated, n.conns[i].id, 1, now_ms())
+    n.cluster.reached(n.conns[i].id)
+    n.conns[i].out.push_bytes(n.conns[i].tls.take())
+    if n.conns[i].tls.is_ready() { n.secured(i) } else { n.flush(i) }
+}
+
+priv fn Network.session<T: std.Storable>(n: Network<T>, host: str) -> kafka.security.Tls needs { kafka.Host } fails { kafka.Error } {
+    n.guard.session(host)?
+}
+
+/// The bytes of requests on their way out.
+priv fn Network.write<T: std.Storable>(mut n: Network<T>, i: u64, bytes: [u8]) needs { kafka.Host } {
+    if n.conns[i].phase == .InUse && n.conns[i].again_at is .Some(at) && now_ms() >= at && n.conns[i].out.len() == 0 { return n.prove_again(i, bytes) }
+    if n.conns[i].phase != .InUse { return n.conns[i].held.push_bytes(bytes) }
+    n.put(i, bytes)
+}
+
+priv fn Network.put<T: std.Storable>(mut n: Network<T>, i: u64, bytes: [u8]) needs { kafka.Host } {
+    if n.guard.is_none() { n.conns[i].out.push_bytes(bytes) } else {
+        if n.conns[i].phase == .InUse { n.cluster.note(.BytesSent, n.conns[i].id, bytes.len(), now_ms()) }
+        n.conns[i].tls.send(bytes) catch { _ => return n.fell(i) }
+        n.conns[i].out.push_bytes(n.conns[i].tls.take())
+    }
+    n.flush(i)
+}
+
+/// The other side is known. Now it wants to know the client, or not.
+priv fn Network.secured<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    if n.conns[i].tls.cipher() is .Some(cipher) { n.cluster.note_cipher(cipher, true, now_ms()) }
+    if !n.guard.has_login() { return n.ready(i) }
+    n.conns[i].phase = .Asking
+    // Java asks in version 0 here: every broker reads that one.
+    let question = encode(kafka.messages.ApiVersionsRequest {}, 0, kafka.security.FIRST_CORRELATION, n.guard.client_id()) catch { _ => return n.fell(i) }
+    n.put(i, question)
+}
+
+priv fn Network.ready<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    n.conns[i].phase = .InUse
+    if !n.guard.is_none() {
+        for what in [kafka.metrics.Network.SuccessfulAuthentication, .SuccessfulAuthenticationNoReauth] { n.cluster.note(what, n.conns[i].id, 1, now_ms()) }
+    }
+    n.cluster.connected(n.conns[i].id, now_ms())
+}
+
+priv fn Network.prove<T: std.Storable>(mut n: Network<T>, i: u64, versions: Versions, again: bool) needs { kafka.Host } {
+    let begun = try { n.begin_proof(versions, again)? }
+    match begun {
+        .Err(e) => n.refuse(i, e)
+        .Ok((proof, first)) => {
+            n.conns[i].proof = .Some(proof)
+            n.conns[i].phase = .Proving
+            n.put(i, first)
+        }
+    }
+}
+
+priv fn Network.begin_proof<T: std.Storable>(mut n: Network<T>, versions: Versions, again: bool) -> (kafka.security.Handshake, Vec<u8>) needs { kafka.Host } fails { kafka.Error } {
+    let proof = n.guard.handshake(versions, again)?
+    let first = proof.begin()?
+    (proof, first)
+}
+
+/// The broker ends a session that has not authenticated in time, so the client does it before the request that is due now.
+priv fn Network.prove_again<T: std.Storable>(mut n: Network<T>, i: u64, bytes: [u8]) needs { kafka.Host } {
+    n.conns[i].held.push_bytes(bytes)
+    n.conns[i].again_at = .None
+    n.conns[i].again_since = std.sync.wait_clock_ns()
+    let .Some(versions) = n.cluster.versions(n.conns[i].id) else { return n.fell(i) }
+    n.prove(i, versions, true)
+}
+
+/// Takes a frame. False when the connection is gone.
+priv fn Network.take<T: std.Storable>(mut n: Network<T>, i: u64, move frame: Vec<u8>) -> bool needs { kafka.Host } {
+    let id = n.conns[i].id
+    match n.conns[i].phase {
+        .InUse => n.cluster.received(id, move frame, now_ms())
+        .Securing => {}
+        .Asking => {
+            let answer: Option<kafka.messages.ApiVersionsResponse> = try { decode<kafka.messages.ApiVersionsResponse>(move frame, kafka.messages.ApiVersionsRequest.API, 0, kafka.security.FIRST_CORRELATION)? }
+            match answer {
+                .Some(a) => n.prove(i, Versions.of(a), false)
+                .None => n.refuse(i, kafka.Error { kind: .IllegalSaslState, message: "Invalid SASL mechanism response, server may be expecting a different protocol" })
+            }
+        }
+        .Proving => {
+            let current = std.mem.replace(mut n.conns[i].proof, .None)
+            let .Some(proof) = current else { return false }
+            let step = try { proof.take(move frame)? }
+            n.conns[i].proof = .Some(proof)
+            match step {
+                .Err(e) => n.refuse(i, e)
+                .Ok(.Send { bytes }) => n.put(i, bytes)
+                .Ok(.Wait) => {}
+                .Ok(.Other { frame: other }) => n.cluster.received(id, other, now_ms())
+                .Ok(.Done { again_in_ms }) => n.proven(i, again_in_ms)
+            }
+        }
+    }
+    n.find(id).is_some()
+}
+
+priv fn Network.proven<T: std.Storable>(mut n: Network<T>, i: u64, again_in_ms: Option<i64>) needs { kafka.Host } {
+    n.conns[i].proof = .None
+    n.conns[i].again_at = if again_in_ms is .Some(ms) { .Some(now_ms() + ms) } else { .None }
+    if n.cluster.phase(n.conns[i].id) == .Some(.Connecting) { return n.ready(i) }
+    n.conns[i].phase = .InUse
+    n.cluster.note(.SuccessfulReauthentication, n.conns[i].id, 1, now_ms())
+    n.cluster.note(.ReauthenticationLatency, n.conns[i].id, (std.sync.wait_clock_ns() - n.conns[i].again_since + 500_000) / 1_000_000, now_ms())
+    let held = std.mem.replace(mut n.conns[i].held, std.bytes.Bytes.new())
+    if held.len() > 0 { n.put(i, held.view_of()) }
+}
+
+/// One side does not accept the other. Java does not take that for a broken connection: it fails what waits for it.
+priv fn Network.refuse<T: std.Storable>(mut n: Network<T>, i: u64, why: kafka.Error) needs { kafka.Host } {
+    let id = n.conns[i].id
+    if why.kind.is_authentication() {
+        n.cluster.note(if n.cluster.phase(id) == .Some(.Connecting) { .FailedAuthentication } else { .FailedReauthentication }, id, 1, now_ms())
+    }
+    n.hang_up(i)
+    n.cluster.lost(id, if why.kind.is_authentication() { .Some(why.clone()) } else { .None }, now_ms())
+}
+
+priv fn Network.serve<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    if !n.conns[i].is_open {
+        let finished = try { std.sys.Net.connect_finish(n.conns[i].fd)? }
+        if finished is .Err(e) {
+            if e.kind != .WouldBlock { n.fell(i) }
+            return
+        }
+        n.opened(i)
+        n.watch(i, false)
+        return
+    }
+    if n.conns[i].waits_to_write {
+        let id = n.conns[i].id
+        n.flush(i)
+        if n.find(id) is .None { return }
+    }
+    n.read(i)
+}
+
+/// Asks to be told when the socket can be written to, or no longer.
+priv fn Network.watch<T: std.Storable>(mut n: Network<T>, i: u64, writes: bool) needs { kafka.Host } {
+    if n.conns[i].waits_to_write == writes { return }
+    let source = try {
+        let _ = n.slot.remove(n.conns[i].source)?
+        n.slot.io(n.conns[i].fd.borrow(), interest(writes))?
+    } catch { _ => return n.fell(i) }
+    n.conns[i].source = source
+    n.conns[i].waits_to_write = writes
+}
+
+priv fn Network.flush<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    while n.conns[i].out_at < n.conns[i].out.len() {
+        let took = std.sys.Net.send_from(n.conns[i].fd, n.conns[i].out, n.conns[i].out_at) catch { e => {
+            if e.kind == .WouldBlock { return n.watch(i, true) }
+            return n.fell(i)
+        } }
+        n.conns[i].out_at += took
+        if n.guard.is_none() { n.cluster.note(.BytesSent, n.conns[i].id, took, now_ms()) }
+    }
+    n.conns[i].out.clear()
+    n.conns[i].out_at = 0
+    let id = n.conns[i].id
+    n.watch(i, false)
+    if n.find(id) is .Some(at) && n.conns[at].phase == .InUse && n.conns[at].held.len() == 0 { n.cluster.sent(id, now_ms()) }
+}
+
+priv const READ_SIZE: u64 = 262_144
+
+priv fn Network.read<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    let id = n.conns[i].id
+    let into = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(n.conns[i].fd, mut into, READ_SIZE) catch { e => {
+        if e.kind == .WouldBlock || e.is_interrupted() { return }
+        return n.fell(i)
+    } }
+    if got == 0 { return n.fell(i) }
+    if n.guard.is_none() { n.took(i, into.view_of()) } else {
+        let result = try { n.conns[i].tls.receive(into.view_of())? }
+        n.conns[i].out.push_bytes(n.conns[i].tls.take())
+        if n.conns[i].out.len() > n.conns[i].out_at { n.flush(i) }
+        if n.find(id) is .None { return }
+        if result is .Err(e) { return n.refuse(i, e) }
+        n.took(i, n.conns[i].tls.read())
+        if n.conns[i].phase == .Securing && n.conns[i].tls.is_ready() { n.secured(i) }
+        if n.find(id) is .None { return }
+    }
+    while true {
+        let next = n.conns[i].frames.next() catch { _ => return n.fell(i) }
+        let .Some(frame) = next else { break }
+        if !n.take(i, move frame) { return }
+    }
+    if n.conns[i].tls.has_ended() { n.fell(i) }
+}
+
+/// Bytes of the broker, decrypted. Java counts only those that come after TLS and SASL.
+priv fn Network.took<T: std.Storable>(mut n: Network<T>, i: u64, bytes: [u8]) {
+    if bytes.len() > 0 && n.conns[i].phase == .InUse { n.cluster.note(.BytesReceived, n.conns[i].id, bytes.len(), now_ms()) }
+    n.conns[i].frames.push(bytes)
+}
+
+/// The other side is gone.
+priv fn Network.fell<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    let id = n.conns[i].id
+    n.hang_up(i)
+    n.cluster.lost(id, .None, now_ms())
+}
+
+priv fn Network.hang_up<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
+    let _ = try n.slot.remove(n.conns[i].source)
+    if n.conns[i].phase != .Securing && n.conns[i].tls.cipher() is .Some(cipher) { n.cluster.note_cipher(cipher, false, now_ms()) }
+    let Conn { id, fd, is_open, tls, .. } = n.conns.swap_remove(i) catch { _ => return }
+    if n.guard.is_none() { kafka.security.Tls.drop(move tls) } else {
+        let last = kafka.security.Tls.close(move tls)
+        // The other side may be gone already.
+        if is_open && last.len() > 0 { let _ = try std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(last), 0) }
+    }
+    std.sys.Net.close_quiet(move fd)
+    n.cluster.note(.ConnectionsClosed, id, 1, now_ms())
+    if is_open { if n.places.find_index({ p => p.id == id }) is .Some(at) { n.places[at].addresses = [] } }
+}

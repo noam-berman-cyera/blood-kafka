@@ -1,0 +1,705 @@
+/// The whole consumer as one state machine without a thread, sockets or a clock. A user's call goes
+/// in as an `Ask`; its `Answer` comes out when the calls to `step` made it ready.
+namespace kafka.consumer
+
+/// What a user asks of the consumer.
+pub enum Ask {
+    /// `has_listener` says whether the user wants to hear of partitions that come and go.
+    Subscribe { topics: Vec<str>, has_listener: bool }
+    SubscribePattern { pattern: Pattern, has_listener: bool }
+    /// An RE2/J pattern, which the broker evaluates.
+    SubscribeBrokerPattern { pattern: str, has_listener: bool }
+    Unsubscribe
+    Assign { partitions: Vec<kafka.cluster.TopicPartition> }
+    Poll { wait_ms: i64 }
+    /// Everything that was read when no offsets are given.
+    Commit { offsets: Option<Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>>, wait_ms: i64 }
+    CommitAsync { offsets: Option<Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>> }
+    Committed { partitions: Vec<kafka.cluster.TopicPartition>, wait_ms: i64 }
+    Position { tp: kafka.cluster.TopicPartition, wait_ms: i64 }
+    Seek { tp: kafka.cluster.TopicPartition, offset: i64, epoch: Option<i32> }
+    /// Starts again at an end; all partitions when none are named.
+    SeekTo { partitions: Vec<kafka.cluster.TopicPartition>, reset: Reset }
+    Pause { partitions: Vec<kafka.cluster.TopicPartition>, paused: bool }
+    Search { wanted: Vec<(kafka.cluster.TopicPartition, i64)>, wait_ms: i64 }
+    Lag { tp: kafka.cluster.TopicPartition }
+    /// The partitions of one topic, or of all.
+    Topics { name: Option<str>, wait_ms: i64 }
+    State
+    Group
+    Rejoin { reason: str }
+    /// Only the callbacks of a finished call are left. Nobody asks for this.
+    Finish
+    /// Makes the call that waits, or else the next one that can wait, fail with `Wakeup`.
+    Wakeup
+    /// Records of the last poll that were not used.
+    PutBack { parts: Vec<Taken> }
+    /// What the assignors made of an `Answer.Assign`.
+    Given { answer: AssignorAnswer }
+    /// The end of what a `Callback` asked for.
+    Returned { error: Option<kafka.Error> }
+    Close { wait_ms: i64, how: Membership }
+    Metrics
+    RegisterMetric { name: kafka.metrics.Name, stat: kafka.metrics.Stat }
+    RecordMetric { name: kafka.metrics.Name, value: f64 }
+    UnregisterMetric { name: kafka.metrics.Name }
+    /// The id that the brokers gave this client for its metrics.
+    InstanceId { wait_ms: i64 }
+    /// Nobody will ask anything any more.
+    Release
+}
+
+/// What the caller has to tell the user's listener before its call can go on.
+pub enum Callback {
+    Assigned { partitions: Vec<kafka.cluster.TopicPartition> }
+    Revoked { partitions: Vec<kafka.cluster.TopicPartition> }
+    Lost { partitions: Vec<kafka.cluster.TopicPartition> }
+    /// `id` is what `CommitAsync` answered. A commit without one is only for the interceptors.
+    Committed { id: Option<u64>, offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>, error: Option<kafka.Error> }
+}
+
+pub enum Answer {
+    Done
+    Failed { error: kafka.Error }
+    /// To be answered with `Returned`; then the answer to the call follows.
+    Callback { what: Callback }
+    /// To be answered with `Given`.
+    Assign { what: AssignorCall }
+    Records { got: Collected }
+    Position { offset: i64 }
+    Found { offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> }
+    Lag { records: Option<i64> }
+    State { state: State }
+    Queued { id: u64 }
+    Committed { offsets: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> }
+    Topics { topics: Vec<(str, Vec<PartitionInfo>)> }
+    Group { metadata: GroupMetadata }
+    Metrics { all: Vec<(kafka.metrics.Name, kafka.metrics.Value)> }
+    InstanceId { id: Option<kafka.wire.Uuid> }
+}
+
+pub struct State {
+    pub assignment: Vec<kafka.cluster.TopicPartition>
+    pub subscription: Vec<str>
+    pub paused: Vec<kafka.cluster.TopicPartition>
+}
+
+@derive(Copy, Eq)
+priv enum Told { Nothing, Commit, Rebalance }
+
+/// The calls that Java measures.
+@derive(Copy, Eq)
+priv enum Timed { Nothing, Poll, Commit, Committed }
+
+/// A call that is not finished. A callback of the user may make calls of its own, so there can be several.
+priv struct Job {
+    ask: Ask
+    begun: i64
+    deadline: i64
+    steps: u64 = 0
+    /// How far a call with several parts is.
+    stage: i32 = 0
+    search: u64 = 0
+    commit: u64 = 0
+    lookup: u64 = 0
+    /// Which callback the user is running or has just finished.
+    told: Told = .Nothing
+    is_calling: bool = false
+    returned: Option<Option<kafka.Error>> = .None
+    given: Option<AssignorAnswer> = .None
+    first_error: Option<kafka.Error> = .None
+    timed: Timed
+    begun_ns: i64
+    /// The user's callback that is running, and since when.
+    calling: Option<(kafka.metrics.Callbacks, i64)> = .None
+}
+
+pub struct Core {
+    pub options: Options
+    pub positions: Positions
+    pub fetcher: Fetcher
+    pub offsets: Offsets = Offsets {}
+    pub group: Group
+    pub classic: Classic = Classic {}
+    pub modern: Modern
+    pub post: Post = Post {}
+    /// What the member's assignors have in common; nothing without assignors.
+    priv protocol: Option<kafka.assign.Protocol>
+    priv queries: Vec<Query> = []
+    priv next_query: u64 = 1
+    priv dice: kafka.Dice
+    priv jobs: Vec<Job> = []
+    priv answers: Vec<Answer> = []
+    /// Set by another thread's `wakeup`, until a call fails with it.
+    priv woken: bool = false
+    priv closed: bool = false
+    /// Why every call fails from now on, but `close`: see `Cluster.lasting`.
+    priv lasting: Option<kafka.Error> = .None
+    priv kept_version: u64 = 0
+    pub pattern_error: Option<kafka.Error> = .None
+    /// Something changed after the calls had their turn.
+    priv is_dirty: bool = false
+    priv topics: Vec<str> = []
+    /// Whether the user wants to hear of partitions that come and go.
+    priv has_listener: bool = false
+    /// Whether a call came that needs the brokers. Until then the classic consumer does not connect.
+    has_begun: bool = false
+    meters: Meters
+    diary: Diary = Diary {}
+}
+
+/// `member` is the id that this consumer has in groups of the new protocol.
+pub fn Core.new(options: Options, protocol: Option<kafka.assign.Protocol>, move meters: Meters, member: str, seed: u64, now: i64) -> Core {
+    let group = Group { id: options.group_id.clone(), auto_at: now + options.auto_commit_interval_ms.to_i64() }
+    let k = Core { options: options.clone(), positions: Positions.new(options.reset), fetcher: Fetcher.new(), group, modern: Modern { member: member.clone() }, protocol, dice: kafka.Dice.new(seed), meters }
+    k.classic.metadata = GroupMetadata { group_id: options.group_id.clone() ?? "", instance_id: options.group_instance_id.clone() }
+    k.has_begun = k.is_modern()
+    if k.is_modern() && options.group_id.is_some() { k.meters.name_member(member) }
+    k
+}
+
+/// The connections of a consumer.
+pub fn connect(s: kafka.config.Settings) -> kafka.cluster.Cluster<Tag> {
+    let c = kafka.cluster.of_settings<Tag>(s, 100)
+    c.keeps_readings = true
+    c.topics = .Names { names: [], auto_create: s.bool("allow.auto.create.topics") }
+    c
+}
+
+pub fn Core.is_closed(k: Core) -> bool { k.closed }
+
+/// Nobody is left to ask anything.
+pub fn Core.abandon(mut k: Core) { k.closed = true }
+
+pub fn Core.is_modern(k: Core) -> bool { k.options.group_protocol == .Consumer }
+
+pub fn Core.is_polling(k: Core) -> bool { k.jobs.any({ job => job.ask is .Poll { .. } }) }
+
+pub fn Core.take_answers(mut k: Core) -> Vec<Answer> { std.mem.replace(mut k.answers, []) }
+
+/// The time of now, on the clock that only goes forward and on the wall. `ns` is `ms` in more detail.
+@derive(Copy)
+pub struct Now { pub ms: i64, pub wall: i64, pub ns: i64 = 0 }
+
+/// Takes a call in. Its answer comes at once or from a later `step`.
+pub fn Core.ask(mut k: Core, move ask: Ask, now: Now) {
+    let wait: i64 = match ask {
+        .Poll { wait_ms } | .Position { wait_ms, .. } | .Search { wait_ms, .. } | .Close { wait_ms, .. } | .Commit { wait_ms, .. } | .Committed { wait_ms, .. } | .Topics { wait_ms, .. } | .InstanceId { wait_ms } => wait_ms
+        _ => 0
+    }
+    if !(ask is .PutBack { .. } | .Wakeup) { k.fetcher.settle() }
+    match move ask {
+        .Release => k.closed = true
+        .Wakeup => k.woken = true
+        .Returned { error } => {
+            if k.jobs.len() == 0 { return }
+            let i = k.jobs.len() - 1
+            k.jobs[i].is_calling = false
+            if std.mem.replace(mut k.jobs[i].calling, .None) is .Some(call) && error.is_none() { k.diary.note(.Called { what: call.0, ms: now.ms - call.1 }) }
+            k.jobs[i].returned = .Some(error)
+        }
+        .Given { answer } => {
+            if k.jobs.len() == 0 { return }
+            let i = k.jobs.len() - 1
+            k.jobs[i].is_calling = false
+            k.jobs[i].given = .Some(answer)
+        }
+        one => {
+            let meters = try { k.ask_meters(one, now.ms)? }
+            match move meters {
+                .Ok(.Some(answer)) => {
+                    k.answers.push(answer)
+                    return
+                }
+                .Err(e) => {
+                    k.answers.push(.Failed { error: e.clone() })
+                    return
+                }
+                .Ok(.None) => {}
+            }
+            if k.lasting is .Some(e) && !(one is .Close { .. } | .PutBack { .. } | .Finish | .InstanceId { .. }) {
+                k.answers.push(.Failed { error: e.clone() })
+                return
+            }
+            let timed: Timed = match one {
+                .Poll { .. } => .Poll
+                .Commit { .. } => .Commit
+                .Committed { .. } => .Committed
+                _ => .Nothing
+            }
+            if one is .Poll { .. } | .Commit { .. } | .CommitAsync { .. } | .Committed { .. } | .Position { .. } | .Search { .. } | .Topics { .. } { k.has_begun = true }
+            if timed == .Poll { k.diary.begin_poll(now.ms) }
+            k.jobs.push(Job { ask: move one, begun: now.ms, deadline: plus(now.ms, wait), timed, begun_ns: now.ns })
+        }
+    }
+}
+
+/// Goes as far as possible with the call that waits, and with what goes on in the background.
+pub fn Core.step(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: Now) {
+    k.is_dirty = false
+    k.keep_matching(mut c)
+    if k.lasting.is_none() { k.lasting = c.lasting.clone() }
+    if k.jobs.len() > 0 && !k.jobs[k.jobs.len() - 1].is_calling {
+        let i = k.jobs.len() - 1
+        let made = try { k.work(mut c, i, now)? }
+        k.jobs[i].steps += 1
+        let answer: Option<Answer> = match move made {
+            .Ok(a) => move a
+            .Err(e) => .Some(.Failed { error: e.clone() })
+        }
+        if move answer is .Some(a) {
+            if a is .Callback { .. } || a is .Assign { .. } { k.jobs[i].is_calling = true } else {
+                let job = k.jobs.swap_remove(i) catch { _ => return }
+                match job.timed {
+                    .Nothing => {}
+                    .Poll => k.diary.end_poll(now.ms)
+                    .Commit => k.diary.note(.CommitWaited { ns: now.ns - job.begun_ns })
+                    .Committed => k.diary.note(.CommittedWaited { ns: now.ns - job.begun_ns })
+                }
+            }
+            if a is .Callback { what } && k.has_listener {
+                k.jobs[i].calling = match what {
+                    .Assigned { .. } => .Some((.PartitionAssignedLatency, now.ms))
+                    .Revoked { .. } => .Some((.PartitionRevokedLatency, now.ms))
+                    .Lost { .. } => .Some((.PartitionLostLatency, now.ms))
+                    .Committed { .. } => .None
+                }
+            }
+            k.answers.push(move a)
+        }
+    }
+    if k.is_modern() { k.modern_step(mut c, now.ms) } else { k.beat(mut c, now.ms) }
+    k.name_topics(mut c)
+    for tp in k.offsets.end_glances() { k.positions.end_answered(tp) }
+    k.offsets.go(mut c, mut k.post, k.options, now.ms)
+    if k.needs_coordinator() { k.look_up_coordinator(mut c, now.ms) }
+    k.send_offsets(mut c, now.ms)
+    k.send_queries(mut c, now.ms)
+    k.sweep_commits()
+    k.sweep_lookups()
+    k.post.send(mut c, now.ms)
+}
+
+/// A pattern asks for the metadata of all topics. Those that it does not match are none of this consumer's business.
+pub fn Core.keep_matching(mut k: Core, mut c: kafka.cluster.Cluster<Tag>) {
+    if c.metadata.version == k.kept_version { return }
+    k.kept_version = c.metadata.version
+    if !(k.positions.by is .Pattern { .. }) { return }
+    let also = k.positions.metadata_topics()
+    for t in k.offsets.topics() { also.push(t.clone()) }
+    for (name, topic) in c.metadata.topics.entries() {
+        if !also.contains(name) && !k.is_match(name, topic.internal) { let _ = c.metadata.topics.remove(name) }
+    }
+    c.metadata.unauthorized.retain({ name => also.contains(name) || k.is_match(name, false) })
+    c.metadata.invalid.retain({ name => also.contains(name) || k.is_match(name, false) })
+}
+
+/// Tells the metadata which topics are of interest, and asks for it when there are new ones.
+pub fn Core.name_topics(mut k: Core, mut c: kafka.cluster.Cluster<Tag>) {
+    if k.positions.by is .Pattern { .. } {
+        if !(c.topics is .All) {
+            c.topics = .All
+            k.topics = []
+            c.metadata.want_new_topics()
+        }
+        return
+    }
+    let names = k.positions.metadata_topics()
+    for t in k.offsets.topics() { if !names.contains(t) { names.push(t.clone()) } }
+    names.sort()
+    if k.positions.by is .BrokerPattern { .. } && k.positions.topic_ids.len() > 0 {
+        let is_same = if c.topics is .Ids { ids } { ids == k.positions.topic_ids } else { false }
+        if !is_same {
+            c.topics = .Ids { ids: k.positions.topic_ids.clone() }
+            c.metadata.want_new_topics()
+        }
+        k.topics = []
+        return
+    }
+    if names == k.topics && c.topics is .Names { .. } { return }
+    let is_news = names.any({ t => !k.topics.contains(t) })
+    c.topics = .Names { names: names.clone(), auto_create: k.options.auto_create_topics }
+    k.topics = names
+    if is_news { c.metadata.want_new_topics() }
+}
+
+/// How long the network may wait before there is something to do.
+pub fn Core.wait_ms(k: Core, now: i64) -> i64 {
+    if k.answers.len() > 0 || k.post.has_failed() || k.is_dirty { return 0 }
+    // A call without any time to wait looks at the network once.
+    if k.jobs.len() > 0 && k.jobs[k.jobs.len() - 1].steps <= 1 && !k.jobs[k.jobs.len() - 1].is_calling && k.jobs[k.jobs.len() - 1].deadline <= now { return 0 }
+    let until = now + 5_000
+    if k.jobs.len() > 0 && !k.jobs[k.jobs.len() - 1].is_calling {
+        until = sooner(until, k.jobs[k.jobs.len() - 1].deadline, now)
+        if k.positions.next_retry(now) is .Some(at) { until = sooner(until, at, now) }
+        if k.options.auto_commit && k.group.id.is_some() { until = sooner(until, k.group.auto_at, now) }
+        until = sooner(until, k.classic.join_at, now)
+        until = sooner(until, k.modern.match_at, now)
+    }
+    if k.classic.is_enabled {
+        until = sooner(until, k.classic.beat_at, now)
+        until = sooner(until, k.classic.session_until, now)
+        until = sooner(until, k.classic.poll_until, now)
+    }
+    if k.is_modern() { until = sooner(until, k.modern_due(now), now) }
+    for one in k.group.commits { if !one.is_done && !one.is_sent { until = sooner(until, one.retry_at, now) } }
+    for one in k.group.lookups { if !one.is_done && !one.is_sent { until = sooner(until, one.retry_at, now) } }
+    for one in k.queries { if !one.is_done && !one.is_sent { until = sooner(until, one.retry_at, now) } }
+    if k.needs_coordinator() && k.group.coordinator.is_none() && !k.group.is_looking { until = sooner(until, std.num.max<i64>(k.group.look_at, now + k.options.reconnect_backoff_ms), now) }
+    if !k.post.is_empty() || k.queries.any({ q => !q.is_done && !q.is_sent }) { until = sooner(until, now + k.options.reconnect_backoff_ms, now) }
+    std.num.max<i64>(until - now, 0)
+}
+
+/// A time that has passed asks for nothing: what it was for has had its turn.
+priv fn sooner(a: i64, b: i64, now: i64) -> i64 { if b > now && b < a { b } else { a } }
+
+/// Takes in what ended on the network.
+pub fn Core.answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: Now) {
+    let ended = k.post.take(mut c)
+    ended.reverse()
+    while ended.len() > 0 {
+        let Incoming { tag, outcome, at, sent_at, .. } = ended.pop() catch { _ => break }
+        match move tag {
+            .Fetch { node, offsets } => {
+                if outcome is .Answered { .. } { k.diary.note(.FetchAnswered { conn: node, ms: at - sent_at, at }) }
+                for tp in k.fetcher.answered(node, offsets, move outcome, mut k.positions, mut c) { check_leader(mut k.positions, c, tp) }
+            }
+            .EndSession { node } => k.fetcher.ended(node)
+            .Leave => {}
+            .Reset { asked } => k.offsets.reset_answered(asked, move outcome, mut k.positions, mut c, k.options, at)
+            .Check { asked } => k.offsets.checked(asked, move outcome, mut k.positions, mut c, k.options, at)
+            .Search { id, asked } => k.offsets.found(id, asked, move outcome, mut k.positions, mut c, k.options)
+            .Topics { id } => k.query_answered(id, move outcome, at)
+            .Coordinator => k.coordinator_answered(mut c, move outcome, at)
+            .Join { was } => k.joined(mut c, was, move outcome, at - sent_at, at)
+            .Sync { was } => k.synced(mut c, was, move outcome, at - sent_at, at)
+            .Beat { was } => k.beat_answered(mut c, was, move outcome, at)
+            .Commit { id, was } => k.commit_answered(mut c, id, was, move outcome, at)
+            .Committed { id, epoch } => k.lookup_answered(mut c, id, epoch, move outcome, at)
+            .GroupBeat { is_ignored } => k.group_beat_answered(mut c, is_ignored, move outcome, at)
+        }
+    }
+    k.measure(mut c, now.ms)
+    if k.meters.told(mut c, now.ms) { k.is_dirty = true }
+}
+
+/// Fails with what the last metadata said about the topics of this consumer, once.
+priv fn metadata_problem(mut c: kafka.cluster.Cluster<Tag>) fails { kafka.Error } {
+    if c.metadata.invalid.len() > 0 {
+        let names = std.mem.replace(mut c.metadata.invalid, [])
+        fail problem(.InvalidTopic, "Invalid topics: ${show_names(names)}")
+    }
+    if c.metadata.unauthorized.len() > 0 {
+        let names = std.mem.replace(mut c.metadata.unauthorized, [])
+        fail topics_denied(names)
+    }
+    if std.mem.replace(mut c.refused, .None) is .Some(e) { fail e }
+}
+
+priv fn show_names(names: [str]) -> str {
+    let out = "["
+    for n in names {
+        if out.len() > 1 { out.push(", ") }
+        out.push(n)
+    }
+    out.push("]")
+    out
+}
+
+pub fn Core.throw_wakeup(mut k: Core) fails { kafka.Error } {
+    if !k.woken { return }
+    k.woken = false
+    fail problem(.Wakeup, "")
+}
+
+priv fn is_blank(text: str) -> bool { text.trim() == "" }
+
+/// Asks the caller to run a callback of the user.
+pub fn Core.call(mut k: Core, i: u64, told: Told, what: Callback) -> Option<Answer> {
+    k.jobs[i].told = told
+    k.jobs[i].returned = .None
+    .Some(.Callback { what: what.clone() })
+}
+
+pub fn Core.check_fenced(k: Core) fails { kafka.Error } {
+    if k.group.fenced is .Some(_) {
+        fail problem(.FencedInstanceId, "Get fenced exception for group.instance.id ${k.options.group_instance_id ?? "unset_instance_id"}, current member.id is ${k.classic.generation.member}")
+    }
+}
+
+/// Tells the user about the commits that ended, one after the other.
+pub fn Core.tell_commits(mut k: Core, i: u64) -> Option<Answer> fails { kafka.Error } {
+    if k.jobs[i].told == .Commit {
+        k.jobs[i].told = .Nothing
+        if std.mem.replace(mut k.jobs[i].returned, .None) is .Some(ended) && ended is .Some(e) { fail e.clone() }
+    }
+    k.check_fenced()?
+    if k.group.completed.len() == 0 { return .None }
+    let one = k.group.completed.remove(0) catch { _ => return .None }
+    k.call(i, .Commit, .Committed { id: one.id, offsets: one.offsets.clone(), error: one.error.clone() })
+}
+
+/// The answer of a call, if it is ready.
+pub fn Core.work(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: Now) -> Option<Answer> fails { kafka.Error } {
+    let deadline = k.jobs[i].deadline
+    let begun = k.jobs[i].begun
+    let is_late = now.ms >= deadline && k.jobs[i].steps > 0
+    let ask = k.jobs[i].ask.clone()
+    match ask {
+        .Subscribe { topics, has_listener } => {
+            let _ = k.group_id()?
+            if topics.len() == 0 { return k.unsubscribe(mut c, i, now)? }
+            for t in topics { if is_blank(t) { fail problem(.IllegalArgument, "Topic collection to subscribe to cannot contain null or empty topic") } }
+            k.check_assignors()?
+            k.has_listener = has_listener
+            k.fetcher.retain(k.positions.assigned().filter({ tp => topics.contains(tp.topic) }))
+            if k.positions.subscribe(topics)? { c.metadata.want_new_topics() }
+            if k.is_modern() { k.modern_subscribed(has_listener) }
+            .Some(.Done)
+        }
+        .SubscribePattern { pattern, has_listener } => {
+            let _ = k.group_id()?
+            if pattern.text() == "" { fail problem(.IllegalArgument, "Topic pattern to subscribe to cannot be empty") }
+            k.check_assignors()?
+            k.positions.subscribe_pattern(pattern.clone())?
+            k.has_listener = has_listener
+            k.match_pattern(mut c)
+            c.metadata.want_new_topics()
+            if k.is_modern() { k.modern_subscribed(has_listener) }
+            .Some(.Done)
+        }
+        .SubscribeBrokerPattern { pattern, has_listener } => {
+            if !k.is_modern() { fail problem(.UnsupportedOperation, "Subscribe to RE2/J pattern is not supported when usingthe CLASSIC protocol defined in config group.protocol") }
+            let _ = k.group_id()?
+            if pattern == "" { fail problem(.IllegalArgument, "Topic pattern to subscribe to cannot be empty") }
+            k.positions.subscribe_broker_pattern(pattern)?
+            k.has_listener = has_listener
+            k.modern_subscribed(has_listener)
+            .Some(.Done)
+        }
+        .Unsubscribe => k.unsubscribe(mut c, i, now)?
+        .Assign { partitions } => {
+            if partitions.len() == 0 { return k.unsubscribe(mut c, i, now)? }
+            for tp in partitions { if is_blank(tp.topic) { fail problem(.IllegalArgument, "Topic partitions to assign to cannot have null or empty topic") } }
+            k.fetcher.retain(partitions)
+            k.auto_commit(mut c, now.ms)
+            if k.positions.assign(partitions)? { c.metadata.want_new_topics() }
+            .Some(.Done)
+        }
+        .Poll { .. } => k.poll(mut c, i, is_late, now)?
+        .Commit { offsets, wait_ms } => {
+            let _ = k.group_id()?
+            if k.tell_commits(i)? is .Some(call) { return .Some(call.clone()) }
+            let wanted = offsets.clone() ?? k.positions.consumed()
+            check_offsets(wanted)?
+            if k.jobs[i].commit == 0 {
+                if wanted.len() == 0 {
+                    if k.has_async_commits() {
+                        k.throw_wakeup()?
+                        if is_late { fail commit_late(wait_ms, wanted) }
+                        return .None
+                    }
+                    return .Some(.Done)
+                }
+                k.jobs[i].commit = k.commit(mut c, .Sync, wanted, deadline, now.ms)
+                return .None
+            }
+            let id = k.jobs[i].commit
+            // The new client waits for the asynchronous commits before it looks at its own.
+            let waits = k.is_modern() && k.has_async_commits()
+            if !waits { if k.take_commit(id) is .Some(done) {
+                if done.error is .Some(e) { fail e.clone() }
+                k.jobs[i].ask = .Finish
+                return k.finish(i)?
+            } }
+            let stop = try {
+                if !k.is_modern() { k.check_coordinator()? }
+                k.throw_wakeup()?
+                if is_late { if k.is_modern() { fail result_late() } }
+                if is_late { fail commit_late(wait_ms, if k.find_commit(id) is .Some(at) { k.group.commits[at].offsets.clone() } else { wanted }) }
+            }
+            if stop is .Err(e) {
+                k.drop_commit(id)
+                fail e.clone()
+            }
+            .None
+        }
+        .Finish => k.finish(i)?
+        .CommitAsync { offsets } => {
+            let _ = k.group_id()?
+            k.check_fenced()?
+            let wanted = offsets.clone() ?? k.positions.consumed()
+            check_offsets(wanted)?
+            .Some(.Queued { id: k.commit(mut c, .Async, wanted, i64.MAX, now.ms) })
+        }
+        .Committed { partitions, wait_ms } => {
+            let _ = k.group_id()?
+            if partitions.len() == 0 { return .Some(.Committed { offsets: [] }) }
+            if k.jobs[i].lookup == 0 {
+                k.jobs[i].lookup = k.look_up(partitions)
+                return .None
+            }
+            if k.lookup(k.jobs[i].lookup) is .Some(done) {
+                if done.error is .Some(e) { fail e.clone() }
+                for (tp, at) in done.found { if at is .Some(o) && o.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
+                return .Some(.Committed { offsets: done.found.clone() })
+            }
+            if !k.is_modern() { k.check_coordinator()? }
+            k.throw_wakeup()?
+            if is_late {
+                if k.half_found(k.jobs[i].lookup) is .Some(found) { return .Some(.Committed { offsets: found.clone() }) }
+                fail problem(.Timeout, "Timeout of ${wait_ms}ms expired before the last committed offset for partitions ${show_partitions(partitions)} could be determined. Try tuning default.api.timeout.ms larger to relax the threshold.")
+            }
+            .None
+        }
+        .Position { tp, wait_ms } => {
+            if !k.positions.is_assigned(tp) { fail problem(.IllegalState, "You can only check the position for partitions assigned to this consumer.") }
+            if k.positions.valid_position(tp)? is .Some(p) { return .Some(.Position { offset: p.offset }) }
+            k.throw_wakeup()?
+            metadata_problem(mut c)?
+            if is_late { fail problem(.Timeout, "Timeout of ${wait_ms}ms expired before the position for partition $tp could be determined") }
+            let _ = k.find_positions(mut c, now)?
+            .None
+        }
+        .Seek { tp, offset, epoch } => {
+            if epoch is .Some(e) { let _ = c.metadata.saw_epoch(tp, e) }
+            k.positions.seek(tp, Position { offset, epoch, leader: c.metadata.leader(tp) })?
+            .Some(.Done)
+        }
+        .SeekTo { partitions, reset } => {
+            for tp in if partitions.len() == 0 { k.positions.assigned() } else { partitions.clone() } { k.positions.request_reset(tp, reset)? }
+            .Some(.Done)
+        }
+        .Pause { partitions, paused } => {
+            for tp in partitions { k.positions.pause(tp, paused)? }
+            .Some(.Done)
+        }
+        .Search { wanted, wait_ms } => {
+            if k.jobs[i].search == 0 {
+                if wanted.len() == 0 { return .Some(.Found { offsets: [] }) }
+                k.jobs[i].search = k.offsets.search(wanted, false)
+                return if wait_ms == 0 { .Some(.Found { offsets: [] }) } else { .None }
+            }
+            let id = k.jobs[i].search
+            if k.offsets.take(id) is .Some(done) {
+                if done.error is .Some(e) { fail e.clone() }
+                return .Some(.Found { offsets: done.found.clone() })
+            }
+            let stop = try {
+                k.throw_wakeup()?
+                metadata_problem(mut c)?
+                if is_late { fail problem(.Timeout, "Failed to get offsets by times in ${if k.is_modern() { wait_ms } else { now.ms - begun }}ms") }
+            }
+            if stop is .Err(e) {
+                let _ = k.offsets.drop_search(id)
+                fail e.clone()
+            }
+            .None
+        }
+        .Lag { tp } => {
+            let lag = k.positions.lag(tp, k.options.isolation)?
+            if lag is .None && k.positions.end(tp, k.options.isolation)? is .None && k.positions.ask_end(tp) { let _ = k.offsets.search([(tp.clone(), LATEST)], true) }
+            .Some(.Lag { records: lag })
+        }
+        .Topics { name, wait_ms } => k.topics_of(mut c, i, name, wait_ms, is_late, now)?
+        .Group => {
+            let _ = k.group_id()?
+            .Some(.Group { metadata: if k.is_modern() { k.modern_metadata() } else { k.classic.metadata.clone() } })
+        }
+        .Rejoin { reason } => {
+            if !k.is_modern() {
+                if k.group.id.is_none() { fail problem(.IllegalState, "Tried to force a rebalance but consumer does not have a group.") }
+                k.request_rejoin(if reason == "" { "rebalance enforced by user" } else { reason.clone() })
+            }
+            .Some(.Done)
+        }
+        .State => .Some(.State { state: State { assignment: k.positions.assigned(), subscription: k.positions.subscription(), paused: k.positions.paused() } })
+        .PutBack { parts } => {
+            k.fetcher.put_back(mut k.positions, parts.clone(), k.options.isolation)?
+            .Some(.Done)
+        }
+        .Close { wait_ms, how } => k.close(mut c, i, wait_ms, how, is_late, now)?
+        .InstanceId { .. } => {
+            let id = k.meters.instance_id()
+            if id.is_some() || is_late { .Some(.InstanceId { id }) } else { .None }
+        }
+        .Wakeup | .Returned { .. } | .Given { .. } | .Metrics | .RegisterMetric { .. } | .RecordMetric { .. } | .UnregisterMetric { .. } | .Release => .Some(.Done)
+    }
+}
+
+/// The last callbacks of a call whose work is done.
+pub fn Core.finish(mut k: Core, i: u64) -> Option<Answer> fails { kafka.Error } {
+    if k.tell_commits(i)? is .Some(call) { return .Some(call.clone()) }
+    .Some(.Done)
+}
+
+priv fn commit_late(wait_ms: i64, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)]) -> kafka.Error {
+    problem(.Timeout, "Timeout of ${wait_ms}ms expired before successfully committing offsets ${show_offsets(offsets)}")
+}
+
+priv fn check_offsets(offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)]) fails { kafka.Error } {
+    for (_, at) in offsets { if at.offset < 0 { fail problem(.IllegalArgument, "Invalid negative offset") } }
+}
+
+/// How Java's `Future.get` runs out of time.
+priv fn result_late() -> kafka.Error { kafka.Error { kind: .Timeout, message: "java.util.concurrent.TimeoutException", cause: "java.util.concurrent.TimeoutException" } }
+
+pub fn Core.check_assignors(k: Core) fails { kafka.Error } {
+    if !k.is_modern() && k.protocol.is_none() {
+        fail problem(.IllegalState, "Must configure at least one partition assigner class name to partition.assignment.strategy configuration property")
+    }
+}
+
+/// Gives up the subscription, and the membership with it.
+pub fn Core.unsubscribe(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: Now) -> Option<Answer> fails { kafka.Error } {
+    if k.is_modern() { return k.modern_unsubscribe(mut c, i, now.ms)? }
+    if k.jobs[i].stage == 0 {
+        k.jobs[i].stage = 1
+        k.fetcher.retain([])
+        if k.group.id.is_some() { if k.farewell() is .Some(what) { return k.call(i, .Rebalance, what) } }
+    }
+    if std.mem.replace(mut k.jobs[i].returned, .None) is .Some(ended) {
+        if ended is .Some(e) && e.kind == .Wakeup { fail e.clone() }
+        k.positions.assign_from_group([])
+        if ended is .Some(e) { fail callback_failed(e) }
+    }
+    if k.group.id.is_some() { k.leave(mut c, .Default, "the consumer unsubscribed from all topics", now.ms) }
+    k.positions.unsubscribe()
+    .Some(.Done)
+}
+
+/// Gives every partition a position, as far as that is known. Whether all have one that may be read from.
+pub fn Core.find_positions(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: Now) -> bool fails { kafka.Error } {
+    k.offsets.check(mut k.positions, mut c, mut k.post, k.options, now.ms)?
+    if k.positions.has_all() { return true }
+    if !k.start_from_committed(mut c, now.ms)? { return false }
+    k.offsets.reset(mut k.positions, mut c, mut k.post, k.options, now.ms, now.wall)?
+    false
+}
+
+pub fn Core.poll(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, is_late: bool, now: Now) -> Option<Answer> fails { kafka.Error } {
+    if k.positions.by is .Nothing { fail problem(.IllegalState, "Consumer is not subscribed to any topics or assigned any partitions") }
+    if k.jobs[i].returned.is_none() && k.jobs[i].given.is_none() {
+        k.throw_wakeup()?
+        metadata_problem(mut c)?
+        if std.mem.replace(mut k.pattern_error, .None) is .Some(e) { fail e }
+    }
+    if k.jobs[i].told != .Rebalance { if k.tell_commits(i)? is .Some(call) { return .Some(call.clone()) } }
+    let turn: Turn = if k.group.id.is_none() { .Go } else if k.is_modern() { k.modern_turn(mut c, i, now.ms)? } else { k.classic_turn(mut c, i, now.ms)? }
+    k.jobs[i].told = .Nothing
+    match turn {
+        .Call { what } => return k.call(i, .Rebalance, what)
+        .Ask { what } => return .Some(.Assign { what })
+        .Wait => if !is_late { return .None }
+        .Rest => {}
+        .Go => {
+            if !k.is_modern() { k.auto_commit(mut c, now.ms) }
+            let _ = k.find_positions(mut c, now)?
+        }
+    }
+    let got = k.fetcher.collect(mut k.positions, mut c, k.options, now.ms)?
+    let _ = k.fetcher.ask(mut k.positions, mut c, mut k.post, k.options, now.ms) catch { e => if got.is_empty() { fail e } else { false } }
+    k.meters.follow(k.positions, now.ms)
+    if !got.is_empty() || is_late { return .Some(.Records { got: move got }) }
+    .None
+}

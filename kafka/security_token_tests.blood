@@ -1,0 +1,95 @@
+namespace kafka.security
+
+priv fn token_text(t: Token) -> str {
+    let scope = t.scope.clone()
+    scope.sort()
+    "${t.principal} [${std.text.join(scope, ", ")}] ${t.expires_ms} ${if t.starts_ms is .Some(ms) { "$ms" } else { "null" }}"
+}
+
+/// How `java/SecurityTokens.java` writes a map: sorted by name.
+priv fn pairs_text(pairs: Vec<(str, str)>) -> str {
+    let all: Vec<str> = [("$n=$v") for (n, v) in pairs]
+    all.sort()
+    "{${std.text.join(all, ", ")}}"
+}
+
+/// The pairs of name and value in `row` from `at` on.
+priv fn pairs_of(row: Vec<str>, at: u64, count: u64) -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for i in 0..count { all.insert(row[at + 2 * i].clone(), row[at + 2 * i + 1].clone()) }
+    all
+}
+
+/// A token with these claims, and a signature that nobody checks.
+priv fn sample_token(claims: str) -> str { "${url_text("{\"alg\":\"RS256\"}")}.${url_text(claims)}.c2ln" }
+
+const SAMPLE_CLAIMS: str = "{\"sub\":\"me\",\"exp\":5}"
+
+test "a token is checked as Java's client checks it" {
+    provide { std.sys.SystemFs } {
+        let all = rows("security_tokens.txt", "read")?
+        assert all.len() == 55
+        let checked: u64 = 0
+        for row in all {
+            let expected = "${row[2]} ${row[3]}"
+            let good = sample_token(SAMPLE_CLAIMS)
+            let token = if checked < 34 { sample_token(row[1]) } else {
+                row[1].replace("GOOD", good[..good.len() - 5]).replace("CLAIMS", url_text(SAMPLE_CLAIMS))
+            }
+            checked += 1
+            // A ClassCastException in Java.
+            if expected.starts_with("ClassCastException") {
+                expected = if row[1].contains("\"exp\":\"5\"") { "JwtValidatorException exp value must be a number" } else { "JwtValidatorException sub value must be a text" }
+            }
+            let got = match try { read_token(token, "scope", "sub")? } { .Ok(t) => "ok ${token_text(t)}", .Err(e) => failure(e) }
+            assert "${row[1]}: $got" == "${row[1]}: $expected"
+        }
+        let renamed = rows("security_tokens.txt", "renamed")?
+        assert token_text(read_token(sample_token(renamed[0][1]), " roles ", "client")?) == renamed[0][2]
+    }
+}
+
+test "a double is written as Java writes it" {
+    provide { std.sys.SystemFs } {
+        let all = rows("security_tokens.txt", "double")?
+        assert all.len() == 20
+        for row in all { assert java_double(std.num.parse_f64(row[2])?) == row[2] }
+    }
+}
+
+/// A token as `java/SecurityTokens.java` prints it: header and claims decoded, the signature in hex.
+priv fn parts_text(token: str) -> str fails { std.Malformed } {
+    let parts = token.split(".")
+    let header = std.text.from_utf8(std.enc.base64_decode_vec_with(parts[0], .UrlNoPad, .Strict)?)?
+    let claims = std.text.from_utf8(std.enc.base64_decode_vec_with(parts[1], .UrlNoPad, .Strict)?)?
+    "$header.$claims.${std.enc.hex_str(std.enc.base64_decode_vec_with(parts[2], .UrlNoPad, .Strict)?)}"
+}
+
+/// The claims sorted: their order differs with every run of Java.
+priv fn sorted_claims(token: str) -> str {
+    let claims = token.replace("}.", "\n}.").replace(",\"", "\n\"").split("\n")
+    claims.sort()
+    std.text.join(claims, "")
+}
+
+test "the token without a signature is Java's" {
+    provide { std.sys.SystemFs } {
+        let all = rows("security_tokens.txt", "unsecured")?
+        assert all.len() == 53
+        for row in all {
+            let count = std.num.parse_u64(row[1])?
+            let options = pairs_of(row, 2, count)
+            let end = 2 + 2 * count
+            let got = match try { unsecured_token(options, 1700000000123)? } {
+                .Err(e) => failure(e),
+                .Ok(.None) => "none",
+                .Ok(.Some(t)) => match try { extensions_of(options, "unsecuredLoginExtension_")? } {
+                    .Err(e) => failure(e),
+                    .Ok(extensions) => "ok ${sorted_claims(parts_text(t.value)?)} ${token_text(t)} ${pairs_text(extensions)}",
+                },
+            }
+            let expected = if row[end] == "ok" { "ok ${sorted_claims(row[end + 1])} ${row[end + 2]} ${row[end + 3]}" } else { std.text.join(row[end..].to_vec(), " ") }
+            assert "${std.text.join(row[2..end].to_vec(), " ")}: $got" == "${std.text.join(row[2..end].to_vec(), " ")}: $expected"
+        }
+    }
+}

@@ -1,0 +1,412 @@
+/// Transactions: which step a producer is in, which requests it still has to make, and which
+/// errors end the transaction or the producer.
+namespace kafka.producer
+
+@derive(Copy, Eq)
+pub enum Phase { Uninitialized, Initializing, Ready, InTransaction, Prepared, Committing, Aborting, AbortableError, FatalError }
+
+fn Phase.name(p: Phase) -> str {
+    match p {
+        .Uninitialized => "UNINITIALIZED", .Initializing => "INITIALIZING", .Ready => "READY", .InTransaction => "IN_TRANSACTION"
+        .Prepared => "PREPARED_TRANSACTION", .Committing => "COMMITTING_TRANSACTION", .Aborting => "ABORTING_TRANSACTION"
+        .AbortableError => "ABORTABLE_ERROR", .FatalError => "FATAL_ERROR"
+    }
+}
+
+fn can_follow(now: Phase, next: Phase) -> bool {
+    match next {
+        .Uninitialized => now == .Ready || now == .AbortableError
+        .Initializing => now == .Uninitialized || now == .Committing || now == .Aborting
+        .Ready => now == .Initializing || now == .Committing || now == .Aborting
+        .InTransaction => now == .Ready
+        .Prepared => now == .InTransaction || now == .Initializing
+        .Committing => now == .InTransaction || now == .Prepared
+        .Aborting => now == .InTransaction || now == .Prepared || now == .AbortableError
+        .AbortableError => now == .InTransaction || now == .Committing || now == .AbortableError || now == .Initializing
+        .FatalError => true
+    }
+}
+
+const FOR_GROUP: i8 = 0
+const FOR_TRANSACTION: i8 = 1
+
+pub enum Ask {
+    Find { kind: i8, key: str }
+    Init { identity: Identity, is_bump: bool }
+    AddPartitions { identity: Identity, partitions: Vec<kafka.cluster.TopicPartition> }
+    AddOffsets { identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata }
+    CommitOffsets { identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata }
+    End { identity: Identity, commit: bool, is_v2: bool }
+}
+
+/// A request that waits for its turn. `ticket` names the caller who waits for the end.
+pub struct Pending { pub ask: Ask, pub ticket: Option<u64>, pub is_retry: bool, pub wait_ms: i64, priv order: u64 }
+
+struct Transition { ticket: u64, phase: Phase, operation: str }
+
+pub struct Transactions {
+    pub phase: Phase
+    pub identity: Identity
+    /// The transaction that a two-phase commit left open.
+    pub prepared: Identity
+    pub error: Option<kafka.Error>
+    /// Whether a later epoch must be used because sequence numbers were lost.
+    must_bump: bool
+    pub is_v2: bool
+    features_epoch: i64
+    /// Whether the coordinator lets a producer raise its epoch, so that it can go on after an error.
+    coordinator_bumps: bool
+    coordinator: Option<kafka.cluster.Node>
+    group_coordinator: Option<kafka.cluster.Node>
+    has_started: bool
+    new_partitions: Vec<kafka.cluster.TopicPartition>
+    asked_partitions: Vec<kafka.cluster.TopicPartition>
+    partitions: Vec<kafka.cluster.TopicPartition>
+    pending: Vec<Pending>
+    order: u64
+    tickets: u64
+    results: std.Map<u64, Option<kafka.Error>>
+    /// How many calls have ended so far.
+    pub settled: u64
+    transition: Option<Transition>
+}
+
+fn Transactions.new() -> Transactions {
+    Transactions {
+        phase: .Uninitialized, identity: Identity {}, prepared: Identity {}, error: .None, must_bump: false, is_v2: false, features_epoch: -1, coordinator_bumps: false
+        coordinator: .None, group_coordinator: .None, has_started: false, new_partitions: [], asked_partitions: [], partitions: [], pending: [], order: 0
+        tickets: 0, results: std.Map.new(), settled: 0, transition: .None
+    }
+}
+
+fn Transactions.enqueue(mut t: Transactions, move ask: Ask, ticket: Option<u64>) {
+    t.pending.push(Pending { ask, ticket, is_retry: false, wait_ms: 0, order: t.order })
+    t.order += 1
+}
+
+fn Transactions.ticket(mut t: Transactions) -> u64 {
+    t.tickets += 1
+    t.tickets
+}
+
+/// The first result stays.
+fn Transactions.settle(mut t: Transactions, ticket: Option<u64>, error: Option<kafka.Error>) {
+    if ticket is .Some(one) && !t.results.contains(one) {
+        let _ = t.results.insert(one, error.clone())
+        t.settled += 1
+    }
+}
+
+/// How a call that was given this ticket ended: `None` while it has not.
+pub fn Producer.txn_result<W: std.Storable>(mut p: Producer<W>, ticket: u64) -> Option<Option<kafka.Error>> {
+    let .Some(result) = p.txn.results.lookup(ticket) else { return .None }
+    let _ = p.txn.results.remove(ticket)
+    if p.txn.transition is .Some(t) && t.ticket == ticket { p.txn.transition = .None }
+    .Some(result)
+}
+
+fn Pending.rank(p: Pending) -> u64 {
+    match p.ask {
+        .Find { .. } => 0
+        .Init { is_bump, .. } => if is_bump { 4 } else { 1 }
+        .AddPartitions { .. } | .AddOffsets { .. } | .CommitOffsets { .. } => 2
+        .End { .. } => 3
+    }
+}
+
+pub fn Producer.is_completing<W: std.Storable>(p: Producer<W>) -> bool { p.txn.phase == .Committing || p.txn.phase == .Aborting }
+
+pub fn Producer.has_open_transaction<W: std.Storable>(p: Producer<W>) -> bool {
+    p.options.transactional_id.is_some() && (p.txn.phase == .InTransaction || p.is_completing() || p.txn.phase == .AbortableError)
+}
+
+pub fn Producer.has_pending_requests<W: std.Storable>(p: Producer<W>) -> bool { p.txn.pending.len() > 0 }
+
+fn Producer.has_error<W: std.Storable>(p: Producer<W>) -> bool { p.txn.phase == .AbortableError || p.txn.phase == .FatalError }
+
+fn Producer.may_write_to<W: std.Storable>(p: Producer<W>, tp: kafka.cluster.TopicPartition) -> bool {
+    p.options.transactional_id.is_none() || p.txn.partitions.contains(tp)
+}
+
+/// Whether the producer itself has to raise the epoch after an error.
+fn Producer.bumps_itself<W: std.Storable>(p: Producer<W>) -> bool { p.txn.coordinator_bumps && !p.txn.is_v2 }
+
+fn Producer.can_abort<W: std.Storable>(p: Producer<W>) -> bool { p.txn.coordinator_bumps || p.txn.is_v2 }
+
+fn failure(kind: kafka.Kind, message: str) -> kafka.Error { kafka.Error { kind, message: message.clone() } }
+
+fn Producer.bad_move<W: std.Storable>(p: Producer<W>, next: Phase) -> kafka.Error {
+    let who = if p.options.transactional_id is .Some(id) { "TransactionalId $id: " } else { "" }
+    failure(.IllegalState, "${who}Invalid transition attempted from state ${p.txn.phase.name()} to state ${next.name()}")
+}
+
+/// A step that the producer takes by itself. A wrong one means that its state cannot be trusted any more.
+fn Producer.move_to<W: std.Storable>(mut p: Producer<W>, next: Phase) {
+    if can_follow(p.txn.phase, next) {
+        p.txn.phase = next
+        p.txn.error = .None
+    } else {
+        p.txn.error = .Some(p.bad_move(next))
+        p.txn.phase = .FatalError
+    }
+}
+
+/// A step that a caller asks for.
+fn Producer.ask_to_move<W: std.Storable>(mut p: Producer<W>, next: Phase) fails { kafka.Error } {
+    if !can_follow(p.txn.phase, next) { fail p.bad_move(next) }
+    p.move_to(next)
+}
+
+fn Producer.set_abortable<W: std.Storable>(mut p: Producer<W>, error: kafka.Error) {
+    if p.txn.phase == .Aborting { return }
+    p.move_to(.AbortableError)
+    if p.txn.phase == .AbortableError { p.txn.error = .Some(error.clone()) }
+}
+
+fn Producer.set_fatal<W: std.Storable>(mut p: Producer<W>, error: kafka.Error) {
+    p.txn.phase = .FatalError
+    p.txn.error = .Some(error.clone())
+    if p.txn.transition is .Some(t) { p.txn.settle(.Some(t.ticket), .Some(error.clone())) }
+}
+
+/// Decides what an error of a batch or of a call means for the transaction.
+pub fn Producer.note_error<W: std.Storable>(mut p: Producer<W>, error: kafka.Error) {
+    if !p.options.idempotence { return }
+    let kind = error.kind
+    if kind == .ClusterAuthorization || kind == .TransactionalIdAuthorization || kind == .ProducerFenced || kind == .UnsupportedVersion || kind == .InvalidPidMapping {
+        return p.set_fatal(error)
+    }
+    if p.options.transactional_id.is_none() { return }
+    let shown = error.clone()
+    if kind.is_retriable() || kind == .InvalidTxnState {
+        shown = kafka.Error { kind: .TransactionAbortable, message: "Transaction Request was aborted after exhausting retries.", cause: "$error" }
+    }
+    if p.bumps_itself() && !p.is_completing() { p.txn.must_bump = true }
+    p.set_abortable(shown)
+}
+
+fn Producer.check_usable<W: std.Storable>(p: Producer<W>) fails { kafka.Error } {
+    if !p.has_error() { return }
+    let cause = p.txn.error ?? failure(.Kafka, "")
+    let who = "Producer with transactionalId '${p.options.transactional_id ?? "null"}' and ${p.txn.identity}"
+    match cause.kind {
+        .ProducerFenced => fail failure(.ProducerFenced, "$who has been fenced by another producer with the same transactionalId")
+        .InvalidProducerEpoch => fail failure(.InvalidProducerEpoch, "$who attempted to produce with an old epoch")
+        .IllegalState => fail kafka.Error { kind: .IllegalState, message: "$who cannot execute transactional method because of previous invalid state transition attempt", cause: "$cause" }
+        _ => fail kafka.Error { kind: .Kafka, message: "Cannot execute transactional method because we are in an error state", cause: "$cause" }
+    }
+}
+
+fn Producer.check_transactional<W: std.Storable>(p: Producer<W>) fails { kafka.Error } {
+    if !p.options.idempotence {
+        fail failure(.IllegalState, "Cannot use transactional methods without enabling transactions by setting the transactional.id configuration property")
+    }
+    if p.is_closed { fail failure(.IllegalState, "Cannot perform operation after producer has been closed") }
+    if p.options.transactional_id.is_none() { fail failure(.IllegalState, "Transactional method invoked on a non-transactional producer.") }
+}
+
+/// A call that ran out of time has to be made again before any other.
+fn Producer.check_no_transition<W: std.Storable>(p: Producer<W>, operation: str) fails { kafka.Error } {
+    if p.txn.transition is .Some(t) {
+        fail failure(.IllegalState, "Cannot attempt operation `$operation` because the previous call to `${t.operation}` timed out and must be retried")
+    }
+}
+
+fn Producer.open_transition<W: std.Storable>(mut p: Producer<W>, phase: Phase, operation: str) -> Option<u64> fails { kafka.Error } {
+    p.check_transactional()?
+    if p.txn.transition is .Some(t) {
+        if t.phase != phase { p.check_no_transition(operation)? }
+        return .Some(t.ticket)
+    }
+    .None
+}
+
+fn Producer.keep_transition<W: std.Storable>(mut p: Producer<W>, ticket: u64, phase: Phase, operation: str) -> u64 {
+    p.txn.transition = .Some(Transition { ticket, phase, operation: operation.clone() })
+    ticket
+}
+
+/// The calls of a transactional producer. Those with a ticket end when `txn_result` has an answer.
+pub fn Producer.init_transactions<W: std.Storable>(mut p: Producer<W>) -> u64 fails { kafka.Error } {
+    if p.open_transition(.Initializing, "initTransactions")? is .Some(ticket) { return ticket }
+    p.check_usable()?
+    p.ask_to_move(.Initializing)?
+    let ticket = p.txn.ticket()
+    p.txn.enqueue(.Init { identity: Identity {}, is_bump: false }, .Some(ticket))
+    p.keep_transition(ticket, .Initializing, "initTransactions")
+}
+
+pub fn Producer.begin<W: std.Storable>(mut p: Producer<W>) fails { kafka.Error } {
+    p.check_transactional()?
+    p.check_no_transition("beginTransaction")?
+    p.check_usable()?
+    p.ask_to_move(.InTransaction)?
+}
+
+pub fn Producer.commit<W: std.Storable>(mut p: Producer<W>) -> u64 fails { kafka.Error } {
+    if p.open_transition(.Committing, "commitTransaction")? is .Some(ticket) { return ticket }
+    p.check_usable()?
+    p.ask_to_move(.Committing)?
+    let ticket = p.complete(true)
+    p.keep_transition(ticket, .Committing, "commitTransaction")
+}
+
+pub fn Producer.abort_transaction<W: std.Storable>(mut p: Producer<W>) -> u64 fails { kafka.Error } {
+    if p.open_transition(.Aborting, "abortTransaction")? is .Some(ticket) { return ticket }
+    if p.txn.phase != .AbortableError { p.check_usable()? }
+    p.ask_to_move(.Aborting)?
+    p.txn.new_partitions = []
+    let ticket = p.complete(false)
+    p.keep_transition(ticket, .Aborting, "abortTransaction")
+}
+
+fn Producer.complete<W: std.Storable>(mut p: Producer<W>, commit: bool) -> u64 {
+    if p.txn.new_partitions.len() > 0 { p.ask_partitions() }
+    let end = Ask.End { identity: p.txn.identity, commit, is_v2: p.txn.is_v2 }
+    p.see_features(false)
+    let ticket = p.txn.ticket()
+    if !p.txn.must_bump {
+        p.txn.enqueue(move end, .Some(ticket))
+        return ticket
+    }
+    p.txn.enqueue(move end, .None)
+    p.txn.enqueue(.Init { identity: p.txn.identity, is_bump: true }, .Some(ticket))
+    ticket
+}
+
+pub fn Producer.send_offsets<W: std.Storable>(mut p: Producer<W>, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) -> u64 fails { kafka.Error } {
+    p.check_transactional()?
+    p.check_no_transition("sendOffsetsToTransaction")?
+    p.check_usable()?
+    if p.txn.phase != .InTransaction {
+        fail failure(.IllegalState, "Cannot send offsets if a transaction is not in progress (currentState= ${p.txn.phase.name()})")
+    }
+    let ticket = p.txn.ticket()
+    if p.txn.is_v2 {
+        p.txn.enqueue(.CommitOffsets { identity: p.txn.identity, offsets: offsets.clone(), group: group.clone() }, .Some(ticket))
+        p.txn.has_started = true
+    } else { p.txn.enqueue(.AddOffsets { identity: p.txn.identity, offsets: offsets.clone(), group: group.clone() }, .Some(ticket)) }
+    ticket
+}
+
+/// Makes a partition part of the transaction.
+pub fn Producer.join<W: std.Storable>(mut p: Producer<W>, tp: kafka.cluster.TopicPartition) fails { kafka.Error } {
+    if !p.options.idempotence { return }
+    p.check_usable()?
+    p.check_no_transition("send")?
+    if p.options.transactional_id.is_none() { return }
+    let name = "${tp.topic}-${tp.partition}"
+    if p.txn.identity.id < 0 { fail failure(.IllegalState, "Cannot add partition $name to transaction before completing a call to initTransactions") }
+    if p.txn.phase != .InTransaction { fail failure(.IllegalState, "Cannot add partition $name to transaction while in state  ${p.txn.phase.name()}") }
+    if p.txn.is_v2 {
+        if !p.txn.partitions.contains(tp) { p.txn.partitions.push(tp.clone()) }
+        p.txn.has_started = true
+    } else if !p.txn.partitions.contains(tp) && !p.txn.new_partitions.contains(tp) && !p.txn.asked_partitions.contains(tp) {
+        p.txn.new_partitions.push(tp.clone())
+    }
+}
+
+/// What the brokers say about the version of transactions they use.
+pub struct Features { pub epoch: i64, pub transaction_version: i16 }
+
+pub fn Producer.see_features<W: std.Storable>(mut p: Producer<W>, is_start: bool) {
+    if p.features.epoch <= p.txn.features_epoch { return }
+    let was_v2 = p.txn.is_v2
+    p.txn.features_epoch = p.features.epoch
+    p.txn.is_v2 = p.features.transaction_version >= 2
+    if !is_start && !was_v2 && p.txn.is_v2 { p.txn.must_bump = true }
+}
+
+fn Producer.ask_partitions<W: std.Storable>(mut p: Producer<W>) {
+    for tp in std.mem.replace(mut p.txn.new_partitions, []) { p.txn.asked_partitions.push(tp.clone()) }
+    p.txn.enqueue(.AddPartitions { identity: p.txn.identity, partitions: p.txn.asked_partitions.clone() }, .None)
+}
+
+/// The next request to make, unless it has to wait for records to end first.
+pub fn Producer.next_request<W: std.Storable>(mut p: Producer<W>) -> Option<Pending> {
+    if p.txn.new_partitions.len() > 0 { p.ask_partitions() }
+    let .Some(first) = p.txn.first() else { return .None }
+    let is_end = p.txn.pending[first].ask is .End { .. }
+    if is_end && p.has_incomplete() { return .None }
+    let next = p.txn.pending.remove(first) catch { _ => return .None }
+    if p.has_error() && !(p.txn.phase == .AbortableError && next.ask is .Find { .. }) {
+        p.txn.settle(next.ticket, p.txn.error)
+        return .None
+    }
+    if is_end && !p.txn.has_started {
+        // The transaction is empty, so no broker knows it.
+        p.txn.settle(next.ticket, .None)
+        if p.txn.phase != .FatalError { p.clear_transaction() }
+        let .Some(after) = p.txn.first() else { return .None }
+        return try { .Some(p.txn.pending.remove(after)?) } catch { _ => .None }
+    }
+    .Some(next)
+}
+
+fn Transactions.first(t: Transactions) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..t.pending.len() {
+        if best is .Some(b) && (t.pending[b].rank(), t.pending[b].order) <= (t.pending[i].rank(), t.pending[i].order) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+fn Producer.clear_transaction<W: std.Storable>(mut p: Producer<W>) {
+    p.move_to(if p.txn.must_bump { .Initializing } else { .Ready })
+    p.txn.must_bump = false
+    p.txn.has_started = false
+    p.txn.new_partitions = []
+    p.txn.asked_partitions = []
+    p.txn.partitions = []
+    p.txn.prepared = Identity {}
+}
+
+pub fn Producer.repeat<W: std.Storable>(mut p: Producer<W>, move request: Pending) {
+    request.is_retry = true
+    request.order = p.txn.order
+    p.txn.order += 1
+    p.txn.pending.push(move request)
+}
+
+/// Asks which broker is responsible for a transaction or a group.
+pub fn Producer.find_coordinator<W: std.Storable>(mut p: Producer<W>, kind: i8, key: str) {
+    if kind == FOR_GROUP { p.txn.group_coordinator = .None } else { p.txn.coordinator = .None }
+    p.txn.enqueue(.Find { kind, key: key.clone() }, .None)
+}
+
+/// Which coordinator a request goes to; `None` for any broker.
+pub fn Producer.coordinator_of<W: std.Storable>(p: Producer<W>, request: Pending) -> Option<(i8, str)> {
+    match request.ask {
+        .Find { .. } => .None
+        .Init { .. } => if p.options.transactional_id is .Some(id) { .Some((FOR_TRANSACTION, id.clone())) } else { .None }
+        .CommitOffsets { group, .. } => .Some((FOR_GROUP, group.group_id.clone()))
+        _ => .Some((FOR_TRANSACTION, p.options.transactional_id.clone() ?? ""))
+    }
+}
+
+pub fn Producer.coordinator<W: std.Storable>(p: Producer<W>, kind: i8) -> Option<kafka.cluster.Node> {
+    if kind == FOR_GROUP { p.txn.group_coordinator.clone() } else { p.txn.coordinator.clone() }
+}
+
+/// Fails every request that waits, for example because the producer is closed by force.
+pub fn Producer.fail_requests<W: std.Storable>(mut p: Producer<W>, error: kafka.Error, is_fatal: bool) {
+    for request in std.mem.replace(mut p.txn.pending, []) { p.txn.settle(request.ticket, .Some(error.clone())) }
+    if is_fatal { p.set_fatal(error) } else { p.set_abortable(error) }
+}
+
+fn Producer.fatal<W: std.Storable>(mut p: Producer<W>, request: Pending, error: kafka.Error) {
+    p.txn.settle(request.ticket, .Some(error.clone()))
+    p.set_fatal(error)
+}
+
+fn Producer.abortable<W: std.Storable>(mut p: Producer<W>, request: Pending, error: kafka.Error) {
+    p.txn.settle(request.ticket, .Some(error.clone()))
+    p.set_abortable(error)
+}
+
+fn Producer.abortable_if_possible<W: std.Storable>(mut p: Producer<W>, request: Pending, error: kafka.Error) {
+    if !p.can_abort() { return p.fatal(request, error) }
+    if p.bumps_itself() { p.txn.must_bump = true }
+    p.abortable(request, error)
+}

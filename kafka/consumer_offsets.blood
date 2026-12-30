@@ -1,0 +1,317 @@
+/// Finding offsets: where to start, what lies at a time, and whether a position still exists in the
+/// leader's log. The rules are derived from Apache Kafka 4.4.0 (Apache License 2.0), `OffsetFetcherUtils`.
+namespace kafka.consumer
+
+pub const LATEST: i64 = -1
+pub const EARLIEST: i64 = -2
+
+/// The offsets a user asked for, while they are looked up.
+pub struct Search {
+    pub id: u64
+    pub left: Vec<(kafka.cluster.TopicPartition, i64)>
+    pub found: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> = []
+    pub error: Option<kafka.Error> = .None
+    /// Asks once and does not try again: only to learn how far behind the consumer is.
+    pub is_glance: bool = false
+    priv open: u64 = 0
+    /// The version of the metadata that was not good enough.
+    priv seen: Option<u64> = .None
+}
+
+pub struct Offsets {
+    pub searches: Vec<Search> = []
+    /// Failures that the next call of the user gets.
+    priv reset_error: Option<kafka.Error> = .None
+    priv check_error: Option<kafka.Error> = .None
+    priv next_id: u64 = 1
+}
+
+priv fn leader_epoch_ok(c: kafka.cluster.Cluster<Tag>, node: i32) -> Option<bool> {
+    let .Some(versions) = c.versions(node) else { return .None }
+    let api = kafka.messages.OffsetForLeaderEpochRequest.API
+    let newest = try { versions.newest_within(api, "OFFSET_FOR_LEADER_EPOCH", 3, api.max)? }
+    .Some(newest is .Ok(_))
+}
+
+/// Looks whether the leader of a partition changed since its position was set.
+pub fn check_leader(mut s: Positions, c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition) {
+    let leader = c.metadata.leader(tp)
+    let can_check = if leader.node is .Some(node) { leader_epoch_ok(c, node.id) ?? true } else { true }
+    let _ = s.saw_leader(tp, leader, can_check)
+}
+
+/// Asks the leaders whether the positions still are in their logs, where that is in doubt.
+pub fn Offsets.check(mut f: Offsets, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, mut post: Post, o: Options, now: i64) fails { kafka.Error } {
+    if std.mem.replace(mut f.check_error, .None) is .Some(e) { fail e }
+    for tp in s.assigned() { check_leader(mut s, c, tp) }
+    let by_node: std.OrderedMap<i32, Vec<(kafka.cluster.TopicPartition, Position)>> = std.OrderedMap.new<i32, Vec<(kafka.cluster.TopicPartition, Position)>>()
+    for (tp, position) in s.to_validate(now) {
+        let .Some(node) = position.leader.node else { continue }
+        let group = by_node.get_cloned(node.id) ?? []
+        group.push((tp.clone(), position.clone()))
+        by_node.insert(node.id, group)
+    }
+    for (id, group) in by_node.entries() {
+        let .Some(node) = group[0].1.leader.node else { continue }
+        let .Some(can_check) = leader_epoch_ok(c, id) else {
+            let _ = c.ready(node, now)
+            continue
+        }
+        let partitions = group.map({ g => g.0.clone() })
+        if !can_check {
+            for tp in partitions { s.skip_check(tp) }
+            continue
+        }
+        s.retry_at(partitions, now + o.request_timeout_ms)
+        let topics: Vec<kafka.messages.OffsetForLeaderEpochRequest.OffsetForLeaderTopic> = []
+        for (tp, position) in group {
+            let i = topics.find_index({ t => t.topic == tp.topic }) ?? topics.len()
+            if i == topics.len() { topics.push(kafka.messages.OffsetForLeaderEpochRequest.OffsetForLeaderTopic { topic: tp.topic.clone() }) }
+            topics[i].partitions.push(kafka.messages.OffsetForLeaderEpochRequest.OffsetForLeaderPartition {
+                partition: tp.partition, current_leader_epoch: position.leader.epoch ?? -1, leader_epoch: position.epoch ?? -1
+            })
+        }
+        post.push(Outgoing {
+            node: node.clone(), what: .Epochs { body: kafka.messages.OffsetForLeaderEpochRequest { replica_id: -1, topics } }
+            tag: .Check { asked: group.clone() }, since: now, timeout_ms: o.request_timeout_ms
+        })
+    }
+}
+
+pub fn Offsets.checked(mut f: Offsets, asked: [(kafka.cluster.TopicPartition, Position)], move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, o: Options, now: i64) {
+    let again = asked.to_vec().map({ a => a.0.clone() })
+    let answer = read<kafka.messages.OffsetForLeaderEpochResponse>(move outcome) catch { e => {
+        s.retry_at(again, now + o.retry_backoff_ms)
+        c.metadata.want(false)
+        if !e.kind.is_retriable() && f.check_error.is_none() { f.check_error = .Some(e.clone()) }
+        return
+    } }
+    let denied: Vec<str> = []
+    let ends: Vec<(kafka.cluster.TopicPartition, i32, i64)> = []
+    for t in answer.topics {
+        for p in t.partitions {
+            let tp = kafka.cluster.TopicPartition { topic: t.topic.clone(), partition: p.partition }
+            match p.error_code {
+                0 => {
+                    ends.push((tp.clone(), p.leader_epoch, p.end_offset))
+                    again.retain({ a => a != tp })
+                }
+                TOPIC_DENIED => if !denied.contains(t.topic) { denied.push(t.topic.clone()) }
+                _ => {}
+            }
+        }
+    }
+    if denied.len() > 0 {
+        s.retry_at(asked.to_vec().map({ a => a.0.clone() }), now + o.retry_backoff_ms)
+        c.metadata.want(false)
+        if f.check_error.is_none() { f.check_error = .Some(topics_denied(denied)) }
+        return
+    }
+    if again.len() > 0 {
+        s.retry_at(again, now + o.retry_backoff_ms)
+        c.metadata.want(false)
+    }
+    let diverged: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)> = []
+    let is_cut = false
+    for (tp, epoch, end) in ends {
+        let .Some(i) = asked.to_vec().find_index({ a => a.0 == tp }) else { continue }
+        if s.checked(tp, asked[i].1, epoch, end) is .Some(cut) {
+            is_cut = true
+            if cut.diverged is .Some(at) { diverged.push((tp.clone(), at.clone())) }
+        }
+    }
+    if is_cut && f.check_error.is_none() {
+        f.check_error = .Some(problem(.LogTruncation, "Truncated partitions detected with divergent offsets ${show_offsets(diverged)}"))
+    }
+}
+
+priv const TOPIC_DENIED: i16 = 29
+
+priv fn topics_denied(topics: [str]) -> kafka.Error {
+    let names = ""
+    for t in topics {
+        if names != "" { names.push(", ") }
+        names.push(t)
+    }
+    problem(.TopicAuthorization, "Not authorized to access topics: [$names]")
+}
+
+/// Whether an earlier check found something that the user must know.
+pub fn Offsets.has_error(f: Offsets) -> bool { f.check_error.is_some() || f.reset_error.is_some() }
+
+priv struct Grouped { by_node: Vec<(kafka.cluster.Node, Vec<(kafka.cluster.TopicPartition, i64)>)> = [], left: Vec<(kafka.cluster.TopicPartition, i64)> = [] }
+
+priv fn by_leader(mut c: kafka.cluster.Cluster<Tag>, wanted: [(kafka.cluster.TopicPartition, i64)]) -> Grouped {
+    let out = Grouped {}
+    let at: Map<i32, u64> = Map.new<i32, u64>()
+    for (tp, time) in wanted {
+        let .Some(node) = c.metadata.leader(tp).node else {
+            out.left.push((tp.clone(), time))
+            continue
+        }
+        let i = at.lookup(node.id) ?? out.by_node.len()
+        if i == out.by_node.len() {
+            at.insert(node.id, i)
+            out.by_node.push((node.clone(), []))
+        }
+        out.by_node[i].1.push((tp.clone(), time))
+    }
+    if out.left.len() > 0 { c.metadata.want(true) }
+    out
+}
+
+priv fn list_request(c: kafka.cluster.Cluster<Tag>, wanted: [(kafka.cluster.TopicPartition, i64)], o: Options) -> Request {
+    let topics: Vec<kafka.messages.ListOffsetsRequest.ListOffsetsTopic> = []
+    for (tp, time) in wanted {
+        let i = topics.find_index({ t => t.name == tp.topic }) ?? topics.len()
+        if i == topics.len() { topics.push(kafka.messages.ListOffsetsRequest.ListOffsetsTopic { name: tp.topic.clone() }) }
+        topics[i].partitions.push(kafka.messages.ListOffsetsRequest.ListOffsetsPartition {
+            partition_index: tp.partition, timestamp: time, current_leader_epoch: c.metadata.leader(tp).epoch ?? -1
+        })
+    }
+    .ListOffsets { body: kafka.messages.ListOffsetsRequest {
+        replica_id: -1, isolation_level: if o.isolation == .ReadCommitted { 1 } else { 0 }, topics, timeout_ms: o.request_timeout_ms.to_i32()
+    } }
+}
+
+/// Asks for the offsets of partitions that must start where the policy says. `wall` is the time of day.
+pub fn Offsets.reset(mut f: Offsets, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, mut post: Post, o: Options, now: i64, wall: i64) fails { kafka.Error } {
+    if std.mem.replace(mut f.reset_error, .None) is .Some(e) { fail e }
+    let wanted: Vec<(kafka.cluster.TopicPartition, i64)> = []
+    let how: Vec<(kafka.cluster.TopicPartition, Reset)> = s.to_reset(now)
+    for (tp, reset) in how {
+        match reset {
+            .Earliest => wanted.push((tp.clone(), EARLIEST))
+            .Latest => wanted.push((tp.clone(), LATEST))
+            .ByDuration { ms } => wanted.push((tp.clone(), wall - ms))
+            .None => fail problem(.NoOffsetForPartition, "Undefined offset with no reset policy for partition: $tp")
+        }
+    }
+    if wanted.len() == 0 { return }
+    let grouped = by_leader(mut c, wanted)
+    for (node, group) in grouped.by_node {
+        let partitions = group.map({ g => g.0.clone() })
+        s.retry_at(partitions, now + o.request_timeout_ms)
+        let asked: Vec<(kafka.cluster.TopicPartition, Reset)> = []
+        for (tp, reset) in how { if partitions.contains(tp) { asked.push((tp.clone(), reset)) } }
+        post.push(Outgoing { node: node.clone(), what: list_request(c, group, o), tag: .Reset { asked }, since: now, timeout_ms: o.request_timeout_ms })
+    }
+}
+
+priv struct Listed { found: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> = [], again: Vec<kafka.cluster.TopicPartition> = [] }
+
+priv fn listed(move outcome: Outcome) -> Listed fails { kafka.Error } {
+    let answer = read<kafka.messages.ListOffsetsResponse>(move outcome)?
+    let out = Listed {}
+    let denied: Vec<str> = []
+    for t in answer.topics {
+        for p in t.partitions {
+            let tp = kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
+            match p.error_code {
+                0 => if p.offset != -1 {
+                    out.found.push((tp, OffsetAndTimestamp { offset: p.offset, timestamp: p.timestamp, epoch: if p.leader_epoch == -1 { .None } else { .Some(p.leader_epoch) } }))
+                }
+                // The broker's message format is too old to have times.
+                43 => {}
+                TOPIC_DENIED => if !denied.contains(t.name) { denied.push(t.name.clone()) }
+                _ => out.again.push(tp)
+            }
+        }
+    }
+    if denied.len() > 0 { fail topics_denied(denied) }
+    out
+}
+
+pub fn Offsets.reset_answered(mut f: Offsets, asked: [(kafka.cluster.TopicPartition, Reset)], move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, o: Options, now: i64) {
+    let got = listed(move outcome) catch { e => {
+        s.retry_at(asked.to_vec().map({ a => a.0.clone() }), now + o.retry_backoff_ms)
+        c.metadata.want(false)
+        if !e.kind.is_retriable() && f.reset_error.is_none() { f.reset_error = .Some(e.clone()) }
+        return
+    } }
+    if got.again.len() > 0 {
+        s.retry_at(got.again, now + o.retry_backoff_ms)
+        c.metadata.want(false)
+    }
+    for (tp, offset) in got.found {
+        for (one, reset) in asked {
+            if one != tp { continue }
+            // Without an epoch, so that the position needs no check.
+            let position = Position { offset: offset.offset, leader: c.metadata.leader(tp) }
+            if offset.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) }
+            s.reset_to(tp, position, reset)
+        }
+    }
+}
+
+/// Starts looking up offsets by time, where `EARLIEST` and `LATEST` stand for the ends.
+pub fn Offsets.search(mut f: Offsets, wanted: [(kafka.cluster.TopicPartition, i64)], is_glance: bool) -> u64 {
+    let id = f.next_id
+    f.next_id += 1
+    f.searches.push(Search { id, left: wanted.to_vec(), is_glance })
+    id
+}
+
+pub fn Search.is_over(s: Search) -> bool { s.open == 0 && (s.left.len() == 0 || s.error.is_some() || (s.is_glance && s.seen.is_some())) }
+
+/// The search, when it is over.
+pub fn Offsets.take(mut f: Offsets, id: u64) -> Option<Search> {
+    let .Some(i) = f.searches.find_index({ s => s.id == id }) else { return .None }
+    if !f.searches[i].is_over() { return .None }
+    f.drop_search(id)
+}
+
+pub fn Offsets.drop_search(mut f: Offsets, id: u64) -> Option<Search> {
+    let .Some(i) = f.searches.find_index({ s => s.id == id }) else { return .None }
+    .Some(f.searches.remove(i) catch { _ => return .None })
+}
+
+/// Forgets the glances that are over, and names the partitions they were for.
+pub fn Offsets.end_glances(mut f: Offsets) -> Vec<kafka.cluster.TopicPartition> {
+    let out: Vec<kafka.cluster.TopicPartition> = []
+    for s in f.searches {
+        if !s.is_glance || !s.is_over() { continue }
+        for (tp, _) in s.left { out.push(tp.clone()) }
+        for (tp, _) in s.found { out.push(tp.clone()) }
+    }
+    f.searches.retain({ s => !s.is_glance || !s.is_over() })
+    out
+}
+
+/// The topics that are only needed for the running searches.
+pub fn Offsets.topics(f: Offsets) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in f.searches { for (tp, _) in s.left { if !out.contains(tp.topic) { out.push(tp.topic.clone()) } } }
+    out
+}
+
+/// Sends what the searches need, again when the metadata changed.
+pub fn Offsets.go(mut f: Offsets, mut c: kafka.cluster.Cluster<Tag>, mut post: Post, o: Options, now: i64) {
+    for i in 0..f.searches.len() {
+        if f.searches[i].open > 0 || f.searches[i].is_over() { continue }
+        if f.searches[i].seen is .Some(version) && (version == c.metadata.version || c.metadata.version == c.metadata.restarted_at) { continue }
+        let grouped = by_leader(mut c, f.searches[i].left)
+        f.searches[i].seen = .Some(c.metadata.version)
+        f.searches[i].open = grouped.by_node.len()
+        for (node, group) in grouped.by_node {
+            post.push(Outgoing { node: node.clone(), what: list_request(c, group, o), tag: .Search { id: f.searches[i].id, asked: group.map({ g => g.0.clone() }) }, since: now, timeout_ms: o.request_timeout_ms })
+        }
+    }
+}
+
+pub fn Offsets.found(mut f: Offsets, id: u64, asked: [kafka.cluster.TopicPartition], move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, o: Options) {
+    let .Some(i) = f.searches.find_index({ one => one.id == id }) else { return }
+    f.searches[i].open -= 1
+    let got = listed(move outcome) catch { e => {
+        // The new protocol's client gives up here also when trying again could help.
+        if !e.kind.is_retriable() || o.group_protocol == .Consumer { f.searches[i].error = .Some(e.clone()) }
+        c.metadata.want(false)
+        return
+    } }
+    for (tp, offset) in got.found {
+        f.searches[i].found.push((tp.clone(), offset.clone()))
+        s.saw_ends(tp, if o.isolation == .ReadCommitted { Ends { last_stable: .Some(offset.offset) } } else { Ends { high_watermark: .Some(offset.offset) } })
+    }
+    f.searches[i].left.retain({ one => !has(asked, one.0) || got.again.contains(one.0) })
+    if got.again.len() > 0 { c.metadata.want(false) }
+}

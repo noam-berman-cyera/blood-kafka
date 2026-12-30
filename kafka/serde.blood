@@ -1,0 +1,264 @@
+/// Keys and values as Java's serializers write them. The type decides: there is no class to name in a
+/// setting. For a type of your own, implement `kafka.Serializer` and `kafka.Deserializer`.
+namespace kafka
+
+/// How values of a type become the bytes of a key or a value. `None` is a record without one.
+pub trait Serializer {
+    fn write(value: Self) -> Option<Vec<u8>> fails { Error }
+    /// The number of bytes when it is the same for every value. A list then leaves the lengths out.
+    fn width() -> Option<i32>
+}
+
+pub trait Deserializer {
+    fn read(bytes: Option<[u8]>) -> Self fails { Error }
+    fn size() -> Option<i32>
+}
+
+/// Java's `List<T>` as its `ListSerializer` writes it.
+@derive(Eq)
+pub struct List<T: std.Storable> { pub items: Vec<T> }
+
+/// A record of typed keys and values.
+/// `kafka.Producer.send(kafka.record("orders", id, order)?)?`
+pub fn record<K: Serializer, V: Serializer>(topic: str, key: K, value: V) -> Record fails { Error } {
+    Record { topic: topic.clone(), key: Serializer.write(key)?, value: Serializer.write(value)? }
+}
+
+/// The bytes of a key or a value as a value of this type.
+pub fn read<T: Deserializer>(bytes: Option<[u8]>) -> T fails { Error } { Deserializer.read<T>(bytes)? }
+
+fn bad(why: str) -> Error { Error { kind: .Serialization, message: why.clone() } }
+
+/// Java gives `null` here. A type that can be absent is an `Option`.
+fn some_bytes(bytes: Option<[u8]>, java: str) -> [u8] from bytes fails { Error } {
+    match bytes {
+        .Some(b) => b
+        .None => fail bad("There are no bytes for $java. Read an `Option` where they can be missing.")
+    }
+}
+
+fn number(bytes: Option<[u8]>, wide: u64, java: str) -> u64 fails { Error } {
+    let b = some_bytes(bytes, java)?
+    if b.len != wide { fail bad("Size of data received by $java is not $wide") }
+    let x = 0u64
+    for one in b { x = (x << 8) | one.to_u64() }
+    x
+}
+
+fn digits(x: u64, wide: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..wide { out.push(((x >> ((wide - 1 - i) * 8)) & 255).to_u8()) }
+    .Some(out)
+}
+
+impl Serializer for i16 {
+    fn write(value: i16) -> Option<Vec<u8>> fails { Error } { digits(value.to_u16().to_u64(), 2) }
+    fn width() -> Option<i32> { .Some(2) }
+}
+impl Deserializer for i16 {
+    fn read(bytes: Option<[u8]>) -> i16 fails { Error } { number(bytes, 2, "ShortDeserializer")?.to_u16().to_i16() }
+    fn size() -> Option<i32> { .Some(2) }
+}
+impl Serializer for i32 {
+    fn write(value: i32) -> Option<Vec<u8>> fails { Error } { digits(value.to_u32().to_u64(), 4) }
+    fn width() -> Option<i32> { .Some(4) }
+}
+impl Deserializer for i32 {
+    fn read(bytes: Option<[u8]>) -> i32 fails { Error } { number(bytes, 4, "IntegerDeserializer")?.to_u32().to_i32() }
+    fn size() -> Option<i32> { .Some(4) }
+}
+impl Serializer for i64 {
+    fn write(value: i64) -> Option<Vec<u8>> fails { Error } { digits(value.to_u64(), 8) }
+    fn width() -> Option<i32> { .Some(8) }
+}
+impl Deserializer for i64 {
+    fn read(bytes: Option<[u8]>) -> i64 fails { Error } { number(bytes, 8, "LongDeserializer")?.to_i64() }
+    fn size() -> Option<i32> { .Some(8) }
+}
+impl Serializer for f32 {
+    fn write(value: f32) -> Option<Vec<u8>> fails { Error } { digits(std.f32.to_bits(value).to_u64(), 4) }
+    fn width() -> Option<i32> { .Some(4) }
+}
+impl Deserializer for f32 {
+    // Java's message says "Deserializer" here too.
+    fn read(bytes: Option<[u8]>) -> f32 fails { Error } { std.f32.from_bits(number(bytes, 4, "Deserializer")?.to_u32()) }
+    fn size() -> Option<i32> { .Some(4) }
+}
+impl Serializer for f64 {
+    fn write(value: f64) -> Option<Vec<u8>> fails { Error } { digits(std.f64.to_bits(value), 8) }
+    fn width() -> Option<i32> { .Some(8) }
+}
+impl Deserializer for f64 {
+    fn read(bytes: Option<[u8]>) -> f64 fails { Error } { std.f64.from_bits(number(bytes, 8, "DoubleDeserializer")?) }
+    fn size() -> Option<i32> { .Some(8) }
+}
+
+impl Serializer for bool {
+    fn write(value: bool) -> Option<Vec<u8>> fails { Error } { .Some([if value { 1u8 } else { 0u8 }]) }
+    fn width() -> Option<i32> { .None }
+}
+impl Deserializer for bool {
+    fn read(bytes: Option<[u8]>) -> bool fails { Error } {
+        let b = number(bytes, 1, "BooleanDeserializer")?.to_u8()
+        if b > 1 { fail bad("Unexpected byte received by BooleanDeserializer: ${b.to_i8()}") }
+        b == 1
+    }
+    fn size() -> Option<i32> { .None }
+}
+
+/// Always UTF-8. Bytes that are not become U+FFFD, as in Java.
+impl Serializer for str {
+    fn write(value: str) -> Option<Vec<u8>> fails { Error } { .Some(std.bytes.of_str(value)) }
+    fn width() -> Option<i32> { .None }
+}
+impl Deserializer for str {
+    fn read(bytes: Option<[u8]>) -> str fails { Error } { kafka.wire.text_of(some_bytes(bytes, "StringDeserializer")?) }
+    fn size() -> Option<i32> { .None }
+}
+
+impl Serializer for Vec<u8> {
+    fn write(value: Vec<u8>) -> Option<Vec<u8>> fails { Error } { .Some(value.clone()) }
+    fn width() -> Option<i32> { .None }
+}
+impl Deserializer for Vec<u8> {
+    fn read(bytes: Option<[u8]>) -> Vec<u8> fails { Error } { some_bytes(bytes, "ByteArrayDeserializer")?.to_vec() }
+    fn size() -> Option<i32> { .None }
+}
+
+/// Java's `Void`: a record that never has this part.
+impl Serializer for () {
+    fn write(value: ()) -> Option<Vec<u8>> fails { Error } { .None }
+    fn width() -> Option<i32> { .None }
+}
+impl Deserializer for () {
+    fn read(bytes: Option<[u8]>) -> () fails { Error } {
+        if bytes is .Some(_) { fail Error { kind: .IllegalArgument, message: "Data should be null for a VoidDeserializer." } }
+    }
+    fn size() -> Option<i32> { .None }
+}
+
+impl Serializer for std.Uuid {
+    fn write(value: std.Uuid) -> Option<Vec<u8>> fails { Error } { .Some(std.bytes.of_str(value.text())) }
+    fn width() -> Option<i32> { .Some(36) }
+}
+impl Deserializer for std.Uuid {
+    fn read(bytes: Option<[u8]>) -> std.Uuid fails { Error } {
+        let text = kafka.wire.text_of(some_bytes(bytes, "UUIDDeserializer")?)
+        let whole = whole_uuid(text) ?? ""
+        std.Uuid.parse(whole) catch { _ => fail bad("Error parsing data into UUID") }
+    }
+    fn size() -> Option<i32> { .Some(36) }
+}
+
+/// Java also takes a UUID with parts that are shorter or longer than they should be: `1-1-1-1-1`.
+fn whole_uuid(text: str) -> Option<str> {
+    if text.len > 36 { return .None }
+    let parts: Vec<str> = []
+    for p in text.split("-") { parts.push(p.clone()) }
+    if parts.len() != 5 { return .None }
+    let wide: [u64; 5] = [8, 4, 4, 4, 12]
+    let out = ""
+    for i in 0..5 {
+        let x = 0u64
+        let from_digit = if parts[i].starts_with("+") { 1u64 } else { 0u64 }
+        let b = std.bytes.of_str(parts[i])
+        if b.len() <= from_digit { return .None }
+        for at in from_digit..b.len() {
+            let c = b[at]
+            let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+            if x >> 59 != 0 { return .None }
+            x = (x << 4) | digit.to_u64()
+        }
+        if i > 0 { out.push("-") }
+        for at in 0..wide[i] {
+            let digit = ((x >> ((wide[i] - 1 - at) * 4)) & 15).to_u8()
+            out.push(std.Vec.into_str_lossy([if digit < 10 { digit + 48 } else { digit + 87 }]))
+        }
+    }
+    .Some(out)
+}
+
+/// A part that can be missing: `null` in Java.
+impl<T: Serializer> Serializer for Option<T> {
+    fn write(value: Option<T>) -> Option<Vec<u8>> fails { Error } {
+        match value { .Some(v) => Serializer.write(v)?, .None => .None }
+    }
+    fn width() -> Option<i32> { Serializer.width<T>() }
+}
+impl<T: Deserializer + std.Storable> Deserializer for Option<T> {
+    fn read(bytes: Option<[u8]>) -> Option<T> fails { Error } {
+        match bytes { .Some(b) => .Some(Deserializer.read<T>(.Some(b))?), .None => .None }
+    }
+    fn size() -> Option<i32> { Deserializer.size<T>() }
+}
+
+impl<T: Serializer + std.Storable> Serializer for List<T> {
+    fn write(value: List<T>) -> Option<Vec<u8>> fails { Error } {
+        let items: Vec<Option<Vec<u8>>> = []
+        for item in value.items { items.push(Serializer.write(item)?) }
+        let fixed = Serializer.width<T>() is .Some(_)
+        let out = kafka.wire.Writer.new()
+        out.int8(if fixed { 0 } else { 1 })
+        if fixed {
+            let missing: Vec<i32> = []
+            for i in 0..items.len() { if items[i] is .None { missing.push(i.to_i32()) } }
+            out.int32(missing.len().to_i32())
+            for i in missing { out.int32(i) }
+        }
+        out.int32(items.len().to_i32())
+        for item in items {
+            match item {
+                .Some(b) => { if !fixed { out.int32(b.len().to_i32()) }; out.raw(b) }
+                .None => { if !fixed { out.int32(-1) } }
+            }
+        }
+        .Some(out.into_vec())
+    }
+    fn width() -> Option<i32> { .None }
+}
+
+impl<T: Deserializer + std.Storable> Deserializer for List<T> {
+    fn read(bytes: Option<[u8]>) -> List<T> fails { Error } {
+        let data = some_bytes(bytes, "ListDeserializer")?
+        let at = 0u64
+        let kind = if data.len > 0 { data[0] } else { fail short() }
+        at = 1
+        if kind > 1 { fail bad("Invalid serialization strategy flag value") }
+        let missing: std.Set<i32> = std.Set.new()
+        let one = -1i32
+        if kind == 0 {
+            one = Deserializer.size<T>() ?? -1
+            if one < 0 { fail bad("Data is encoded as constant size entries, but configured inner deserializer is not a known fixed-size deserializer.") }
+            let count = next_int(data, mut at)?
+            if count < 0 { fail bad("Corrupted byte[]. The number of null list entries cannot be negative.") }
+            if count.to_u64() > data.len / 4 { fail bad("Corrupted byte[]. The number of null list entries cannot be larger than overall number of elements.") }
+            for _ in 0..count { missing.insert(next_int(data, mut at)?) }
+        }
+        let count = next_int(data, mut at)?
+        if count < 0 { fail bad("Corrupted byte[]. The number of list entries cannot be negative.") }
+        if count.to_u64() > data.len { fail bad("Corrupted byte[]. The number of list entries cannot be larger than overall number of bytes.") }
+        let items: Vec<T> = []
+        for i in 0..count {
+            let long = if kind == 0 { one } else { next_int(data, mut at)? }
+            if long < -1 { fail bad("Corrupted byte[]. A list entry cannot have negative size.") }
+            if kind == 1 && long.to_i64() > data.len.to_i64() { fail bad("Corrupted byte[]. A list entry cannot be larger than the overall number of bytes.") }
+            if long == -1 || missing.contains(i) { items.push(Deserializer.read<T>(.None)?); continue }
+            let end = at + long.to_u64()
+            if end > data.len { fail bad("End of the stream was reached prematurely") }
+            items.push(Deserializer.read<T>(.Some(data[at..end]))?)
+            at = end
+        }
+        List { items }
+    }
+    fn size() -> Option<i32> { .None }
+}
+
+fn short() -> Error { Error { kind: .Kafka, message: "Unable to deserialize into a List" } }
+
+fn next_int(data: [u8], mut at: u64) -> i32 fails { Error } {
+    if at + 4 > data.len { fail short() }
+    let x = 0u32
+    for i in at..at + 4 { x = (x << 8) | data[i].to_u32() }
+    at = at + 4
+    x.to_i32()
+}

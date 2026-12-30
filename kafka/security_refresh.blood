@@ -1,0 +1,59 @@
+// Its rules and messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// When a client asks for its next token, and when it asks again after a failure.
+namespace kafka.security
+
+/// A login that failed is tried again after this time.
+pub const RELOGIN_AFTER_MS: i64 = 10000
+
+struct RefreshWindow {
+    factor: f64
+    jitter: f64
+    min_period_s: i64
+    buffer_s: i64
+}
+
+/// When to replace a token that is valid from `starts_ms` to `expires_ms`. `draw` is a random number
+/// from 0 to 1, so that many clients do not ask at one moment.
+fn RefreshWindow.next_ms(w: RefreshWindow, starts_ms: Option<i64>, expires_ms: i64, now_ms: i64, draw: f64) -> i64 {
+    if now_ms > expires_ms { return now_ms + RELOGIN_AFTER_MS }
+    let part = w.factor + w.jitter * draw
+    let next = {
+        if now_ms + 1000 * (w.min_period_s + w.buffer_s) > expires_ms {
+            now_ms + ((expires_ms - now_ms).to_f64() * part).to_i64()
+        } else {
+            let start = starts_ms ?? now_ms
+            let wanted = start + ((expires_ms - start).to_f64() * part).to_i64()
+            let last = expires_ms - w.buffer_s * 1000
+            let first = now_ms + 1000 * w.min_period_s
+            if wanted > last { last } else if wanted < first { first } else { wanted }
+        }
+    }
+    if next < now_ms { now_ms + RELOGIN_AFTER_MS } else { next }
+}
+
+struct Attempts {
+    backoff_ms: i64
+    ends_ms: i64
+    made: u32 = 0
+}
+
+/// Attempts from `now_ms` on, for `max_ms` in all.
+fn Attempts.new(backoff_ms: i64, max_ms: i64, now_ms: i64) -> Attempts fails { kafka.Error } {
+    if backoff_ms < 0 { fail wrong_retry("retryBackoffMs value ($backoff_ms) must be non-negative") }
+    if max_ms < 0 { fail wrong_retry("retryBackoffMaxMs value ($max_ms) must be non-negative") }
+    if max_ms < backoff_ms { fail wrong_retry("retryBackoffMaxMs value ($max_ms) is less than retryBackoffMs value ($backoff_ms)") }
+    Attempts { backoff_ms, ends_ms: now_ms + max_ms }
+}
+
+priv fn wrong_retry(why: str) -> kafka.Error { kafka.Error { kind: .IllegalArgument, message: why.clone() } }
+
+/// How long to wait after an attempt that failed. None when it was the last.
+fn Attempts.wait_ms(mut a: Attempts, now_ms: i64) -> Option<i64> {
+    let wait = a.ends_ms - now_ms
+    if a.made < 62 {
+        let doubled = a.backoff_ms.wrapping_mul(1i64 << a.made.to_i64())
+        if doubled < wait { wait = doubled }
+    }
+    a.made += 1
+    if wait > 0 { .Some(wait) } else { .None }
+}

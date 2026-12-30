@@ -1,0 +1,305 @@
+/// Share groups of the cluster in memory: who reads which partition, and who works on which record.
+namespace kafka.memory
+
+pub struct Shares {
+    /// How long a member may work on a record, and how often one is handed out.
+    pub lock_ms: i32 = 30_000
+    pub most_deliveries: i16 = 5
+    pub heartbeat_ms: i32 = 5_000
+    /// Whether a group starts with the oldest record (`share.auto.offset.reset=earliest`) or with those that come after its first fetch.
+    pub from_earliest: bool = false
+    groups: Vec<ShareGroup> = []
+}
+
+struct ShareGroup {
+    id: str
+    epoch: i32 = 0
+    members: Vec<ShareMember> = []
+    sessions: Vec<ShareSession> = []
+    /// Since when requests of a member wait on a node.
+    waits: std.Map<(i32, str), i64> = std.Map.new()
+    logs: Vec<ShareLog> = []
+}
+
+struct ShareMember { id: str, epoch: i32, topics: Vec<str>, seen_at: i64 }
+
+struct ShareSession { node: i32, member: str, epoch: i32, parts: Vec<(kafka.wire.Uuid, i32)> }
+
+/// One partition as a group sees it: the records before `next` that are not done with are in `held`.
+struct ShareLog { place: (u64, u64), next: i64, held: std.OrderedMap<i64, Lent> = std.OrderedMap.new() }
+
+/// `to` is empty while nobody works on the record.
+struct Lent { to: str, count: i16, until: i64 }
+
+const FENCED_MEMBER: i16 = 110
+const UNKNOWN_MEMBER: i16 = 25
+const NOT_LENT: i16 = 121
+const NO_SESSION: i16 = 122
+const WRONG_SESSION_EPOCH: i16 = 123
+const SHARE_SESSION_MS: i64 = 45_000
+
+fn Broker.share_group(mut b: Broker, id: str) -> u64 {
+    if b.shares.groups.find_index({ g => g.id == id }) is .Some(i) { return i }
+    b.shares.groups.push(ShareGroup { id: id.clone() })
+    b.shares.groups.len() - 1
+}
+
+/// These end a whole request, the others each of its partitions.
+fn is_for_session(code: i16) -> bool { code == NO_SESSION || code == WRONG_SESSION_EPOCH || code == 133 }
+
+/// The records that nobody is done with, with how often each was handed out, and to whom it is lent.
+pub fn Broker.lent(b: Broker, group: str, topic: str, partition: u64) -> Vec<(i64, i16, str)> {
+    let .Some(g) = b.shares.groups.find({ g => g.id == group }) else { return [] }
+    for log in g.logs { if b.topics[log.place.0].name == topic && log.place.1 == partition { return log.held.entries().map({ e => (e.0, e.1.count, e.1.to.clone()) }) } }
+    []
+}
+
+fn Broker.share_heartbeat(mut b: Broker, call: Call, q: kafka.messages.ShareGroupHeartbeatRequest) -> kafka.messages.ShareGroupHeartbeatResponse {
+    if call.code != 0 { return kafka.messages.ShareGroupHeartbeatResponse { error_code: call.code } }
+    let g = b.share_group(q.group_id)
+    let before = b.shares.groups[g].members.len()
+    b.shares.groups[g].members.retain({ m => m.seen_at + SHARE_SESSION_MS > call.now })
+    if b.shares.groups[g].members.len() != before { b.shares.groups[g].epoch += 1 }
+    let at = b.shares.groups[g].members.find_index({ m => m.id == q.member_id })
+    if q.member_epoch == -1 {
+        if at.is_none() { return kafka.messages.ShareGroupHeartbeatResponse { error_code: UNKNOWN_MEMBER } }
+        b.shares.groups[g].members.retain({ m => m.id != q.member_id })
+        b.shares.groups[g].epoch += 1
+        return kafka.messages.ShareGroupHeartbeatResponse { member_id: .Some(q.member_id.clone()), member_epoch: -1 }
+    }
+    let m = at ?? before
+    if at is .Some(i) {
+        if q.member_epoch != 0 && q.member_epoch != b.shares.groups[g].members[i].epoch { return kafka.messages.ShareGroupHeartbeatResponse { error_code: FENCED_MEMBER } }
+    } else {
+        if q.member_epoch != 0 { return kafka.messages.ShareGroupHeartbeatResponse { error_code: UNKNOWN_MEMBER } }
+        m = b.shares.groups[g].members.len()
+        b.shares.groups[g].members.push(ShareMember { id: q.member_id.clone(), epoch: 0, topics: [], seen_at: call.now })
+        b.shares.groups[g].epoch += 1
+    }
+    b.shares.groups[g].members[m].seen_at = call.now
+    if q.subscribed_topic_names is .Some(topics) && topics != b.shares.groups[g].members[m].topics {
+        b.shares.groups[g].members[m].topics = topics.clone()
+        if at.is_some() { b.shares.groups[g].epoch += 1 }
+    }
+    let out = kafka.messages.ShareGroupHeartbeatResponse {
+        member_id: .Some(q.member_id.clone()), member_epoch: b.shares.groups[g].epoch, heartbeat_interval_ms: b.shares.heartbeat_ms, assignment: .None
+    }
+    if q.member_epoch != out.member_epoch {
+        b.shares.groups[g].members[m].epoch = out.member_epoch
+        out.assignment = .Some(kafka.messages.ShareGroupHeartbeatResponse.Assignment { topic_partitions: b.share_parts(g, m) })
+    }
+    out
+}
+
+/// Every partition goes to one member, and to more when there are more members than partitions.
+fn Broker.share_parts(b: Broker, g: u64, m: u64) -> Vec<kafka.messages.ShareGroupHeartbeatResponse.TopicPartitions> {
+    let out: Vec<kafka.messages.ShareGroupHeartbeatResponse.TopicPartitions> = []
+    let members = b.shares.groups[g].members.clone()
+    for topic in b.topics {
+        let readers = members.filter({ r => r.topics.contains(topic.name) }).map({ r => r.id.clone() })
+        let .Some(turn) = readers.find_index({ id => id == members[m].id }) else { continue }
+        let parts: Vec<i32> = []
+        for i in 0u64..topic.logs.len() { if i % readers.len() == turn || turn % topic.logs.len() == i { parts.push(i.to_i32()) } }
+        out.push(kafka.messages.ShareGroupHeartbeatResponse.TopicPartitions { topic_id: topic.id, partitions: parts })
+    }
+    out
+}
+
+fn Broker.share_place(b: Broker, node: i32, call: Call, topic: kafka.wire.Uuid, partition: i32) -> Result<(u64, u64), i16> {
+    if call.code != 0 { .Err(call.code) } else { b.log(node, b.find("", topic), partition, true) }
+}
+
+/// The member's session on this node, or the error for a request that does not fit it.
+fn Broker.share_session(mut b: Broker, g: u64, node: i32, member: str, epoch: i32) -> Result<u64, i16> {
+    let at = b.shares.groups[g].sessions.find_index({ s => s.node == node && s.member == member })
+    if epoch == 0 {
+        if at is .Some(i) { let _ = b.shares.groups[g].sessions.remove(i) catch { _ => return .Err(NO_SESSION) } }
+        b.shares.groups[g].sessions.push(ShareSession { node, member: member.clone(), epoch: 0, parts: [] })
+        return .Ok(b.shares.groups[g].sessions.len() - 1)
+    }
+    let .Some(i) = at else { return .Err(NO_SESSION) }
+    if epoch != -1 && epoch != b.shares.groups[g].sessions[i].epoch { return .Err(WRONG_SESSION_EPOCH) }
+    .Ok(i)
+}
+
+/// The end of a session gives the member's records back.
+fn Broker.end_session(mut b: Broker, g: u64, i: u64) {
+    let session = b.shares.groups[g].sessions.remove(i) catch { _ => return }
+    for l in 0..b.shares.groups[g].logs.len() {
+        let place = b.shares.groups[g].logs[l].place
+        if b.topics[place.0].logs[place.1].leader != session.node { continue }
+        for (offset, lent) in b.shares.groups[g].logs[l].held.entries() { if lent.to == session.member { give_back(mut b.shares.groups[g].logs[l], offset, lent, b.shares.most_deliveries) } }
+    }
+}
+
+fn give_back(mut log: ShareLog, offset: i64, lent: Lent, most: i16) {
+    if lent.count >= most { let _ = log.held.remove(offset) } else { let _ = log.held.insert(offset, Lent { to: "", count: lent.count, until: 0 }) }
+}
+
+/// The group's view of a partition, after what was lent for too long came back.
+fn Broker.share_log(mut b: Broker, g: u64, place: (u64, u64), now: i64) -> u64 {
+    let l = b.shares.groups[g].logs.find_index({ x => x.place == place }) ?? b.shares.groups[g].logs.len()
+    if l == b.shares.groups[g].logs.len() {
+        b.shares.groups[g].logs.push(ShareLog { place, next: if b.shares.from_earliest { 0 } else { b.topics[place.0].logs[place.1].end } })
+    }
+    for (offset, lent) in b.shares.groups[g].logs[l].held.entries() { if lent.to != "" && lent.until <= now { give_back(mut b.shares.groups[g].logs[l], offset, lent, b.shares.most_deliveries) } }
+    l
+}
+
+fn Broker.acknowledge(mut b: Broker, g: u64, place: (u64, u64), member: str, first: i64, last: i64, types: [i8], now: i64) -> i16 {
+    let l = b.share_log(g, place, now)
+    let offset = first
+    while offset <= last {
+        let what = if types.len() == 1 { types[0] } else { types[(offset - first).to_u64()] }
+        let .Some(lent) = b.shares.groups[g].logs[l].held.get_cloned(offset) else { return NOT_LENT }
+        if lent.to != member { return NOT_LENT }
+        match what {
+            2 => give_back(mut b.shares.groups[g].logs[l], offset, lent, b.shares.most_deliveries)
+            4 => { let _ = b.shares.groups[g].logs[l].held.insert(offset, Lent { to: member.clone(), count: lent.count, until: now + b.shares.lock_ms.to_i64() }) }
+            _ => { let _ = b.shares.groups[g].logs[l].held.remove(offset) }
+        }
+        offset += 1
+    }
+    0
+}
+
+/// Nothing when there is nothing to say yet: the request is to be asked again.
+fn Broker.share_fetch(mut b: Broker, node: i32, call: Call, q: kafka.messages.ShareFetchRequest) -> Option<kafka.messages.ShareFetchResponse> {
+    if is_for_session(call.code) { return .Some(kafka.messages.ShareFetchResponse { error_code: call.code }) }
+    let member = q.member_id.clone() ?? ""
+    let g = b.share_group(q.group_id.clone() ?? "")
+    // A request that waits is asked again with the epoch that it had.
+    let s = match b.share_session(g, node, member, q.share_session_epoch) {
+        .Ok(s) => s
+        .Err(code) => return .Some(kafka.messages.ShareFetchResponse { error_code: code })
+    }
+    let out = kafka.messages.ShareFetchResponse { acquisition_lock_timeout_ms: b.shares.lock_ms }
+    let parts = b.shares.groups[g].sessions[s].parts.clone()
+    let has_acks = false
+    for t in q.topics { for p in t.partitions {
+        if !parts.contains((t.topic_id, p.partition_index)) { parts.push((t.topic_id, p.partition_index)) }
+        for a in p.acknowledgement_batches {
+            has_acks = true
+            let code = match b.share_place(node, call, t.topic_id, p.partition_index) {
+                .Ok(place) => b.acknowledge(g, place, member, a.first_offset, a.last_offset, a.acknowledge_types, call.now)
+                .Err(code) => code
+            }
+            let i = share_answer(mut out, t.topic_id, p.partition_index)
+            if out.responses[i.0].partitions[i.1].acknowledge_error_code == 0 { out.responses[i.0].partitions[i.1].acknowledge_error_code = code }
+        }
+    } }
+    for f in q.forgotten_topics_data { for p in f.partitions { parts.retain({ x => x != (f.topic_id, p) }) } }
+    if q.share_session_epoch == -1 {
+        b.end_session(g, s)
+        return .Some(out)
+    }
+    let left = q.max_records
+    for (id, partition) in parts {
+        match b.share_place(node, call, id, partition) {
+            .Err(code) => {
+                let i = share_answer(mut out, id, partition)
+                out.responses[i.0].partitions[i.1].error_code = code
+                if code == NOT_LEADER && b.find("", id) is .Some(t) {
+                    let log = b.topics[t].logs[partition.to_u64()].clone()
+                    out.responses[i.0].partitions[i.1].current_leader = kafka.messages.ShareFetchResponse.LeaderIdAndEpoch { leader_id: log.leader, leader_epoch: log.epoch }
+                    out.node_endpoints = [kafka.messages.ShareFetchResponse.NodeEndpoint { node_id: log.leader, host: HOST, port: FIRST_PORT + log.leader }]
+                }
+            }
+            .Ok(place) => {
+                if left <= 0 { continue }
+                let l = b.share_log(g, place, call.now)
+                let lent = b.lend(g, l, member, left, q.share_acquire_mode == 1, call.now)
+                if lent.len() == 0 { continue }
+                left -= lent.len().to_i32()
+                let i = share_answer(mut out, id, partition)
+                let bytes: Vec<u8> = []
+                for one in b.topics[place.0].logs[place.1].stored { if lent.any({ x => one.base <= x.0 && x.0 <= one.last }) { bytes.append_move(one.bytes.clone()) } }
+                out.responses[i.0].partitions[i.1].records = .Some(bytes)
+                out.responses[i.0].partitions[i.1].acquired_records = in_ranges(lent)
+            }
+        }
+    }
+    let who = (node, member.clone())
+    let since = b.shares.groups[g].waits.get_cloned(who) ?? call.now
+    let _ = b.shares.groups[g].waits.remove(who)
+    if out.responses.len() == 0 && !has_acks && call.now < since + q.max_wait_ms.to_i64() {
+        // Asking again starts the session again, so it must not be there yet.
+        if q.share_session_epoch == 0 { let _ = b.shares.groups[g].sessions.remove(s) catch { _ => return .None } }
+        b.shares.groups[g].waits.insert(who, since)
+        return .None
+    }
+    b.shares.groups[g].sessions[s].parts = parts
+    b.shares.groups[g].sessions[s].epoch += 1
+    .Some(out)
+}
+
+fn share_answer(mut out: kafka.messages.ShareFetchResponse, id: kafka.wire.Uuid, partition: i32) -> (u64, u64) {
+    let t = out.responses.find_index({ x => x.topic_id == id }) ?? out.responses.len()
+    if t == out.responses.len() { out.responses.push(kafka.messages.ShareFetchResponse.ShareFetchableTopicResponse { topic_id: id, partitions: [] }) }
+    let p = out.responses[t].partitions.find_index({ x => x.partition_index == partition }) ?? out.responses[t].partitions.len()
+    if p == out.responses[t].partitions.len() { out.responses[t].partitions.push(kafka.messages.ShareFetchResponse.PartitionData { partition_index: partition, records: .Some([]) }) }
+    (t, p)
+}
+
+/// Lends free records in the order of their offsets: whole batches of new ones, unless the limit is strict.
+fn Broker.lend(mut b: Broker, g: u64, l: u64, member: str, most: i32, is_strict: bool, now: i64) -> Vec<(i64, i16)> {
+    let out: Vec<(i64, i16)> = []
+    let until = now + b.shares.lock_ms.to_i64()
+    let log = b.shares.groups[g].logs[l].clone()
+    let offsets = log.held.keys()
+    offsets.sort()
+    for offset in offsets {
+        let .Some(lent) = log.held.get_cloned(offset) else { continue }
+        if lent.to == "" && out.len() < most.to_u64() { out.push((offset, lent.count + 1)) }
+    }
+    for one in b.topics[log.place.0].logs[log.place.1].stored {
+        for offset in std.num.max<i64>(one.base, log.next)..one.last + 1 {
+            if out.len() >= most.to_u64() && (is_strict || offset == one.base) { break }
+            out.push((offset, 1))
+            b.shares.groups[g].logs[l].next = offset + 1
+        }
+        if out.len() >= most.to_u64() { break }
+    }
+    for (offset, count) in out { let _ = b.shares.groups[g].logs[l].held.insert(offset, Lent { to: member.clone(), count, until }) }
+    out
+}
+
+fn in_ranges(lent: [(i64, i16)]) -> Vec<kafka.messages.ShareFetchResponse.AcquiredRecords> {
+    let out: Vec<kafka.messages.ShareFetchResponse.AcquiredRecords> = []
+    for (offset, count) in lent {
+        let n = out.len()
+        if n > 0 && out[n - 1].last_offset + 1 == offset && out[n - 1].delivery_count == count { out[n - 1].last_offset = offset } else {
+            out.push(kafka.messages.ShareFetchResponse.AcquiredRecords { first_offset: offset, last_offset: offset, delivery_count: count })
+        }
+    }
+    out
+}
+
+fn Broker.share_acknowledge(mut b: Broker, node: i32, call: Call, q: kafka.messages.ShareAcknowledgeRequest) -> kafka.messages.ShareAcknowledgeResponse {
+    if is_for_session(call.code) { return kafka.messages.ShareAcknowledgeResponse { error_code: call.code } }
+    let member = q.member_id.clone() ?? ""
+    let g = b.share_group(q.group_id.clone() ?? "")
+    if q.share_session_epoch == 0 { return kafka.messages.ShareAcknowledgeResponse { error_code: WRONG_SESSION_EPOCH } }
+    let s = match b.share_session(g, node, member, q.share_session_epoch) {
+        .Ok(s) => s
+        .Err(code) => return kafka.messages.ShareAcknowledgeResponse { error_code: code }
+    }
+    let out = kafka.messages.ShareAcknowledgeResponse { acquisition_lock_timeout_ms: b.shares.lock_ms }
+    for t in q.topics {
+        let parts: Vec<kafka.messages.ShareAcknowledgeResponse.PartitionData> = []
+        for p in t.partitions {
+            let part = kafka.messages.ShareAcknowledgeResponse.PartitionData { partition_index: p.partition_index }
+            for a in p.acknowledgement_batches {
+                let code = match b.share_place(node, call, t.topic_id, p.partition_index) {
+                    .Ok(place) => b.acknowledge(g, place, member, a.first_offset, a.last_offset, a.acknowledge_types, call.now)
+                    .Err(code) => code
+                }
+                if part.error_code == 0 { part.error_code = code }
+            }
+            parts.push(part)
+        }
+        out.responses.push(kafka.messages.ShareAcknowledgeResponse.ShareAcknowledgeTopicResponse { topic_id: t.topic_id, partitions: parts })
+    }
+    if q.share_session_epoch == -1 { b.end_session(g, s) } else { b.shares.groups[g].sessions[s].epoch += 1 }
+    out
+}

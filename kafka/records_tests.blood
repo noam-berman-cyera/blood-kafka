@@ -1,0 +1,101 @@
+namespace kafka.records
+
+priv fn shown_bytes(data: Option<Vec<u8>>) -> str {
+    match data {
+        .None => "-"
+        .Some(some) => if some.len() > 200 { "crc${std.hash.crc32c(some)}/${some.len()}" } else { "x${std.enc.hex_str(some)}" }
+    }
+}
+
+priv fn stamp_name(stamp: Stamp) -> str {
+    match stamp { .None => "NoTimestampType", .CreateTime => "CreateTime", .LogAppendTime => "LogAppendTime" }
+}
+
+/// The same text as `java/Records.java` prints.
+priv fn shown(data: [u8]) -> str fails { Error } {
+    let out: str = ""
+    for b in batches(data)? {
+        b.verify()?
+        let records = b.records()?
+        let base = if b.magic < 2 { records[0].offset } else { b.base_offset }
+        let o = b.origin
+        out.push("batch,$base,${b.last_offset},${b.magic},${b.codec.name()},${stamp_name(b.stamp)},${b.max_timestamp},${o.producer_id},${o.epoch},${o.sequence},${o.transactional},${b.control},${b.leader_epoch};")
+        for r in records {
+            out.push("${r.offset},${r.timestamp},${r.sequence},${shown_bytes(r.key)},${shown_bytes(r.value)}")
+            for h in r.headers { out.push(",x${std.enc.hex_str(std.bytes.of_str(h.key))}=${shown_bytes(h.value)}") }
+            out.push(";")
+        }
+    }
+    out
+}
+
+/// Writes the batches again from what was read.
+priv fn rebuilt(data: [u8], compression: Compression) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for b in batches(data)? {
+        let building = Building.new(compression, 1 << 20, 1.0, b.base_offset)
+        for r in b.records()? {
+            // The time a broker stamped hides the time the record was made.
+            let _ = building.append(r.timestamp, r.key, r.value, r.headers)?
+        }
+        out.append_move(move Building.close(move building, b.origin, b.stamp, b.leader_epoch).bytes)
+    }
+    out
+}
+
+test "batches of every format and codec read as in the Java client" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        for row in std.sys.Fs.read_text("kafka/testdata/records.txt")?.lines() {
+            let parts = row.split(" ")
+            let made = shown(std.enc.hex_decode_vec(parts[1])?)?
+            assert "${parts[0]} $made" == "${parts[0]} ${parts[2]}"
+            checked += 1
+        }
+        assert checked == 66
+    }
+}
+
+test "uncompressed batches are written with the same bytes as in the Java client" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        for row in std.sys.Fs.read_text("kafka/testdata/records.txt")?.lines() {
+            let parts = row.split(" ")
+            // Kind 1 ends in part of a batch, and kind 3 carries the time of the broker.
+            if !parts[0].starts_with("v2-none-") || parts[0].ends_with("-1") || parts[0].ends_with("-3") { continue }
+            let data = std.enc.hex_decode_vec(parts[1])?
+            assert std.enc.hex_str(rebuilt(data, Compression {})?) == parts[1]
+            checked += 1
+        }
+        assert checked == 3
+    }
+}
+
+test "a compressed batch reads back as what was written" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        for row in std.sys.Fs.read_text("kafka/testdata/records.txt")?.lines() {
+            let parts = row.split(" ")
+            if !parts[0].starts_with("v2-none-") || parts[0].ends_with("-3") { continue }
+            let data = std.enc.hex_decode_vec(parts[1])?
+            for codec in [Codec.Gzip, Codec.Snappy, Codec.Lz4, Codec.Zstd] {
+                let again = shown(rebuilt(data, Compression { codec })?)?
+                assert again == parts[2].replace(",none,", ",${codec.name()},")
+                checked += 1
+            }
+        }
+        assert checked == 16
+    }
+}
+
+test "a damaged batch is told from one that makes no sense" {
+    let building = Building.new(Compression {}, 1000, 1.0, 0)
+    let _ = building.append(5, .None, .Some([1, 2, 3]), [])?
+    let bytes = Building.close(move building, Origin {}, .CreateTime, -1).bytes
+    let bad = bytes.clone()
+    bad[bad.len() - 2] ^= 1
+    let read = batches(bad)?
+    assert try { read[0].verify()? } is .Err(.Corrupt { .. })
+    assert batches(bytes[0..bytes.len() - 1])?.len() == 0
+    batches(bytes)?[0].verify()?
+}

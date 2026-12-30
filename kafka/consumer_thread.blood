@@ -1,0 +1,202 @@
+/// The one thread that owns the connections of a consumer, and the caller's end of it.
+namespace kafka.consumer
+
+/// A call, and when it was made.
+priv struct Asked { ask: Ask, at: i64 }
+
+priv linear struct Seat {
+    asks: std.sync.Receiver<Asked>
+    answers: std.sync.Sink<Answer>
+    net: kafka.net.Network<Tag>
+    core: Core
+    /// What to add to the clock that only goes forward to get the time of day.
+    wall_offset: i64
+}
+
+/// A running consumer. One thread uses it at a time; only a `Wakeup` may be given to another.
+pub linear struct Client {
+    pub options: Options
+    priv asks: std.sync.Channel<Asked>
+    /// The channel counts as closed when its last sink is gone, and a `Wakeup` has one.
+    priv sink: std.sync.Sink<Asked>
+    priv answers: std.sync.Channel<Answer>
+    priv signal: Option<std.sync.InboxSignal>
+    priv worker: std.sys.Thread<bool>
+}
+
+/// Lets any thread end a call that waits.
+pub linear struct Wakeup { priv asks: std.sync.Sink<Asked>, priv signal: Option<std.sync.InboxSignal> }
+
+pub fn Wakeup.wakeup(w: Wakeup) {
+    let _ = w.asks.send(sent(.Wakeup))
+    ring(w.signal)
+}
+
+pub fn Wakeup.release(move w: Wakeup) {
+    let Wakeup { asks, signal } = move w
+    asks.release()
+    if move signal is .Some(s) { s.release() }
+}
+
+priv fn sent(move ask: Ask) -> Asked { Asked { ask, at: kafka.net.now_ms() } }
+
+priv fn ring(signal: Option<std.sync.InboxSignal>) { if signal is .Some(s) { let _ = s.signal() } }
+
+pub fn Client.live(settings: Vec<(str, str)>) -> Client needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let made = kafka.config.read(.Consumer, settings, NOT_MADE)?
+    let (options, protocol) = checked(made)?
+    open(made, options, protocol, kafka.net.Network.open<Tag>(connect(made), made, NOT_MADE)?)?
+}
+
+pub fn Client.in_memory(settings: Vec<(str, str)>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Client needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let made = memory_settings(settings)?
+    let (options, protocol) = checked(made)?
+    open(made, options, protocol, kafka.net.Network.in_memory<Tag>(connect(made), broker.share()))?
+}
+
+priv fn checked(s: kafka.config.Settings) -> (Options, Option<kafka.assign.Protocol>) needs { kafka.assign.Assignors } fails { kafka.Error } {
+    let made = try { (Options.of(s)?, kafka.assign.common_protocol(kafka.assign.Assignors.offers())?) }
+    match move made {
+        .Ok(both) => both
+        .Err(e) => fail kafka.config.not_made(NOT_MADE, e)
+    }
+}
+
+priv const NOT_MADE: str = "Failed to construct kafka consumer"
+
+priv fn open(made: kafka.config.Settings, options: Options, protocol: Option<kafka.assign.Protocol>, move net: kafka.net.Network<Tag>) -> Client needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let seed = std.rand.below(u64.MAX) catch { _ => 1 }
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.unbounded<Asked>()
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded<Answer>()
+    let signal = net.waker()
+    let now = kafka.net.now_ms()
+    let wall = std.time.wall_ns() / 1_000_000
+    let seat = Seat {
+        asks: asks.with_receiver({ r => r.share() }), answers: answers.sink(), net: move net, core: Core.new(options, protocol, Meters.of(made, options, wall, now), random_id(), seed, now)
+        wall_offset: wall - now
+    }
+    match std.sys.Thread.spawn(move seat, { move s => serve(move s) }) {
+        .Ok(worker) => Client { options: options.clone(), sink: asks.sink(), asks: move asks, answers: move answers, signal: move signal, worker: move worker }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Seat { asks: inbox, answers: outbox, net: unused, .. } = move arg
+            inbox.release()
+            outbox.release()
+            kafka.net.Network.close(move unused)
+            if move signal is .Some(s) { s.release() }
+            asks.release()
+            answers.release()
+            fail problem(.Kafka, NOT_MADE)
+        }
+    }
+}
+
+/// Runs until the consumer is closed, and then answers what a closed one still can.
+priv fn serve(move seat: Seat) -> bool needs { kafka.Host, std.sys.Threads } {
+    let Seat { asks, answers, net, core, wall_offset } = move seat
+    while !core.is_closed() {
+        let first: Option<Asked> = .None
+        if !core.has_begun {
+            match move asks.recv_timeout(core.wait_ms(kafka.net.now_ms()).to_u64() * 1_000_000) {
+                .Ok(one) => first = .Some(one)
+                .Err(e) => if e is .Closed { core.abandon() }
+            }
+        }
+        let now = time_of(wall_offset)
+        core.turned(now.ms)
+        let count = 0u64
+        if move first is .Some(one) { if core.take_in(move one, now) { count += 1 } }
+        while true {
+            match move asks.try_recv() {
+                .Ok(one) => if core.take_in(move one, now) { count += 1 }
+                .Err(e) => {
+                    if e is .Closed { core.abandon() }
+                    break
+                }
+            }
+        }
+        core.step(mut net.cluster, now)
+        if count > 0 { core.diary.note(.AsksRead { ms: kafka.net.now_ms() - now.ms }) }
+        let ready = core.take_answers()
+        ready.reverse()
+        while ready.len() > 0 { let _ = answers.send(ready.pop() catch { _ => break }) }
+        if core.is_closed() { break }
+        if !core.has_begun { continue }
+        net.turn(std.num.min<i64>(core.wait_ms(now.ms), core.report(mut net.cluster, now)))
+        core.answered(mut net.cluster, time_of(wall_offset))
+    }
+    net.close()
+    while true {
+        let one = asks.recv() catch { _ => break }
+        if one.ask is .Release { break }
+        if core.ask_closed(one.ask, kafka.net.now_ms()) is .Some(answer) { let _ = answers.send(answer.clone()) }
+    }
+    asks.release()
+    answers.release()
+    true
+}
+
+/// Whether it is one of the calls that Java hands to its background thread. Questions about the metrics are not.
+priv fn Core.take_in(mut k: Core, move one: Asked, now: Now) -> bool {
+    let Asked { ask, at } = move one
+    let is_event = !(ask is .Metrics | .RegisterMetric { .. } | .RecordMetric { .. } | .UnregisterMetric { .. } | .InstanceId { .. })
+    if is_event { k.diary.note(.AskRead { waited_ms: now.ms - at }) }
+    k.ask(move ask, now)
+    is_event
+}
+
+priv fn time_of(wall_offset: i64) -> Now {
+    let ns = std.sync.wait_clock_ns().to_i64()
+    Now { ms: ns / 1_000_000, wall: ns / 1_000_000 + wall_offset, ns }
+}
+
+/// One call: it is given to the thread, and its answer is waited for. The assignors run here, on the caller's thread.
+pub fn Client.ask(c: Client, move ask: Ask) -> Answer needs { kafka.assign.Assignors } fails { kafka.Error } {
+    let next = move ask
+    while true {
+        if c.asks.send(sent(move next)) is .Err(_) { fail closed() }
+        ring(c.signal)
+        let answer = c.answers.recv() catch { _ => fail closed() }
+        match move answer {
+            .Failed { error } => fail error
+            .Assign { what } => next = .Given { answer: what.run() }
+            a => return a
+        }
+    }
+    .Done
+}
+
+priv fn closed() -> kafka.Error { problem(.IllegalState, "This consumer has already been closed.") }
+
+pub fn Client.wakeup(c: Client) -> Wakeup { Wakeup { asks: c.asks.sink(), signal: if c.signal is .Some(s) { .Some(s.share()) } else { .None } } }
+
+/// Closes the consumer if the user has not done it, and gives everything back.
+pub fn Client.release(move c: Client) needs { kafka.assign.Assignors } {
+    let step: Ask = .Close { wait_ms: 30_000, how: .Default }
+    while true {
+        let answer = c.ask(move step) catch { _ => break }
+        if !(answer is .Callback { .. }) { break }
+        step = .Returned { error: .None }
+    }
+    let _ = c.asks.send(sent(.Release))
+    let Client { asks, sink, answers, signal, worker, .. } = move c
+    sink.release()
+    asks.close()
+    ring(signal)
+    let _ = std.sys.Thread.join(move worker)
+    if move signal is .Some(s) { s.release() }
+    asks.release()
+    answers.release()
+}
+
+/// An id as Java makes it for a member of a group: base 64 of a random UUID that does not start with a dash.
+priv fn random_id() -> str needs { std.sys.Random } {
+    while true {
+        let id = kafka.wire.Uuid { hi: (half() & 0xffffffffffff0fff) | 0x4000, lo: (half() & 0x3fffffffffffffff) | 0x8000000000000000 }
+        let text = "$id"
+        if !text.starts_with("-") { return text }
+    }
+    ""
+}
+
+priv fn half() -> u64 needs { std.sys.Random } { std.rand.below(u64.MAX) catch { _ => 1 } }

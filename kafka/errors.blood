@@ -1,0 +1,79 @@
+// Texts and checks derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// What the clients fail with: the exceptions of the Java client, with the same names, codes and texts.
+namespace kafka
+
+/// An exception of the Java client.
+@derive(Eq)
+pub struct Error {
+    pub kind: Kind
+    pub message: str
+    /// What led to it, as text: Java's `getCause`.
+    pub cause: str = ""
+}
+
+/// As Java prints an exception, without its package.
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(e.kind.name())
+        if !e.message.is_empty() {
+            out.push(": ")
+            out.push(e.message)
+        }
+    }
+}
+
+/// What a broker means by `code`; nothing for 0, which is success. Java takes a code that it does
+/// not know for `UNKNOWN_SERVER_ERROR`.
+pub fn error_of(code: i16) -> Option<Error> { error_with(code, .None) }
+
+/// Like `error_of`, with the text that the broker sent, if it did.
+pub fn error_with(code: i16, message: Option<str>) -> Option<Error> {
+    if code == 0 { return .None }
+    let row = known_or_unknown(code)
+    .Some(Error { kind: row.kind, message: message.clone() ?? row.message })
+}
+
+/// The constant of a code in Java's `Errors`, as its logs and messages show it.
+pub fn code_name(code: i16) -> str { if code == 0 { "NONE" } else { known_or_unknown(code).name } }
+
+priv fn known_or_unknown(code: i16) -> Known {
+    known(code) ?? Known { name: "UNKNOWN_SERVER_ERROR", kind: .UnknownServer, message: "The server experienced an unexpected error when processing the request." }
+}
+
+/// The code a broker would send for this error: that of its class, or of the nearest class it extends.
+pub fn Error.code(e: Error) -> i16 { e.kind.code() }
+
+pub fn Kind.code(k: Kind) -> i16 {
+    let at: Option<Kind> = .Some(k)
+    while at is .Some(one) {
+        if own_code(one) is .Some(code) { return code }
+        at = one.parent()
+    }
+    -1
+}
+
+impl Show for Kind {
+    fn show(k: Kind, mut out: str) { out.push(k.name()) }
+}
+
+/// Java's `instanceof`: whether this is `family` or extends it.
+pub fn Kind.is_a(k: Kind, family: Kind) -> bool {
+    let at: Option<Kind> = .Some(k)
+    while at is .Some(one) {
+        if one == family { return true }
+        at = one.parent()
+    }
+    false
+}
+
+pub fn Kind.is_api(k: Kind) -> bool { k.is_a(.Api) }
+/// Trying again may help.
+pub fn Kind.is_retriable(k: Kind) -> bool { k.is_a(.Retriable) }
+/// Trying again may help once the metadata or the coordinator has been looked up again.
+pub fn Kind.is_refresh_retriable(k: Kind) -> bool { k.is_a(.RefreshRetriable) }
+/// The client's picture of the cluster is out of date.
+pub fn Kind.is_invalid_metadata(k: Kind) -> bool { k.is_a(.InvalidMetadata) }
+/// The client is finished, but the application can go on with a new one.
+pub fn Kind.is_application_recoverable(k: Kind) -> bool { k.is_a(.ApplicationRecoverable) }
+pub fn Kind.is_authorization(k: Kind) -> bool { k.is_a(.Authorization) }
+pub fn Kind.is_authentication(k: Kind) -> bool { k.is_a(.Authentication) }

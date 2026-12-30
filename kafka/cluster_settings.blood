@@ -1,0 +1,18 @@
+/// The part of the settings that every client has: which brokers to start from, and how long to be patient.
+namespace kafka.cluster
+
+pub fn of_settings<T: std.Storable>(s: kafka.config.Settings, max_in_flight: u64) -> Cluster<T> {
+    let metadata = Metadata.new(kafka.Backoff { first_ms: s.long("retry.backoff.ms"), most_ms: s.long("retry.backoff.max.ms") }, s.long("metadata.max.age.ms"))
+    metadata.start(s.bootstrap().map({ a => (a.host.clone(), a.port.to_i32()) }))
+    Cluster.new<T>(Options {
+        client_id: s.text("client.id")
+        reconnect: kafka.Backoff { first_ms: s.long("reconnect.backoff.ms"), most_ms: s.long("reconnect.backoff.max.ms") }
+        setup: kafka.Backoff { first_ms: s.long("socket.connection.setup.timeout.ms"), most_ms: s.long("socket.connection.setup.timeout.max.ms") }
+        request_timeout_ms: s.int("request.timeout.ms").to_i64()
+        max_in_flight
+        rebootstrap: s.upper("metadata.recovery.strategy") == "REBOOTSTRAP"
+        rebootstrap_after_ms: s.long("metadata.recovery.rebootstrap.trigger.ms")
+        cluster_check: s.bool("metadata.cluster.check.enable")
+        idle_ms: s.long("connections.max.idle.ms")
+    }, metadata, std.sync.wait_clock_ns())
+}

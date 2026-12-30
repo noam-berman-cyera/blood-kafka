@@ -1,0 +1,121 @@
+namespace kafka.share
+
+const NOBODY: kafka.records.Origin = kafka.records.Origin { producer_id: -1, epoch: -1, sequence: -1, transactional: false }
+
+/// One batch with these offsets, each with its number as value. The records are written one after
+/// the other, so what compaction would have left is put in afterwards.
+fn batch_of(offsets: [i64]) -> Vec<u8> fails { kafka.records.Error } {
+    let building = kafka.records.Building.new(kafka.records.Compression {}, 1 << 20, 1.0, offsets[0])
+    for offset in offsets { let _ = building.append(1_000, .None, .Some(std.bytes.of_str("$offset")), [])? }
+    let bytes = kafka.records.Building.close(move building, NOBODY, .CreateTime, 3).bytes
+    let at = 61u64
+    for offset in offsets {
+        bytes[at + 3] = ((offset - offsets[0]) * 2).to_u8()
+        at += 1 + (bytes[at] / 2).to_u64()
+    }
+    std.bytes.store_u32_be_slice(mut bytes, 23, (offsets[offsets.len() - 1] - offsets[0]).to_u32())
+    let crc = std.hash.crc32c(bytes[21..bytes.len()])
+    std.bytes.store_u32_be_slice(mut bytes, 17, crc)
+    bytes
+}
+
+fn tip_of(topic: str, partition: i32) -> TopicIdPartition { TopicIdPartition { topic_id: kafka.wire.Uuid { hi: 0, lo: 7 }, topic: topic.clone(), partition } }
+
+fn fetched_of(tip: TopicIdPartition, move data: Vec<u8>, acquired: [(i64, i64, i16)]) -> Fetched {
+    let p = kafka.messages.ShareFetchResponse.PartitionData { partition_index: tip.partition, records: .Some(move data) }
+    p.acquired_records = acquired.to_vec().map({ a => kafka.messages.ShareFetchResponse.AcquiredRecords { first_offset: a.0, last_offset: a.1, delivery_count: a.2 } })
+    Fetched.of(1, tip, move p, .None)
+}
+
+fn all_readable(r: Raw) -> Option<Origin> { .None }
+
+/// Offset 12 is of no use.
+fn not_twelve(r: Raw) -> Option<Origin> { if r.offset == 12 { .Some(.Value) } else { .None } }
+
+fn reading(most: u64) -> Reading { Reading { most, check_crcs: true, keeps: false } }
+
+/// `offset*deliveries`, then what is said without the user, then the failure.
+fn shown(mut c: Collected) -> str {
+    let out = std.text.join(c.got.records().map({ r => "${r.offset}*${r.delivery_count}" }), " ")
+    for said in c.got.take_acks() { out.push(" | ${said.acks.ranges().map({ r => "${r.first}-${r.last}:${r.types}" })}") }
+    if c.failure is .Some(.Error { error }) { out.push(" ! ${error.message}") }
+    if c.failure is .Some(.Unreadable { what }) { out.push(" ! ${unreadable<str, i64>(what.origin, what.record)}") }
+    out
+}
+
+test "only what the broker handed to this member is given, and offsets without a record are said back" {
+    let b = Buffer {}
+    b.queue.push(fetched_of(tip_of("t", 0), batch_of([10, 11, 13, 14, 15])?, [(10, 13, 1), (15, 16, 2)]))
+    let first = b.collect(reading(500), all_readable)
+    assert(shown(mut first) == "10*1 11*1 13*1 15*2 | [12-12:[0], 16-16:[0]]")
+}
+
+test "a batch is finished even if that is more than the user wants at once" {
+    let b = Buffer {}
+    let data = batch_of([1, 2, 3])?
+    data.append_move(batch_of([4, 5])?)
+    b.queue.push(fetched_of(tip_of("t", 0), move data, [(1, 5, 1)]))
+    let first = b.collect(reading(2), all_readable)
+    assert(shown(mut first) == "1*1 2*1 3*1")
+    let second = b.collect(reading(2), all_readable)
+    assert(shown(mut second) == "4*1 5*1")
+}
+
+test "a damaged batch is rejected, after the records before it were given" {
+    let b = Buffer {}
+    let data = batch_of([1, 2])?
+    let damaged = batch_of([3, 4])?
+    let last = damaged.len() - 1
+    damaged[last] = damaged[last] ^ 1
+    data.append_move(damaged)
+    data.append_move(batch_of([5])?)
+    b.queue.push(fetched_of(tip_of("t", 0), move data, [(1, 5, 1)]))
+    let first = b.collect(reading(500), all_readable)
+    assert(shown(mut first) == "1*1 2*1")
+    let second = b.collect(reading(500), all_readable)
+    let text = shown(mut second)
+    assert(text.starts_with(" | [3-4:[3]] ! Record batch for partition t-0 at offset 3 is invalid, cause: Record is corrupt (stored crc = "))
+    let third = b.collect(reading(500), all_readable)
+    assert(shown(mut third) == "5*1")
+}
+
+test "a record that cannot be read is released, after the records before it were given" {
+    let b = Buffer {}
+    b.queue.push(fetched_of(tip_of("t", 0), batch_of([11, 12, 13])?, [(11, 13, 1)]))
+    let first = b.collect(reading(500), not_twelve)
+    assert(shown(mut first) == "11*1")
+    let second = b.collect(reading(500), not_twelve)
+    assert(shown(mut second) == " | [12-12:[2]] ! RecordDeserializationException: Error deserializing VALUE for partition t-0 at offset 12. The record has been released.")
+    let third = b.collect(reading(500), not_twelve)
+    assert(shown(mut third) == "13*1")
+}
+
+test "a partition's error is told when there are no records to give first" {
+    let b = Buffer {}
+    b.queue.push(fetched_of(tip_of("t", 0), batch_of([1])?, [(1, 1, 1)]))
+    let denied = fetched_of(tip_of("secret", 0), [], [])
+    denied.error = 29
+    b.queue.push(move denied)
+    let first = b.collect(reading(500), all_readable)
+    assert(shown(mut first) == "1*1")
+    let second = b.collect(reading(500), all_readable)
+    assert(shown(mut second) == " ! Not authorized to access topics: [secret]")
+    let third = b.collect(reading(500), all_readable)
+    assert(shown(mut third) == "")
+}
+
+test "a record is acknowledged once it was given, and only then" {
+    let b = Buffer {}
+    b.queue.push(fetched_of(tip_of("t", 0), batch_of([1, 2, 3])?, [(1, 3, 1)]))
+    let got = b.collect(reading(500), all_readable).got
+    got.acknowledge("t", 0, 2, .Release, false)?
+    assert(!got.is_all_marked())
+    let refused = try { got.acknowledge("t", 0, 4, .Accept, false)? }
+    assert(refused is .Err(_))
+    got.accept_all()
+    assert(got.is_all_marked())
+    let said = got.take_acks()
+    assert(said.len() == 1)
+    assert("${said[0].acks.ranges().map({ r => "${r.first}-${r.last}:${r.types}" })}" == "[1-3:[1, 2, 1]]")
+    assert(got.is_empty())
+}

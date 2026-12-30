@@ -1,0 +1,103 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// Private keys that sign the assertions of OAUTHBEARER.
+namespace kafka.security
+
+enum SigningKey {
+    Rsa { n: std.bigint.BigInt, e: std.bigint.BigInt, p: std.bigint.BigInt, q: std.bigint.BigInt, dp: std.bigint.BigInt, dq: std.bigint.BigInt, q_inverse: std.bigint.BigInt }
+    P256 { secret: [u8; 32] }
+}
+
+const RSA_KEY: str = "2a864886f70d010101"
+const EC_KEY: str = "2a8648ce3d0201"
+const P256_CURVE: str = "2a8648ce3d030107"
+
+/// The key in a PKCS #8 file. `algorithm` is RS256 or ES256, in any case.
+priv fn read_key(pem: str, algorithm: str, passphrase: Option<str>) -> SigningKey fails { Unreadable } {
+    let text = ""
+    for line in pem.lines() { if !line.starts_with("-----") { text.push(line.trim()) } }
+    let der = std.enc.base64_decode_vec_with(text, .Standard, .Lenient) catch { _ => fail Unreadable { why: "it is not base64" } }
+    if passphrase is .Some(password) {
+        if !std.text.is_ascii(password) { fail Unreadable { why: "Password is not ASCII" } }
+        let locked = der_sequence(der)?
+        let scheme = der_items(der_at(locked, 0, DER_SEQUENCE)?)?
+        der = open_with_password(scheme, password, der_at(locked, 1, DER_OCTETS)?)?
+    }
+    let info = der_sequence(der)?
+    if info.len() > 0 && info[0].tag == DER_SEQUENCE { fail Unreadable { why: "it is encrypted, and there is no passphrase" } }
+    let kind = der_items(der_at(info, 1, DER_SEQUENCE)?)?
+    let key = der_sequence(der_at(info, 2, DER_OCTETS)?)?
+    let oid = der_oid_at(kind, 0)?
+    if std.text.eq_ignore_ascii_case(algorithm, "RS256") {
+        if oid != RSA_KEY { fail Unreadable { why: "it is no RSA key" } }
+        let all: Vec<std.bigint.BigInt> = []
+        for i in 1..9 { all.push(der_number(der_at(key, i, DER_INTEGER)?)) }
+        return .Rsa { n: all[0].clone(), e: all[1].clone(), p: all[3].clone(), q: all[4].clone(), dp: all[5].clone(), dq: all[6].clone(), q_inverse: all[7].clone() }
+    }
+    if oid != EC_KEY { fail Unreadable { why: "it is no EC key" } }
+    if der_oid_at(kind, 1)? != P256_CURVE { fail Unreadable { why: "ES256 needs a key on the curve P-256" } }
+    let scalar = der_at(key, 1, DER_OCTETS)?
+    if scalar.len() != 32 { fail Unreadable { why: "it is no key on the curve P-256" } }
+    let secret: [u8; 32] = [0; 32]
+    for i in 0..32 { secret[i] = scalar[i] }
+    .P256 { secret }
+}
+
+/// `base` to the power `exponent`, modulo `n`. Its time depends on its arguments.
+priv fn power(base: std.bigint.BigInt, exponent: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let result = std.bigint.BigInt.one()
+    let bits = std.enc.hex_decode_vec(even_hex(exponent)) ?? []
+    let window = base.rem(n)?
+    for byte in bits {
+        for back in 0..8 {
+            result = result.mul(result).rem(n)?
+            if byte.to_u32() >> (7 - back).to_u32() & 1 == 1 { result = result.mul(window).rem(n)? }
+        }
+    }
+    result
+}
+
+priv fn even_hex(x: std.bigint.BigInt) -> str {
+    let hex = x.to_str_radix(16)
+    if hex.len() % 2 == 1 { "0$hex" } else { hex }
+}
+
+/// The digest of SHA-256 as an RSA signature has it, after its padding.
+const SHA256_DIGEST_INFO: str = "3031300d060960864801650304020105000420"
+
+/// The signature of `text` as a JSON web token has it.
+fn SigningKey.sign(key: SigningKey, text: str) -> Vec<u8> fails { Unreadable } {
+    let digest = std.crypto.sha256(text)
+    match key {
+        .Rsa { n, e, p, q, dp, dq, q_inverse } => {
+            let size = (n.bit_len() + 7) / 8
+            if size < 62 { fail Unreadable { why: "the RSA key is too short" } }
+            let padded = "0001"
+            for _ in 0..size - 54 { padded.push("ff") }
+            padded.push("00$SHA256_DIGEST_INFO${std.enc.hex_str(digest)}")
+            let message = std.bigint.BigInt.parse_radix(padded, 16) ?? std.bigint.BigInt.zero()
+            let signature = signed(message, p, q, dp, dq, q_inverse) ?? fail Unreadable { why: "the RSA key is wrong" }
+            // A fault in one half of the calculation would show the factors of `n` to who gets the result.
+            if (power(signature, e, n) ?? std.bigint.BigInt.zero()) != message { fail Unreadable { why: "the RSA key is wrong" } }
+            let hex = even_hex(signature)
+            while hex.len() < 2 * size { hex = "00$hex" }
+            std.enc.hex_decode_vec(hex) ?? []
+        },
+        .P256 { secret } => {
+            let parts = der_sequence(tls.ecdsa_p256_sign(secret, digest))?
+            let out: Vec<u8> = []
+            for i in 0..2 {
+                let hex = even_hex(der_number(der_at(parts, i, DER_INTEGER)?))
+                while hex.len() < 64 { hex = "00$hex" }
+                for b in std.enc.hex_decode_vec(hex) ?? [] { out.push(b) }
+            }
+            out
+        },
+    }
+}
+
+priv fn signed(m: std.bigint.BigInt, p: std.bigint.BigInt, q: std.bigint.BigInt, dp: std.bigint.BigInt, dq: std.bigint.BigInt, q_inverse: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let one = power(m, dp, p)?
+    let two = power(m, dq, q)?
+    let between = one.add(p).sub(two.rem(p)?).mul(q_inverse).rem(p)?
+    two.add(between.mul(q))
+}

@@ -1,0 +1,472 @@
+producer	bootstrap.servers	LIST	required	HIGH	false	false	
+producer	client.dns.lookup	STRING	'use_all_dns_ips'	MEDIUM	false	-	[use_all_dns_ips, resolve_canonical_bootstrap_servers_only]
+producer	buffer.memory	LONG	'33554432'	HIGH	false	-	[0,...]
+producer	buffer.memory.allocation.strategy	STRING	'full'	MEDIUM	true	-	(case insensitive) [FULL, INCREMENTAL]
+producer	retries	INT	'2147483647'	HIGH	false	-	[0,...,2147483647]
+producer	acks	STRING	'all'	LOW	false	-	[all, -1, 0, 1]
+producer	compression.type	STRING	'none'	HIGH	false	-	[none, gzip, snappy, lz4, zstd]
+producer	compression.gzip.level	INT	'-1'	MEDIUM	false	-	[1,...,9] or -1
+producer	compression.lz4.level	INT	'9'	MEDIUM	false	-	[1,...,17]
+producer	compression.zstd.level	INT	'3'	MEDIUM	false	-	[-131072,...,22]
+producer	batch.size	INT	'16384'	MEDIUM	false	-	[0,...]
+producer	partitioner.adaptive.partitioning.enable	BOOLEAN	'true'	LOW	false	-	-
+producer	partitioner.availability.timeout.ms	LONG	'0'	LOW	false	-	[0,...]
+producer	partitioner.ignore.keys	BOOLEAN	'false'	MEDIUM	false	-	-
+producer	partitioner.rack.aware	BOOLEAN	'false'	LOW	false	-	-
+producer	linger.ms	LONG	'5'	MEDIUM	false	-	[0,...]
+producer	delivery.timeout.ms	INT	'120000'	MEDIUM	false	-	[0,...]
+producer	client.id	STRING	''	MEDIUM	false	-	-
+producer	client.rack	STRING	''	LOW	false	-	-
+producer	send.buffer.bytes	INT	'131072'	MEDIUM	false	-	[-1,...]
+producer	receive.buffer.bytes	INT	'32768'	MEDIUM	false	-	[-1,...]
+producer	max.request.size	INT	'1048576'	MEDIUM	false	-	[0,...]
+producer	reconnect.backoff.ms	LONG	'50'	LOW	false	-	[0,...]
+producer	reconnect.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+producer	retry.backoff.ms	LONG	'100'	LOW	false	-	[0,...]
+producer	retry.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+producer	bootstrap.resolve.timeout.ms	LONG	'0'	HIGH	false	-	[0,...]
+producer	enable.metrics.push	BOOLEAN	'true'	LOW	false	-	-
+producer	max.block.ms	LONG	'60000'	MEDIUM	false	-	[0,...]
+producer	request.timeout.ms	INT	'30000'	MEDIUM	false	-	[0,...]
+producer	metadata.max.age.ms	LONG	'300000'	LOW	false	-	[0,...]
+producer	metadata.max.idle.ms	LONG	'300000'	LOW	false	-	[5000,...]
+producer	metrics.sample.window.ms	LONG	'30000'	LOW	false	-	[0,...]
+producer	metrics.num.samples	INT	'2'	LOW	false	-	[1,...]
+producer	metrics.recording.level	STRING	'INFO'	LOW	false	-	[INFO, DEBUG, TRACE]
+producer	metric.reporters	LIST	'org.apache.kafka.common.metrics.JmxReporter'	LOW	false	true	
+producer	max.in.flight.requests.per.connection	INT	'5'	LOW	false	-	[1,...]
+producer	key.serializer	CLASS	required	HIGH	false	-	-
+producer	value.serializer	CLASS	required	HIGH	false	-	-
+producer	socket.connection.setup.timeout.ms	LONG	'10000'	MEDIUM	false	-	-
+producer	socket.connection.setup.timeout.max.ms	LONG	'30000'	MEDIUM	false	-	-
+producer	connections.max.idle.ms	LONG	'540000'	MEDIUM	false	-	-
+producer	partitioner.class	CLASS	null	MEDIUM	false	-	-
+producer	interceptor.classes	LIST	''	LOW	false	true	
+producer	security.protocol	STRING	'PLAINTEXT'	MEDIUM	false	-	(case insensitive) [SASL_SSL, PLAINTEXT, SSL, SASL_PLAINTEXT]
+producer	security.providers	STRING	null	LOW	false	-	-
+producer	ssl.protocol	STRING	'TLSv1.3'	MEDIUM	false	-	-
+producer	ssl.provider	STRING	null	MEDIUM	false	-	-
+producer	ssl.cipher.suites	LIST	''	LOW	false	true	
+producer	ssl.enabled.protocols	LIST	'TLSv1.2,TLSv1.3'	MEDIUM	false	true	
+producer	ssl.keystore.type	STRING	'JKS'	MEDIUM	false	-	-
+producer	ssl.keystore.location	STRING	null	HIGH	false	-	-
+producer	ssl.keystore.password	PASSWORD	null	HIGH	false	-	-
+producer	ssl.key.password	PASSWORD	null	HIGH	false	-	-
+producer	ssl.keystore.key	PASSWORD	null	HIGH	false	-	-
+producer	ssl.keystore.certificate.chain	PASSWORD	null	HIGH	false	-	-
+producer	ssl.truststore.certificates	PASSWORD	null	HIGH	false	-	-
+producer	ssl.truststore.type	STRING	'JKS'	MEDIUM	false	-	-
+producer	ssl.truststore.location	STRING	null	HIGH	false	-	-
+producer	ssl.truststore.password	PASSWORD	null	HIGH	false	-	-
+producer	ssl.keymanager.algorithm	STRING	'SunX509'	LOW	false	-	-
+producer	ssl.trustmanager.algorithm	STRING	'PKIX'	LOW	false	-	-
+producer	ssl.endpoint.identification.algorithm	STRING	'https'	LOW	false	-	-
+producer	ssl.secure.random.implementation	STRING	null	LOW	false	-	-
+producer	ssl.engine.factory.class	CLASS	null	LOW	false	-	-
+producer	sasl.kerberos.service.name	STRING	null	MEDIUM	false	-	-
+producer	sasl.kerberos.kinit.cmd	STRING	'/usr/bin/kinit'	LOW	false	-	-
+producer	sasl.kerberos.ticket.renew.window.factor	DOUBLE	'0.8'	LOW	false	-	-
+producer	sasl.kerberos.ticket.renew.jitter	DOUBLE	'0.05'	LOW	false	-	-
+producer	sasl.kerberos.min.time.before.relogin	LONG	'60000'	LOW	false	-	-
+producer	sasl.login.refresh.window.factor	DOUBLE	'0.8'	LOW	false	-	[0.5,...,1.0]
+producer	sasl.login.refresh.window.jitter	DOUBLE	'0.05'	LOW	false	-	[0.0,...,0.25]
+producer	sasl.login.refresh.min.period.seconds	SHORT	'60'	LOW	false	-	[0,...,900]
+producer	sasl.login.refresh.buffer.seconds	SHORT	'300'	LOW	false	-	[0,...,3600]
+producer	sasl.mechanism	STRING	'GSSAPI'	MEDIUM	false	-	-
+producer	sasl.jaas.config	PASSWORD	null	MEDIUM	false	-	-
+producer	sasl.client.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+producer	sasl.login.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+producer	sasl.login.class	CLASS	null	MEDIUM	false	-	-
+producer	sasl.login.connect.timeout.ms	INT	null	LOW	false	-	-
+producer	sasl.login.read.timeout.ms	INT	null	LOW	false	-	-
+producer	sasl.login.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+producer	sasl.login.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+producer	sasl.oauthbearer.jwt.retriever.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever'	MEDIUM	false	-	-
+producer	sasl.oauthbearer.jwt.validator.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator'	MEDIUM	false	-	-
+producer	sasl.oauthbearer.scope	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.client.credentials.client.id	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.client.credentials.client.secret	PASSWORD	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.algorithm	STRING	'RS256'	MEDIUM	false	-	(case insensitive) [ES256, RS256]
+producer	sasl.oauthbearer.assertion.claim.aud	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.claim.exp.seconds	INT	'300'	LOW	false	-	[0,...,86400]
+producer	sasl.oauthbearer.assertion.claim.iss	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.claim.jti.include	BOOLEAN	'false'	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.claim.nbf.seconds	INT	'60'	LOW	false	-	[0,...,3600]
+producer	sasl.oauthbearer.assertion.claim.sub	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.file	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.private.key.file	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.private.key.passphrase	PASSWORD	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.assertion.template.file	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.scope.claim.name	STRING	'scope'	LOW	false	-	-
+producer	sasl.oauthbearer.sub.claim.name	STRING	'sub'	LOW	false	-	-
+producer	sasl.oauthbearer.token.endpoint.url	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.jwks.endpoint.url	STRING	null	MEDIUM	false	-	-
+producer	sasl.oauthbearer.jwks.endpoint.refresh.ms	LONG	'3600000'	LOW	false	-	-
+producer	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+producer	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+producer	sasl.oauthbearer.clock.skew.seconds	INT	'30'	LOW	false	-	-
+producer	sasl.oauthbearer.allow.unverified.audience	BOOLEAN	'false'	MEDIUM	false	-	-
+producer	sasl.oauthbearer.expected.audience	LIST	''	HIGH	false	true	
+producer	sasl.oauthbearer.allow.unverified.issuer	BOOLEAN	'false'	MEDIUM	false	-	-
+producer	sasl.oauthbearer.expected.issuer	STRING	null	HIGH	false	-	-
+producer	sasl.oauthbearer.header.urlencode	BOOLEAN	'false'	LOW	false	-	-
+producer	enable.idempotence	BOOLEAN	'true'	LOW	false	-	-
+producer	transaction.timeout.ms	INT	'60000'	LOW	false	-	-
+producer	transactional.id	STRING	null	LOW	false	-	non-empty string
+producer	transaction.two.phase.commit.enable	BOOLEAN	'false'	LOW	false	-	-
+producer	metadata.recovery.strategy	STRING	'rebootstrap'	LOW	false	-	(case insensitive) [REBOOTSTRAP, NONE]
+producer	metadata.recovery.rebootstrap.trigger.ms	LONG	'300000'	LOW	false	-	[0,...]
+producer	metadata.cluster.check.enable	BOOLEAN	'true'	LOW	false	-	-
+producer	config.providers	LIST	''	LOW	false	true	
+consumer	bootstrap.servers	LIST	required	HIGH	false	false	
+consumer	client.dns.lookup	STRING	'use_all_dns_ips'	MEDIUM	false	-	[use_all_dns_ips, resolve_canonical_bootstrap_servers_only]
+consumer	bootstrap.resolve.timeout.ms	LONG	'0'	HIGH	false	-	[0,...]
+consumer	group.id	STRING	null	HIGH	false	-	-
+consumer	group.instance.id	STRING	null	MEDIUM	false	-	non-empty string
+consumer	session.timeout.ms	INT	'45000'	HIGH	false	-	-
+consumer	heartbeat.interval.ms	INT	'3000'	HIGH	false	-	-
+consumer	partition.assignment.strategy	LIST	'org.apache.kafka.clients.consumer.RangeAssignor,org.apache.kafka.clients.consumer.CooperativeStickyAssignor'	MEDIUM	false	true	
+consumer	metadata.max.age.ms	LONG	'300000'	LOW	false	-	[0,...]
+consumer	enable.auto.commit	BOOLEAN	'true'	MEDIUM	false	-	-
+consumer	auto.commit.interval.ms	INT	'5000'	LOW	false	-	[0,...]
+consumer	client.id	STRING	''	LOW	false	-	-
+consumer	client.rack	STRING	''	LOW	false	-	-
+consumer	max.partition.fetch.bytes	INT	'1048576'	HIGH	false	-	[0,...]
+consumer	send.buffer.bytes	INT	'131072'	MEDIUM	false	-	[-1,...]
+consumer	receive.buffer.bytes	INT	'65536'	MEDIUM	false	-	[-1,...]
+consumer	fetch.min.bytes	INT	'1'	HIGH	false	-	[0,...]
+consumer	fetch.max.bytes	INT	'52428800'	MEDIUM	false	-	[0,...]
+consumer	fetch.max.wait.ms	INT	'500'	LOW	false	-	[0,...]
+consumer	reconnect.backoff.ms	LONG	'50'	LOW	false	-	[0,...]
+consumer	reconnect.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+consumer	retry.backoff.ms	LONG	'100'	LOW	false	-	[0,...]
+consumer	retry.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+consumer	enable.metrics.push	BOOLEAN	'true'	LOW	false	-	-
+consumer	auto.offset.reset	STRING	'latest'	MEDIUM	false	-	[latest, earliest, none, by_duration:PnDTnHnMn.nS]
+consumer	check.crcs	BOOLEAN	'true'	LOW	false	-	-
+consumer	metrics.sample.window.ms	LONG	'30000'	LOW	false	-	[0,...]
+consumer	metrics.num.samples	INT	'2'	LOW	false	-	[1,...]
+consumer	metrics.recording.level	STRING	'INFO'	LOW	false	-	[INFO, DEBUG, TRACE]
+consumer	metric.reporters	LIST	'org.apache.kafka.common.metrics.JmxReporter'	LOW	false	true	
+consumer	key.deserializer	CLASS	required	HIGH	false	-	-
+consumer	value.deserializer	CLASS	required	HIGH	false	-	-
+consumer	request.timeout.ms	INT	'30000'	MEDIUM	false	-	[0,...]
+consumer	default.api.timeout.ms	INT	'60000'	MEDIUM	false	-	[0,...]
+consumer	socket.connection.setup.timeout.ms	LONG	'10000'	MEDIUM	false	-	-
+consumer	socket.connection.setup.timeout.max.ms	LONG	'30000'	MEDIUM	false	-	-
+consumer	connections.max.idle.ms	LONG	'540000'	MEDIUM	false	-	-
+consumer	interceptor.classes	LIST	''	LOW	false	true	
+consumer	max.poll.records	INT	'500'	MEDIUM	false	-	[1,...]
+consumer	max.poll.interval.ms	INT	'300000'	MEDIUM	false	-	[1,...]
+consumer	exclude.internal.topics	BOOLEAN	'true'	MEDIUM	false	-	-
+consumer	internal.throw.on.fetch.stable.offset.unsupported	BOOLEAN	'false'	LOW	true	-	-
+consumer	isolation.level	STRING	'read_uncommitted'	MEDIUM	false	-	[read_committed, read_uncommitted]
+consumer	allow.auto.create.topics	BOOLEAN	'true'	MEDIUM	false	-	-
+consumer	group.protocol	STRING	'classic'	HIGH	false	-	(case insensitive) [CONSUMER, CLASSIC]
+consumer	group.remote.assignor	STRING	null	MEDIUM	false	-	-
+consumer	security.providers	STRING	null	LOW	false	-	-
+consumer	security.protocol	STRING	'PLAINTEXT'	MEDIUM	false	-	(case insensitive) [SASL_SSL, PLAINTEXT, SSL, SASL_PLAINTEXT]
+consumer	ssl.protocol	STRING	'TLSv1.3'	MEDIUM	false	-	-
+consumer	ssl.provider	STRING	null	MEDIUM	false	-	-
+consumer	ssl.cipher.suites	LIST	''	LOW	false	true	
+consumer	ssl.enabled.protocols	LIST	'TLSv1.2,TLSv1.3'	MEDIUM	false	true	
+consumer	ssl.keystore.type	STRING	'JKS'	MEDIUM	false	-	-
+consumer	ssl.keystore.location	STRING	null	HIGH	false	-	-
+consumer	ssl.keystore.password	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.key.password	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.keystore.key	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.keystore.certificate.chain	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.truststore.certificates	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.truststore.type	STRING	'JKS'	MEDIUM	false	-	-
+consumer	ssl.truststore.location	STRING	null	HIGH	false	-	-
+consumer	ssl.truststore.password	PASSWORD	null	HIGH	false	-	-
+consumer	ssl.keymanager.algorithm	STRING	'SunX509'	LOW	false	-	-
+consumer	ssl.trustmanager.algorithm	STRING	'PKIX'	LOW	false	-	-
+consumer	ssl.endpoint.identification.algorithm	STRING	'https'	LOW	false	-	-
+consumer	ssl.secure.random.implementation	STRING	null	LOW	false	-	-
+consumer	ssl.engine.factory.class	CLASS	null	LOW	false	-	-
+consumer	sasl.kerberos.service.name	STRING	null	MEDIUM	false	-	-
+consumer	sasl.kerberos.kinit.cmd	STRING	'/usr/bin/kinit'	LOW	false	-	-
+consumer	sasl.kerberos.ticket.renew.window.factor	DOUBLE	'0.8'	LOW	false	-	-
+consumer	sasl.kerberos.ticket.renew.jitter	DOUBLE	'0.05'	LOW	false	-	-
+consumer	sasl.kerberos.min.time.before.relogin	LONG	'60000'	LOW	false	-	-
+consumer	sasl.login.refresh.window.factor	DOUBLE	'0.8'	LOW	false	-	[0.5,...,1.0]
+consumer	sasl.login.refresh.window.jitter	DOUBLE	'0.05'	LOW	false	-	[0.0,...,0.25]
+consumer	sasl.login.refresh.min.period.seconds	SHORT	'60'	LOW	false	-	[0,...,900]
+consumer	sasl.login.refresh.buffer.seconds	SHORT	'300'	LOW	false	-	[0,...,3600]
+consumer	sasl.mechanism	STRING	'GSSAPI'	MEDIUM	false	-	-
+consumer	sasl.jaas.config	PASSWORD	null	MEDIUM	false	-	-
+consumer	sasl.client.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+consumer	sasl.login.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+consumer	sasl.login.class	CLASS	null	MEDIUM	false	-	-
+consumer	sasl.login.connect.timeout.ms	INT	null	LOW	false	-	-
+consumer	sasl.login.read.timeout.ms	INT	null	LOW	false	-	-
+consumer	sasl.login.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+consumer	sasl.login.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+consumer	sasl.oauthbearer.jwt.retriever.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever'	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.jwt.validator.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator'	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.scope	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.client.credentials.client.id	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.client.credentials.client.secret	PASSWORD	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.algorithm	STRING	'RS256'	MEDIUM	false	-	(case insensitive) [ES256, RS256]
+consumer	sasl.oauthbearer.assertion.claim.aud	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.claim.exp.seconds	INT	'300'	LOW	false	-	[0,...,86400]
+consumer	sasl.oauthbearer.assertion.claim.iss	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.claim.jti.include	BOOLEAN	'false'	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.claim.nbf.seconds	INT	'60'	LOW	false	-	[0,...,3600]
+consumer	sasl.oauthbearer.assertion.claim.sub	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.file	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.private.key.file	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.private.key.passphrase	PASSWORD	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.assertion.template.file	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.scope.claim.name	STRING	'scope'	LOW	false	-	-
+consumer	sasl.oauthbearer.sub.claim.name	STRING	'sub'	LOW	false	-	-
+consumer	sasl.oauthbearer.token.endpoint.url	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.jwks.endpoint.url	STRING	null	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.jwks.endpoint.refresh.ms	LONG	'3600000'	LOW	false	-	-
+consumer	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+consumer	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+consumer	sasl.oauthbearer.clock.skew.seconds	INT	'30'	LOW	false	-	-
+consumer	sasl.oauthbearer.allow.unverified.audience	BOOLEAN	'false'	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.expected.audience	LIST	''	HIGH	false	true	
+consumer	sasl.oauthbearer.allow.unverified.issuer	BOOLEAN	'false'	MEDIUM	false	-	-
+consumer	sasl.oauthbearer.expected.issuer	STRING	null	HIGH	false	-	-
+consumer	sasl.oauthbearer.header.urlencode	BOOLEAN	'false'	LOW	false	-	-
+consumer	metadata.recovery.strategy	STRING	'rebootstrap'	LOW	false	-	(case insensitive) [REBOOTSTRAP, NONE]
+consumer	metadata.recovery.rebootstrap.trigger.ms	LONG	'300000'	LOW	false	-	[0,...]
+consumer	metadata.cluster.check.enable	BOOLEAN	'true'	LOW	false	-	-
+consumer	share.acknowledgement.mode	STRING	'implicit'	MEDIUM	false	-	[implicit, explicit]
+consumer	share.acquire.mode	STRING	'BATCH_OPTIMIZED'	MEDIUM	false	-	[batch_optimized, record_limit]
+consumer	config.providers	LIST	''	LOW	false	true	
+admin	bootstrap.servers	LIST	''	HIGH	false	true	
+admin	bootstrap.controllers	LIST	''	HIGH	false	true	
+admin	client.id	STRING	''	MEDIUM	false	-	-
+admin	metadata.max.age.ms	LONG	'300000'	LOW	false	-	[0,...]
+admin	send.buffer.bytes	INT	'131072'	MEDIUM	false	-	[-1,...]
+admin	receive.buffer.bytes	INT	'65536'	MEDIUM	false	-	[-1,...]
+admin	reconnect.backoff.ms	LONG	'50'	LOW	false	-	[0,...]
+admin	reconnect.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+admin	retry.backoff.ms	LONG	'100'	LOW	false	-	[0,...]
+admin	retry.backoff.max.ms	LONG	'1000'	LOW	false	-	[0,...]
+admin	bootstrap.resolve.timeout.ms	LONG	'0'	HIGH	false	-	[0,...]
+admin	enable.metrics.push	BOOLEAN	'false'	LOW	false	-	-
+admin	request.timeout.ms	INT	'30000'	MEDIUM	false	-	[0,...]
+admin	socket.connection.setup.timeout.ms	LONG	'10000'	MEDIUM	false	-	-
+admin	socket.connection.setup.timeout.max.ms	LONG	'30000'	MEDIUM	false	-	-
+admin	connections.max.idle.ms	LONG	'300000'	MEDIUM	false	-	-
+admin	retries	INT	'2147483647'	LOW	false	-	[0,...,2147483647]
+admin	default.api.timeout.ms	INT	'60000'	MEDIUM	false	-	[0,...]
+admin	metrics.sample.window.ms	LONG	'30000'	LOW	false	-	[0,...]
+admin	metrics.num.samples	INT	'2'	LOW	false	-	[1,...]
+admin	metric.reporters	LIST	'org.apache.kafka.common.metrics.JmxReporter'	LOW	false	true	
+admin	metrics.recording.level	STRING	'INFO'	LOW	false	-	[INFO, DEBUG, TRACE]
+admin	client.dns.lookup	STRING	'use_all_dns_ips'	MEDIUM	false	-	[use_all_dns_ips, resolve_canonical_bootstrap_servers_only]
+admin	security.providers	STRING	null	LOW	false	-	-
+admin	security.protocol	STRING	'PLAINTEXT'	MEDIUM	false	-	(case insensitive) [SASL_SSL, PLAINTEXT, SSL, SASL_PLAINTEXT]
+admin	ssl.protocol	STRING	'TLSv1.3'	MEDIUM	false	-	-
+admin	ssl.provider	STRING	null	MEDIUM	false	-	-
+admin	ssl.cipher.suites	LIST	''	LOW	false	true	
+admin	ssl.enabled.protocols	LIST	'TLSv1.2,TLSv1.3'	MEDIUM	false	true	
+admin	ssl.keystore.type	STRING	'JKS'	MEDIUM	false	-	-
+admin	ssl.keystore.location	STRING	null	HIGH	false	-	-
+admin	ssl.keystore.password	PASSWORD	null	HIGH	false	-	-
+admin	ssl.key.password	PASSWORD	null	HIGH	false	-	-
+admin	ssl.keystore.key	PASSWORD	null	HIGH	false	-	-
+admin	ssl.keystore.certificate.chain	PASSWORD	null	HIGH	false	-	-
+admin	ssl.truststore.certificates	PASSWORD	null	HIGH	false	-	-
+admin	ssl.truststore.type	STRING	'JKS'	MEDIUM	false	-	-
+admin	ssl.truststore.location	STRING	null	HIGH	false	-	-
+admin	ssl.truststore.password	PASSWORD	null	HIGH	false	-	-
+admin	ssl.keymanager.algorithm	STRING	'SunX509'	LOW	false	-	-
+admin	ssl.trustmanager.algorithm	STRING	'PKIX'	LOW	false	-	-
+admin	ssl.endpoint.identification.algorithm	STRING	'https'	LOW	false	-	-
+admin	ssl.secure.random.implementation	STRING	null	LOW	false	-	-
+admin	ssl.engine.factory.class	CLASS	null	LOW	false	-	-
+admin	sasl.kerberos.service.name	STRING	null	MEDIUM	false	-	-
+admin	sasl.kerberos.kinit.cmd	STRING	'/usr/bin/kinit'	LOW	false	-	-
+admin	sasl.kerberos.ticket.renew.window.factor	DOUBLE	'0.8'	LOW	false	-	-
+admin	sasl.kerberos.ticket.renew.jitter	DOUBLE	'0.05'	LOW	false	-	-
+admin	sasl.kerberos.min.time.before.relogin	LONG	'60000'	LOW	false	-	-
+admin	sasl.login.refresh.window.factor	DOUBLE	'0.8'	LOW	false	-	[0.5,...,1.0]
+admin	sasl.login.refresh.window.jitter	DOUBLE	'0.05'	LOW	false	-	[0.0,...,0.25]
+admin	sasl.login.refresh.min.period.seconds	SHORT	'60'	LOW	false	-	[0,...,900]
+admin	sasl.login.refresh.buffer.seconds	SHORT	'300'	LOW	false	-	[0,...,3600]
+admin	sasl.mechanism	STRING	'GSSAPI'	MEDIUM	false	-	-
+admin	sasl.jaas.config	PASSWORD	null	MEDIUM	false	-	-
+admin	sasl.client.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+admin	sasl.login.callback.handler.class	CLASS	null	MEDIUM	false	-	-
+admin	sasl.login.class	CLASS	null	MEDIUM	false	-	-
+admin	sasl.login.connect.timeout.ms	INT	null	LOW	false	-	-
+admin	sasl.login.read.timeout.ms	INT	null	LOW	false	-	-
+admin	sasl.login.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+admin	sasl.login.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+admin	sasl.oauthbearer.jwt.retriever.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever'	MEDIUM	false	-	-
+admin	sasl.oauthbearer.jwt.validator.class	CLASS	'org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator'	MEDIUM	false	-	-
+admin	sasl.oauthbearer.scope	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.client.credentials.client.id	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.client.credentials.client.secret	PASSWORD	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.algorithm	STRING	'RS256'	MEDIUM	false	-	(case insensitive) [ES256, RS256]
+admin	sasl.oauthbearer.assertion.claim.aud	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.claim.exp.seconds	INT	'300'	LOW	false	-	[0,...,86400]
+admin	sasl.oauthbearer.assertion.claim.iss	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.claim.jti.include	BOOLEAN	'false'	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.claim.nbf.seconds	INT	'60'	LOW	false	-	[0,...,3600]
+admin	sasl.oauthbearer.assertion.claim.sub	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.file	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.private.key.file	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.private.key.passphrase	PASSWORD	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.assertion.template.file	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.scope.claim.name	STRING	'scope'	LOW	false	-	-
+admin	sasl.oauthbearer.sub.claim.name	STRING	'sub'	LOW	false	-	-
+admin	sasl.oauthbearer.token.endpoint.url	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.jwks.endpoint.url	STRING	null	MEDIUM	false	-	-
+admin	sasl.oauthbearer.jwks.endpoint.refresh.ms	LONG	'3600000'	LOW	false	-	-
+admin	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms	LONG	'10000'	LOW	false	-	-
+admin	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms	LONG	'100'	LOW	false	-	-
+admin	sasl.oauthbearer.clock.skew.seconds	INT	'30'	LOW	false	-	-
+admin	sasl.oauthbearer.allow.unverified.audience	BOOLEAN	'false'	MEDIUM	false	-	-
+admin	sasl.oauthbearer.expected.audience	LIST	''	HIGH	false	true	
+admin	sasl.oauthbearer.allow.unverified.issuer	BOOLEAN	'false'	MEDIUM	false	-	-
+admin	sasl.oauthbearer.expected.issuer	STRING	null	HIGH	false	-	-
+admin	sasl.oauthbearer.header.urlencode	BOOLEAN	'false'	LOW	false	-	-
+admin	metadata.recovery.strategy	STRING	'rebootstrap'	LOW	false	-	(case insensitive) [REBOOTSTRAP, NONE]
+admin	metadata.recovery.rebootstrap.trigger.ms	LONG	'300000'	LOW	false	-	[0,...]
+admin	metadata.cluster.check.enable	BOOLEAN	'true'	LOW	false	-	-
+admin	config.providers	LIST	''	LOW	false	true	
+class	key.serializer	org.apache.kafka.common.serialization.BooleanSerializer
+class	key.serializer	org.apache.kafka.common.serialization.ByteArraySerializer
+class	key.serializer	org.apache.kafka.common.serialization.ByteBufferSerializer
+class	key.serializer	org.apache.kafka.common.serialization.BytesSerializer
+class	key.serializer	org.apache.kafka.common.serialization.DoubleSerializer
+class	key.serializer	org.apache.kafka.common.serialization.FloatSerializer
+class	key.serializer	org.apache.kafka.common.serialization.IntegerSerializer
+class	key.serializer	org.apache.kafka.common.serialization.ListSerializer
+class	key.serializer	org.apache.kafka.common.serialization.LongSerializer
+class	key.serializer	org.apache.kafka.common.serialization.ShortSerializer
+class	key.serializer	org.apache.kafka.common.serialization.StringSerializer
+class	key.serializer	org.apache.kafka.common.serialization.UUIDSerializer
+class	key.serializer	org.apache.kafka.common.serialization.VoidSerializer
+class	value.serializer	org.apache.kafka.common.serialization.BooleanSerializer
+class	value.serializer	org.apache.kafka.common.serialization.ByteArraySerializer
+class	value.serializer	org.apache.kafka.common.serialization.ByteBufferSerializer
+class	value.serializer	org.apache.kafka.common.serialization.BytesSerializer
+class	value.serializer	org.apache.kafka.common.serialization.DoubleSerializer
+class	value.serializer	org.apache.kafka.common.serialization.FloatSerializer
+class	value.serializer	org.apache.kafka.common.serialization.IntegerSerializer
+class	value.serializer	org.apache.kafka.common.serialization.ListSerializer
+class	value.serializer	org.apache.kafka.common.serialization.LongSerializer
+class	value.serializer	org.apache.kafka.common.serialization.ShortSerializer
+class	value.serializer	org.apache.kafka.common.serialization.StringSerializer
+class	value.serializer	org.apache.kafka.common.serialization.UUIDSerializer
+class	value.serializer	org.apache.kafka.common.serialization.VoidSerializer
+class	key.deserializer	org.apache.kafka.common.serialization.BooleanDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.ByteArrayDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.ByteBufferDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.BytesDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.DoubleDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.FloatDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.IntegerDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.ListDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.LongDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.ShortDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.StringDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.UUIDDeserializer
+class	key.deserializer	org.apache.kafka.common.serialization.VoidDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.BooleanDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.ByteArrayDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.ByteBufferDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.BytesDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.DoubleDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.FloatDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.IntegerDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.ListDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.LongDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.ShortDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.StringDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.UUIDDeserializer
+class	value.deserializer	org.apache.kafka.common.serialization.VoidDeserializer
+class	partitioner.class	org.apache.kafka.clients.producer.RoundRobinPartitioner
+class	partition.assignment.strategy	org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+class	partition.assignment.strategy	org.apache.kafka.clients.consumer.RangeAssignor
+class	partition.assignment.strategy	org.apache.kafka.clients.consumer.RoundRobinAssignor
+class	partition.assignment.strategy	org.apache.kafka.clients.consumer.StickyAssignor
+class	metric.reporters	org.apache.kafka.common.metrics.JmxReporter
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.authenticator.AbstractLogin$DefaultLoginCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.authenticator.SaslClientCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.authenticator.SaslServerCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.kerberos.KerberosClientCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.oauthbearer.OAuthBearerValidatorCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerSaslClientCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredLoginCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredValidatorCallbackHandler
+class	sasl.client.callback.handler.class	org.apache.kafka.common.security.plain.internals.PlainServerCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.authenticator.AbstractLogin$DefaultLoginCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.authenticator.SaslClientCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.authenticator.SaslServerCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.kerberos.KerberosClientCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.oauthbearer.OAuthBearerValidatorCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerSaslClientCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredLoginCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredValidatorCallbackHandler
+class	sasl.login.callback.handler.class	org.apache.kafka.common.security.plain.internals.PlainServerCallbackHandler
+class	sasl.login.class	org.apache.kafka.common.security.authenticator.DefaultLogin
+class	sasl.login.class	org.apache.kafka.common.security.kerberos.KerberosLogin
+class	sasl.login.class	org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerRefreshingLogin
+class	sasl.oauthbearer.jwt.retriever.class	org.apache.kafka.common.security.oauthbearer.ClientCredentialsJwtRetriever
+class	sasl.oauthbearer.jwt.retriever.class	org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever
+class	sasl.oauthbearer.jwt.retriever.class	org.apache.kafka.common.security.oauthbearer.FileJwtRetriever
+class	sasl.oauthbearer.jwt.retriever.class	org.apache.kafka.common.security.oauthbearer.JwtBearerJwtRetriever
+class	sasl.oauthbearer.jwt.validator.class	org.apache.kafka.common.security.oauthbearer.BrokerJwtValidator
+class	sasl.oauthbearer.jwt.validator.class	org.apache.kafka.common.security.oauthbearer.ClientJwtValidator
+class	sasl.oauthbearer.jwt.validator.class	org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator
+class	ssl.engine.factory.class	org.apache.kafka.common.security.ssl.CommonNameLoggingSslEngineFactory
+class	ssl.engine.factory.class	org.apache.kafka.common.security.ssl.DefaultSslEngineFactory
+duration	PT1H	3600	0
+duration	P1D	86400	0
+duration	p1dt2h3m4.5s	93784	500000000
+duration	PT0S	0	0
+duration	PT1M-30S	30	0
+duration	PT-1M90.25S	30	250000000
+duration	PT1.S	1	0
+duration	PT1,5S	1	500000000
+duration	PT0.000000001S	0	1
+duration	-PT-1.5S	1	500000000
+duration	PT-0.5S	-1	500000000
+duration	PT-0.5S	-1	500000000
+duration	-PT0.5S	-1	500000000
+duration	-P1DT1S	-86401	0
+duration	+PT+5S	5	0
+duration	P106751991167300DT15H30M7S	9223372036854775807	0
+duration	PT1M-0.5S	59	500000000
+address	a:1	a	1
+address	[::1]:9092	::1	9092
+address	::1:9092	::1	9092
+address	PLAINTEXT://b.c-d_e:65535	b.c-d_e	65535
+address	://f:0	f	0
+address	:9092		9092
+address	[g:9	g	9
+address	h]:9	h	9
+address	x%y://1.2.3.4:0080	1.2.3.4	80
+address	[fe80::1%en0]:1	fe80::1%en0	1
+double	0.0
+double	-0.0
+double	1.0
+double	0.1
+double	-2.5
+double	0.001
+double	9.9E-4
+double	9999999.0
+double	1.0E7
+double	1.23456789E7
+double	1.5E-10
+double	1.0E300
+double	-2.2250738585072014E-308
+double	1.7976931348623157E308
+double	1.2345678901234568E17
+double	0.30000000000000004
+double	1.0E22
+double	1.0E23
+double	NaN
+double	-Infinity

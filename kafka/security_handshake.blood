@@ -1,0 +1,162 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// Authentication on a connection, after the answer to `ApiVersionsRequest`: which requests to send,
+/// what their answers mean, and when to authenticate again.
+namespace kafka.security
+
+/// The ids from here to the largest are kept for authentication, so that an answer to it is never
+/// taken for an answer to another request. `ApiVersionsRequest` before it has the first.
+pub const FIRST_CORRELATION: i32 = 2147483640
+
+pub enum Step {
+    /// Send this, then give the next frame that arrives.
+    Send { bytes: Vec<u8> }
+    /// Give the next frame that arrives.
+    Wait
+    /// While authenticating again: the answer to a request that was sent before. Give the next frame.
+    Other { frame: Vec<u8> }
+    /// `again_in_ms` is when to authenticate again, counted from now. None is never.
+    Done { again_in_ms: Option<i64> }
+}
+
+@derive(Copy, Eq)
+enum Phase { Shaking, Exchanging, ClientDone, Over }
+
+pub struct Handshake {
+    client: Client
+    client_id: str
+    correlation: i32
+    /// None when the broker has no `SaslAuthenticateRequest`: tokens then go without a header.
+    authenticate: Option<i16>
+    handshake: i16
+    again: bool
+    /// From 0 to 1, for the time of the next authentication.
+    draw: f64
+    phase: Phase = .Shaking
+    lifetime_ms: i64 = 0
+}
+
+/// `again` is true on a connection that is already in use. It then needs no new `ApiVersionsRequest`.
+pub fn Handshake.new(move client: Client, versions: kafka.net.Versions, client_id: str, again: bool, draw: f64) -> Handshake {
+    let shake = versions.newest(kafka.messages.SaslHandshakeRequest.API, "SASL_HANDSHAKE") ?? 0
+    let authenticate = (try versions.newest(kafka.messages.SaslAuthenticateRequest.API, "SASL_AUTHENTICATE")).ok()
+    Handshake {
+        client: move client
+        client_id: client_id.clone()
+        correlation: if again { FIRST_CORRELATION } else { FIRST_CORRELATION + 1 }
+        authenticate
+        handshake: shake
+        again
+        draw
+    }
+}
+
+priv fn broken(why: str) -> kafka.Error { kafka.Error { kind: .IllegalSaslState, message: why.clone() } }
+
+/// The first bytes to send.
+pub fn Handshake.begin(h: Handshake) -> Vec<u8> fails { kafka.Error } {
+    let q = kafka.messages.SaslHandshakeRequest { mechanism: h.client.mechanism.name() }
+    kafka.net.encode(q, h.handshake, h.correlation, h.client_id) catch { e => fail broken("$e") }
+}
+
+enum Reading { Answer { frame: Vec<u8> }, Unrelated { frame: Vec<u8> } }
+
+/// Whether `frame` answers the last request, whose name and version are for the message only.
+priv fn relate(h: Handshake, move frame: Vec<u8>, name: str, version: i16, header: i16) -> Reading fails { kafka.Error } {
+    if frame.len() < 4 { return .Unrelated(frame) }
+    let id = std.bytes.load_u32_be(frame, 0).to_i32()
+    if id == h.correlation { return .Answer(frame) }
+    if id < FIRST_CORRELATION { return .Unrelated(frame) }
+    fail kafka.Error {
+        kind: .CorrelationIdMismatch
+        message: "Correlation id for response ($id) does not match request (${h.correlation}), request header: RequestHeader(apiKey=$name, apiVersion=$version, clientId=${h.client_id}, correlationId=${h.correlation}, headerVersion=$header)"
+    }
+}
+
+/// What to do with a frame that is no answer to the last request.
+priv fn unrelated(h: Handshake, move frame: Vec<u8>) -> Step fails { kafka.Error } {
+    if h.again { return .Other(frame) }
+    fail broken("Invalid SASL mechanism response, server may be expecting a different protocol")
+}
+
+/// Takes the next frame that arrived, without its length.
+pub fn Handshake.take(mut h: Handshake, move frame: Vec<u8>) -> Step fails { kafka.Error } {
+    let phase = h.phase
+    h.phase = .Over
+    let step = match phase {
+        .Shaking => take_handshake(mut h, move frame)?,
+        .Exchanging | .ClientDone => take_token(mut h, move frame, phase == .ClientDone)?,
+        .Over => fail kafka.Error { kind: .IllegalState, message: "SASL handshake has already failed" },
+    }
+    match step {
+        .Other => { h.phase = phase },
+        .Send => {
+            h.phase = .Exchanging
+            h.correlation = next_correlation(h)
+        },
+        .Wait => { h.phase = .ClientDone },
+        .Done => {},
+    }
+    step
+}
+
+priv fn take_handshake(mut h: Handshake, move frame: Vec<u8>) -> Step fails { kafka.Error } {
+    let own = match relate(h, move frame, "SASL_HANDSHAKE", h.handshake, 1)? {
+        .Unrelated(other) => return unrelated(h, move other)?,
+        .Answer(own) => own,
+    }
+    let answer: Option<kafka.messages.SaslHandshakeResponse> = read_answer(own.clone(), kafka.messages.SaslHandshakeRequest.API, h.handshake, h.correlation)
+    let .Some(said) = answer else { return unrelated(h, move own)? }
+    let mechanism = h.client.mechanism.name()
+    let enabled = "[${std.text.join(said.mechanisms, ", ")}]"
+    match said.error_code {
+        0 => token_step(mut h, [])?,
+        33 => fail kafka.Error { kind: .UnsupportedSaslMechanism, message: "Client SASL mechanism '$mechanism' not enabled in the server, enabled mechanisms are $enabled" },
+        34 => fail broken("Unexpected handshake request with client mechanism $mechanism, enabled mechanisms are $enabled"),
+        code => fail broken("Unknown error code ${kafka.code_name(code)}, client mechanism is $mechanism, enabled mechanisms are $enabled"),
+    }
+}
+
+priv fn read_answer<R: kafka.wire.Message>(move frame: Vec<u8>, api: kafka.wire.Api, version: i16, correlation: i32) -> Option<R> {
+    let answer = kafka.net.decode<R>(move frame, api, version, correlation) catch { _ => return .None }
+    .Some(answer)
+}
+
+priv fn take_token(mut h: Handshake, move frame: Vec<u8>, client_done: bool) -> Step fails { kafka.Error } {
+    let token = match h.authenticate {
+        .None => frame,
+        .Some(version) => {
+            let own = match relate(h, move frame, "SASL_AUTHENTICATE", version, if version >= 2 { 2 } else { 1 })? {
+                .Unrelated(other) => return unrelated(h, move other)?,
+                .Answer(own) => own,
+            }
+            let answer: Option<kafka.messages.SaslAuthenticateResponse> = read_answer(own.clone(), kafka.messages.SaslAuthenticateRequest.API, version, h.correlation)
+            let .Some(said) = answer else { return unrelated(h, move own)? }
+            if kafka.error_with(said.error_code, said.error_message) is .Some(e) { fail e }
+            if said.session_lifetime_ms > 0 { h.lifetime_ms = said.session_lifetime_ms }
+            said.auth_bytes
+        },
+    }
+    if client_done || h.client.is_complete() { return done(h) }
+    token_step(mut h, token)?
+}
+
+/// Lets the mechanism answer `token`. The server still has to accept what it is sent last.
+priv fn token_step(mut h: Handshake, token: [u8]) -> Step fails { kafka.Error } {
+    let .Some(answer) = h.client.answer(token)? else { return if h.client.is_complete() { done(h) } else { .Wait } }
+    let .Some(version) = h.authenticate else {
+        let out = kafka.wire.Writer.new()
+        out.int32(answer.len().to_i32())
+        out.raw(answer)
+        return .Send(kafka.wire.Writer.into_vec(move out))
+    }
+    let q = kafka.messages.SaslAuthenticateRequest { auth_bytes: answer }
+    .Send(kafka.net.encode(q, version, next_correlation(h), h.client_id) catch { e => fail broken("$e") })
+}
+
+priv fn next_correlation(h: Handshake) -> i32 { if h.correlation == 2147483647 { FIRST_CORRELATION } else { h.correlation + 1 } }
+
+/// Between 85% and 95% of the session's time, so that clients do not all come back at once.
+priv fn done(h: Handshake) -> Step {
+    if h.lifetime_ms <= 0 { return .Done(.None) }
+    .Done(.Some((h.lifetime_ms.to_f64() * (0.85 + h.draw * 0.10)).to_i64()))
+}

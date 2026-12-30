@@ -1,0 +1,312 @@
+/// Topics and their partitions.
+namespace kafka.admin
+
+pub struct NewTopic {
+    pub name: str
+    /// The brokers decide if there is no number.
+    pub partitions: Option<i32> = .None
+    pub replication: Option<i16> = .None
+    /// The brokers of each partition, by its number, instead of the two numbers.
+    pub assignments: Vec<(i32, Vec<i32>)> = []
+    pub configs: Vec<(str, Option<str>)> = []
+}
+
+pub struct CreateTopicsOptions {
+    pub timeout_ms: Option<i32> = .None
+    /// Checks the request and creates nothing.
+    pub validate_only: bool = false
+    pub retry_on_quota_violation: bool = true
+}
+
+@derive(Eq, Show)
+pub struct CreatedTopic { pub id: kafka.wire.Uuid, pub partitions: i32, pub replication: i16, pub configs: Vec<ConfigEntry> }
+
+/// Creates topics. A topic that was created can have an error instead of its settings, if the client may not see them.
+pub fn create_topics(topics: [NewTopic], options: CreateTopicsOptions = CreateTopicsOptions {}) -> std.OrderedMap<str, Result<Result<CreatedTopic, kafka.Error>, kafka.Error>> needs { Admin } {
+    let wanted: std.OrderedMap<str, NewTopic> = std.OrderedMap.new()
+    for t in topics { if !wanted.contains(t.name) { wanted.insert(t.name.clone(), t.clone()) } }
+    run(job("createTopics", options.timeout_ms), wanted.keys(), { name => at_controller(name) }, { peer, names => try {
+        peer.ask(Rpc.of(kafka.messages.CreateTopicsRequest.API, "CREATE_TOPICS"), { version => try {
+            let asked: Vec<kafka.messages.CreateTopicsRequest.CreatableTopic> = []
+            for name in names { if wanted.get_cloned(name) is .Some(t) { asked.push(creatable(t)) } }
+            if version < 4 {
+                let vague: Vec<str> = []
+                for t in asked { if t.assignments.len() == 0 && (t.num_partitions == -1 || t.replication_factor == -1) { vague.push(t.name.clone()) } }
+                if vague.len() > 0 { need_version(version, 4, "default partitions/replication for topics [${std.text.join(vague, ",")}]", "CREATE_TOPICS")? }
+            }
+            kafka.messages.CreateTopicsRequest { topics: asked, timeout_ms: peer.timeout_ms, validate_only: options.validate_only }
+        } })?
+    } }, { answer, names, mut out => try {
+        let got = answer.read<kafka.messages.CreateTopicsResponse>()?
+        for t in got.topics { answer.check_controller(t.error_code)? }
+        for t in got.topics { out.settle(t.name, t.error_code, t.error_message, options.retry_on_quota_violation, created(t)) }
+        out.fail_rest(names, { name => no_topic_result(name) })
+    } })
+}
+
+priv fn at_controller(topic: str) -> Spot {
+    if topic.is_empty() { .Nowhere(bad_topic("name", topic)) } else { .At(.Controller) }
+}
+
+priv fn bad_topic(what: str, topic: str) -> kafka.Error {
+    kafka.Error { kind: .InvalidTopic, message: "The given topic $what '$topic' cannot be represented in a request." }
+}
+
+priv fn no_topic_result(topic: str) -> str { "The controller response did not contain a result for topic $topic" }
+
+priv fn creatable(t: NewTopic) -> kafka.messages.CreateTopicsRequest.CreatableTopic {
+    kafka.messages.CreateTopicsRequest.CreatableTopic {
+        name: t.name.clone(), num_partitions: t.partitions ?? -1, replication_factor: t.replication ?? -1
+        assignments: t.assignments.map({ one => kafka.messages.CreateTopicsRequest.CreatableReplicaAssignment { partition_index: one.0, broker_ids: one.1.clone() } })
+        configs: t.configs.map({ one => kafka.messages.CreateTopicsRequest.CreatableTopicConfig { name: one.0.clone(), value: one.1.clone() } })
+    }
+}
+
+priv fn created(t: kafka.messages.CreateTopicsResponse.CreatableTopicResult) -> Result<CreatedTopic, kafka.Error> {
+    if kafka.error_of(t.topic_config_error_code) is .Some(e) { return .Err(e) }
+    if t.num_partitions == -1 { return .Err(kafka.Error { kind: .UnsupportedVersion, message: "Topic metadata and configs in CreateTopics response not supported" }) }
+    let configs = (t.configs.clone() ?? []).map({ c => ConfigEntry { name: c.name.clone(), value: c.value.clone(), source: ConfigSource.of(c.config_source), sensitive: c.is_sensitive, read_only: c.read_only } })
+    .Ok(CreatedTopic { id: t.topic_id, partitions: t.num_partitions, replication: t.replication_factor, configs })
+}
+
+pub struct ChangeTopicsOptions { pub timeout_ms: Option<i32> = .None, pub retry_on_quota_violation: bool = true }
+
+pub fn delete_topics(names: [str], options: ChangeTopicsOptions = ChangeTopicsOptions {}) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } {
+    run(job("deleteTopics", options.timeout_ms), names, { name => at_controller(name) }, { peer, names => try {
+        peer.ask(Rpc.of(kafka.messages.DeleteTopicsRequest.API, "DELETE_TOPICS"), { version => .Ok(if version >= 6 {
+            kafka.messages.DeleteTopicsRequest { timeout_ms: peer.timeout_ms, topics: names.to_vec().map({ name => kafka.messages.DeleteTopicsRequest.DeleteTopicState { name: .Some(name.clone()) } }) }
+        } else { kafka.messages.DeleteTopicsRequest { timeout_ms: peer.timeout_ms, topic_names: names.to_vec() } }) })?
+    } }, { answer, names, mut out => try {
+        let got = answer.read<kafka.messages.DeleteTopicsResponse>()?
+        for t in got.responses { answer.check_controller(t.error_code)? }
+        for t in got.responses { if t.name is .Some(name) { out.settle(name, t.error_code, t.error_message, options.retry_on_quota_violation, ()) } }
+        out.fail_rest(names, { name => no_topic_result(name) })
+    } })
+}
+
+pub fn delete_topics_by_id(ids: [kafka.wire.Uuid], options: ChangeTopicsOptions = ChangeTopicsOptions {}) -> std.OrderedMap<kafka.wire.Uuid, Result<(), kafka.Error>> needs { Admin } {
+    run(job("deleteTopics", options.timeout_ms), ids, { id => if id == kafka.wire.NO_UUID { .Nowhere(bad_topic("ID", "$id")) } else { .At(.Controller) } }, { peer, ids => try {
+        peer.ask(Rpc.of(kafka.messages.DeleteTopicsRequest.API, "DELETE_TOPICS"), { version => .Ok(kafka.messages.DeleteTopicsRequest {
+            timeout_ms: peer.timeout_ms, topics: ids.to_vec().map({ id => kafka.messages.DeleteTopicsRequest.DeleteTopicState { topic_id: id } })
+        }) })?
+    } }, { answer, ids, mut out => try {
+        let got = answer.read<kafka.messages.DeleteTopicsResponse>()?
+        for t in got.responses { answer.check_controller(t.error_code)? }
+        for t in got.responses { out.settle(t.topic_id, t.error_code, t.error_message, options.retry_on_quota_violation, ()) }
+        out.fail_rest(ids, { id => no_topic_result("$id") })
+    } })
+}
+
+@derive(Eq, Show)
+pub struct TopicListing { pub name: str, pub id: kafka.wire.Uuid, pub internal: bool }
+
+pub struct ListTopicsOptions { pub timeout_ms: Option<i32> = .None, pub list_internal: bool = false }
+
+pub fn list_topics(options: ListTopicsOptions = ListTopicsOptions {}) -> Vec<TopicListing> needs { Admin } fails { kafka.Error } {
+    run_one(job("listTopics", options.timeout_ms), .Any, { peer => try { peer.ask(all_topics(), { _ => .Ok(kafka.messages.MetadataRequest { topics: .None }) })? } }, { answer => try {
+        let found: Vec<TopicListing> = []
+        for t in answer.read<kafka.messages.MetadataResponse>()?.topics {
+            if !t.is_internal || options.list_internal { found.push(TopicListing { name: t.name.clone() ?? "", id: t.topic_id, internal: t.is_internal }) }
+        }
+        found
+    } })?
+}
+
+priv fn all_topics() -> Rpc { Rpc.of(kafka.messages.MetadataRequest.API, "METADATA").from_version(1) }
+
+@derive(Eq, Show)
+pub struct PartitionDescription {
+    pub partition: i32
+    pub leader: Option<kafka.cluster.Node>
+    pub replicas: Vec<kafka.cluster.Node>
+    pub isr: Vec<kafka.cluster.Node>
+    /// Replicas that may lead although they are not in sync, if the broker tells them.
+    pub eligible_leader_replicas: Option<Vec<kafka.cluster.Node>>
+    pub last_known_eligible_leader_replicas: Option<Vec<kafka.cluster.Node>>
+}
+
+@derive(Eq, Show)
+pub struct TopicDescription {
+    pub name: str
+    pub id: kafka.wire.Uuid
+    pub internal: bool
+    pub partitions: Vec<PartitionDescription>
+    pub authorized_operations: Option<Vec<AclOperation>>
+}
+
+pub struct DescribeTopicsOptions {
+    pub timeout_ms: Option<i32> = .None
+    pub include_authorized_operations: bool = false
+    pub partition_limit_per_response: i32 = 2000
+}
+
+pub fn describe_topics(names: [str], options: DescribeTopicsOptions = DescribeTopicsOptions {}) -> std.OrderedMap<str, Result<TopicDescription, kafka.Error>> needs { Admin } {
+    let results: std.OrderedMap<str, Result<TopicDescription, kafka.Error>> = std.OrderedMap.new()
+    // Keeps the order in which the topics were given.
+    for name in names { results.insert(name.clone(), .Err(bad_topic("name", name))) }
+    let left = results.keys().filter({ name => !name.is_empty() })
+    if left.len() == 0 { return results }
+    let cluster = describe_cluster(DescribeClusterOptions { timeout_ms: options.timeout_ms }) catch { e => {
+        for name in left { results.insert(name.clone(), .Err(e.clone())) }
+        return results
+    } }
+    let nodes = cluster.nodes
+    left.sort()
+    let work = job("describeTopicPartitions", options.timeout_ms)
+    let begun: Option<TopicDescription> = .None
+    while left.len() > 0 {
+        let got = try { ask_partitions(work, left, begun, options)? } catch { e => {
+            let rest = if e.kind.is_a(.UnsupportedVersion) { describe_with_metadata(left, options) } else { std.OrderedMap.new() }
+            for name in left { results.insert(name.clone(), rest.get_cloned(name) ?? .Err(e.clone())) }
+            return results
+        } }
+        let next: Option<str> = if got.next_cursor is .Some(at) { .Some(at.topic_name.clone()) } else { .None }
+        let unfinished: Option<TopicDescription> = .None
+        for t in got.topics {
+            let name = t.name.clone() ?? ""
+            if kafka.error_of(t.error_code) is .Some(e) {
+                results.insert(name.clone(), .Err(e))
+                left.retain({ one => one != name })
+                if next == .Some(name) { next = .None }
+                continue
+            }
+            let now = described(t, nodes, options.include_authorized_operations)
+            if begun is .Some(old) && old.name == name {
+                let more = old.clone()
+                more.partitions.append_move(now.partitions)
+                begun = .Some(more)
+                continue
+            }
+            if next == .Some(name.clone()) {
+                unfinished = .Some(now)
+                continue
+            }
+            left.retain({ one => one != name })
+            results.insert(name, .Ok(now))
+        }
+        if begun is .Some(old) && next != .Some(old.name.clone()) {
+            left.retain({ one => one != old.name })
+            results.insert(old.name.clone(), .Ok(old.clone()))
+            begun = .None
+        }
+        if unfinished.is_some() { begun = unfinished }
+    }
+    results
+}
+
+priv fn ask_partitions(work: Job, names: [str], begun: Option<TopicDescription>, options: DescribeTopicsOptions) -> kafka.messages.DescribeTopicPartitionsResponse needs { Admin } fails { kafka.Error } {
+    run_one(work, .Any, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeTopicPartitionsRequest.API, "DESCRIBE_TOPIC_PARTITIONS"), { _ => .Ok(kafka.messages.DescribeTopicPartitionsRequest {
+            topics: names.to_vec().map({ name => kafka.messages.DescribeTopicPartitionsRequest.TopicRequest { name: name.clone() } })
+            response_partition_limit: options.partition_limit_per_response
+            cursor: if begun is .Some(t) { .Some(kafka.messages.DescribeTopicPartitionsRequest.Cursor { topic_name: t.name.clone(), partition_index: t.partitions.len().to_i32() }) } else { .None }
+        }) })?
+    } }, { answer => try { answer.read<kafka.messages.DescribeTopicPartitionsResponse>()? } })?
+}
+
+priv fn described(t: kafka.messages.DescribeTopicPartitionsResponse.DescribeTopicPartitionsResponseTopic, nodes: [kafka.cluster.Node], has_operations: bool) -> TopicDescription {
+    TopicDescription {
+        name: t.name.clone() ?? "", id: t.topic_id, internal: t.is_internal
+        partitions: t.partitions.map({ p => PartitionDescription {
+            partition: p.partition_index, leader: known_node(p.leader_id, nodes)
+            replicas: nodes_of(p.replica_nodes, nodes), isr: nodes_of(p.isr_nodes, nodes)
+            eligible_leader_replicas: .Some(nodes_of(p.eligible_leader_replicas ?? [], nodes))
+            last_known_eligible_leader_replicas: .Some(nodes_of(p.last_known_elr ?? [], nodes))
+        } })
+        authorized_operations: if has_operations { operations_of(t.topic_authorized_operations) } else { .None }
+    }
+}
+
+priv fn known_node(id: i32, nodes: [kafka.cluster.Node]) -> Option<kafka.cluster.Node> {
+    for n in nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn nodes_of(ids: [i32], nodes: [kafka.cluster.Node]) -> Vec<kafka.cluster.Node> {
+    ids.to_vec().map({ id => known_node(id, nodes) ?? kafka.cluster.Node { id, host: "", port: -1 } })
+}
+
+/// For brokers before 3.7. The oldest cannot be kept from creating a topic that is asked for by name, so these are asked for all.
+priv fn describe_with_metadata(names: [str], options: DescribeTopicsOptions) -> std.OrderedMap<str, Result<TopicDescription, kafka.Error>> needs { Admin } {
+    let work = job("describeTopics", options.timeout_ms)
+    let got = try { run_one(work, .Any, { peer => try {
+        let has_choice = (try peer.version(all_topics().from_version(4))).is_ok()
+        peer.ask(all_topics(), { _ => .Ok(kafka.messages.MetadataRequest {
+            topics: if has_choice { .Some(names.to_vec().map({ name => kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some(name.clone()) } })) } else { .None }
+            allow_auto_topic_creation: !has_choice, include_topic_authorized_operations: has_choice && options.include_authorized_operations
+        }) })?
+    } }, { answer => try { answer.read<kafka.messages.MetadataResponse>()? } })? }
+    let results: std.OrderedMap<str, Result<TopicDescription, kafka.Error>> = std.OrderedMap.new()
+    for name in names {
+        results.insert(name.clone(), match got {
+            .Err(e) => .Err(e.clone())
+            .Ok(m) => match m.topics.find_index({ t => t.name is .Some(n) && n == name }) {
+                .Some(i) => described_by_metadata(m.topics[i], m.brokers)
+                .None => .Err(kafka.Error { kind: .UnknownTopicOrPartition, message: "Topic $name not found." })
+            }
+        })
+    }
+    results
+}
+
+priv fn described_by_metadata(t: kafka.messages.MetadataResponse.MetadataResponseTopic, brokers: [kafka.messages.MetadataResponse.MetadataResponseBroker]) -> Result<TopicDescription, kafka.Error> {
+    if kafka.error_of(t.error_code) is .Some(e) { return .Err(e) }
+    let nodes = brokers.to_vec().map({ b => node_of_broker(b) })
+    let partitions = t.partitions.map({ p => PartitionDescription {
+        partition: p.partition_index, leader: known_node(p.leader_id, nodes), replicas: nodes_of(p.replica_nodes, nodes), isr: nodes_of(p.isr_nodes, nodes)
+        eligible_leader_replicas: .None, last_known_eligible_leader_replicas: .None
+    } })
+    partitions.sort_by_key({ p => p.partition })
+    .Ok(TopicDescription { name: t.name.clone() ?? "", id: t.topic_id, internal: t.is_internal, partitions, authorized_operations: operations_of(t.topic_authorized_operations) })
+}
+
+priv fn node_of_broker(b: kafka.messages.MetadataResponse.MetadataResponseBroker) -> kafka.cluster.Node {
+    kafka.cluster.Node { id: b.node_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() }
+}
+
+pub fn describe_topics_by_id(ids: [kafka.wire.Uuid], options: DescribeTopicsOptions = DescribeTopicsOptions {}) -> std.OrderedMap<kafka.wire.Uuid, Result<TopicDescription, kafka.Error>> needs { Admin } {
+    run(job("describeTopicsWithIds", options.timeout_ms), ids, { id => if id == kafka.wire.NO_UUID { .Nowhere(bad_topic("id", "$id")) } else { .At(.Any) } }, { peer, ids => try {
+        peer.ask(all_topics(), { version => try {
+            need_version(version, 4, "allowAutoTopicCreation", "METADATA")?
+            need_version(version, 12, "null topic names", "METADATA")?
+            kafka.messages.MetadataRequest {
+                topics: .Some(ids.to_vec().map({ id => kafka.messages.MetadataRequest.MetadataRequestTopic { topic_id: id, name: .None } }))
+                allow_auto_topic_creation: false, include_topic_authorized_operations: options.include_authorized_operations
+            }
+        } })?
+    } }, { answer, ids, mut out => try {
+        let got = answer.read<kafka.messages.MetadataResponse>()?
+        for id in ids {
+            match got.topics.find_index({ t => t.topic_id == id && t.name.is_some() }) {
+                .Some(i) => match described_by_metadata(got.topics[i], got.brokers) { .Ok(t) => out.done(id, t), .Err(e) => out.fail(id, e) }
+                .None => out.fail(id, kafka.Error { kind: .UnknownTopicId, message: "TopicId $id not found." })
+            }
+        }
+    } })
+}
+
+pub struct NewPartitions {
+    /// How many there will be, with those that there are.
+    pub total: i32
+    /// The brokers of each new one, if the brokers are not to decide.
+    pub assignments: Option<Vec<Vec<i32>>> = .None
+}
+
+pub fn create_partitions(wanted: std.OrderedMap<str, NewPartitions>, options: CreateTopicsOptions = CreateTopicsOptions {}) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } {
+    run(job("createPartitions", options.timeout_ms), wanted.keys(), { _ => .At(.Controller) }, { peer, names => try {
+        peer.ask(Rpc.of(kafka.messages.CreatePartitionsRequest.API, "CREATE_PARTITIONS"), { _ => .Ok(kafka.messages.CreatePartitionsRequest {
+            timeout_ms: peer.timeout_ms, validate_only: options.validate_only
+            topics: names.to_vec().map({ name =>
+                let new = wanted.get_cloned(name) ?? NewPartitions { total: 0 }
+                let assignments: Option<Vec<kafka.messages.CreatePartitionsRequest.CreatePartitionsAssignment>> = .None
+                if new.assignments is .Some(all) { assignments = .Some(all.map({ ids => kafka.messages.CreatePartitionsRequest.CreatePartitionsAssignment { broker_ids: ids.clone() } })) }
+                kafka.messages.CreatePartitionsRequest.CreatePartitionsTopic { name: name.clone(), count: new.total, assignments }
+            })
+        }) })?
+    } }, { answer, names, mut out => try {
+        let got = answer.read<kafka.messages.CreatePartitionsResponse>()?
+        for t in got.results { answer.check_controller(t.error_code)? }
+        for t in got.results { out.settle(t.name, t.error_code, t.error_message, options.retry_on_quota_violation, ()) }
+        out.fail_rest(names, { name => no_topic_result(name) })
+    } })
+}

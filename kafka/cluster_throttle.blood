@@ -1,0 +1,24 @@
+/// How long a broker wants no more requests, for any answer that is not read here.
+namespace kafka.cluster
+
+/// It is the first field, except in the answers about tokens, where it is the last, and in `OffsetDelete`, where it follows
+/// the error. A Produce answer has it after its partitions, so the producer looks for itself. Before the versions named
+/// here the broker has done the waiting already.
+fn throttle_of(key: i16, version: i16, is_flexible: bool, frame: [u8]) -> i32 {
+    let since: i16 = match key {
+        0 | 17 | 18 | 27 | 36 | 55 | 83 | 84 | 85 | 86 | 87 => return 0
+        1 => 8
+        3 => 6
+        8 | 9 => 4
+        2 | 11 | 19 => 3
+        10 | 12 | 13 | 14 | 15 | 16 | 20 | 23 | 32 => 2
+        21 | 22 | 24 | 25 | 26 | 28 | 29 | 30 | 31 | 33 | 34 | 35 | 37 | 38 | 39 | 40 | 41 | 42 => 1
+        _ => 0
+    }
+    if version < since { return 0 }
+    let start: u64 = if is_flexible { 5 } else { 4 }
+    let end = frame.len() - (if is_flexible { 1 } else { 0 })
+    let at = match key { 38 | 39 | 40 | 41 => if end >= 4 { end - 4 } else { return 0 }, 47 => start + 2, _ => start }
+    if at + 4 > frame.len() { return 0 }
+    std.bytes.load_u32_be(frame, at).to_i32()
+}

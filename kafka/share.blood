@@ -1,0 +1,122 @@
+/// The share consumer: what Java's `KafkaShareConsumer` does. The members of a share group work on
+/// the records of a topic together, each record by one of them at a time, and say of each what became
+/// of it. `provide { kafka.ShareConsumer.Live(settings) }` starts a member, and the functions below use it.
+namespace kafka
+
+/// One member of a share group. One thread uses it; only `ShareConsumer.wakeup` gives something for another one.
+pub service ShareConsumer {
+    /// Does one thing. The functions below are easier to use; a layer that wraps this sees every call.
+    fn ask(move ask: kafka.share.Ask) -> kafka.share.Answer fails { Error };
+    /// Something that lets another thread end a call that waits.
+    fn wakeup() -> kafka.share.Wakeup;
+}
+
+/// Its own thread and connections. The end of the layer closes it, for at most 30 seconds.
+///
+/// ```blood
+/// provide { kafka.ShareConsumer.Live([("bootstrap.servers", "localhost:9092"), ("group.id", "mail")]) } {
+///     kafka.ShareConsumer.subscribe(["orders"])?
+///     while true { for r in kafka.ShareConsumer.poll<str, str>(100)? { .. } }
+/// }
+/// ```
+pub layer ShareConsumer.Live(settings: Vec<(str, str)>): ShareConsumer needs { kafka.Host, std.sys.Threads } fails { Error } {
+    let client: kafka.share.Client = kafka.share.Client.live(settings)?
+    defer kafka.share.Client.release(move client)
+    fn ask(move ask: kafka.share.Ask) -> kafka.share.Answer fails { Error } { client.ask(move ask)? }
+    fn wakeup() -> kafka.share.Wakeup { client.wakeup() }
+}
+
+/// The same with a cluster in memory, for tests of programs that use Kafka. `broker.shares` has the group's settings.
+pub layer ShareConsumer.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>): ShareConsumer
+    needs { kafka.Host, std.sys.Threads } fails { Error } {
+    let client: kafka.share.Client = kafka.share.Client.in_memory(settings, broker)?
+    defer kafka.share.Client.release(move client)
+    fn ask(move ask: kafka.share.Ask) -> kafka.share.Answer fails { Error } { client.ask(move ask)? }
+    fn wakeup() -> kafka.share.Wakeup { client.wakeup() }
+}
+
+/// Which topics to read, instead of those before. An empty list is `unsubscribe`. The member joins the group in its next `poll`.
+pub fn ShareConsumer.subscribe(topics: [str]) needs { ShareConsumer } fails { Error } { let _ = ShareConsumer.ask(.Subscribe { topics: topics.to_vec() })? }
+
+/// Leaves the group, and waits until it knows, for at most `default.api.timeout.ms`.
+pub fn ShareConsumer.unsubscribe() needs { ShareConsumer } fails { Error } { ShareConsumer.subscribe([])? }
+
+pub fn ShareConsumer.subscription() -> Vec<str> needs { ShareConsumer } fails { Error } {
+    match move ShareConsumer.ask(.Subscription)? { .Subscription { topics } => topics, _ => [] }
+}
+
+/// The next records, or none when there are none in this time. `str`, `i64` and the other types of
+/// `kafka.Deserializer` can be a key or a value; `Option` of them where it can be missing.
+///
+/// Every record of the last poll is accepted by this one, unless `share.acknowledgement.mode` is
+/// `explicit`: then it fails until something was said about each of them. A record that cannot be
+/// read as these types ends the poll that reaches it with `Unreadable`, and is released.
+pub fn ShareConsumer.poll<K: Deserializer + std.Storable, V: Deserializer + std.Storable>(wait_ms: i64) -> Vec<kafka.share.Record<K, V>>
+    needs { ShareConsumer } fails { Error, kafka.share.Unreadable } {
+    match move ShareConsumer.ask(.Poll { wait_ms, check: { r => kafka.share.check_types<K, V>(r) } })? {
+        .Records { records } => {
+            let out: Vec<kafka.share.Record<K, V>> = []
+            for r in records { out.push(kafka.share.decoded<K, V>(r)?) }
+            out
+        }
+        .Unreadable { origin, record } => fail kafka.share.unreadable<K, V>(origin, record)
+        _ => []
+    }
+}
+
+/// Says what became of a record of the last poll. The broker hears it with the next `poll` or commit;
+/// until then a later word replaces this one. Only with `share.acknowledgement.mode=explicit`.
+pub fn ShareConsumer.acknowledge<K, V>(record: kafka.share.Record<K, V>, what: kafka.share.AcknowledgeType) needs { ShareConsumer } fails { Error } {
+    let _ = ShareConsumer.ask(.Acknowledge { topic: record.topic.clone(), partition: record.partition, offset: record.offset, what, by_number: false })?
+}
+
+/// The same for a record that the last poll could not read, which there is no `Record` of.
+pub fn ShareConsumer.acknowledge_offset(topic: str, partition: i32, offset: i64, what: kafka.share.AcknowledgeType) needs { ShareConsumer } fails { Error } {
+    let _ = ShareConsumer.ask(.Acknowledge { topic: topic.clone(), partition, offset, what, by_number: true })?
+}
+
+/// Tells the broker everything that was said about records, and waits for what it makes of it: each partition has
+/// its own result. `None` as the wait is `default.api.timeout.ms`.
+pub fn ShareConsumer.commit_sync(wait_ms: Option<i64>) -> Vec<kafka.share.Committed> needs { ShareConsumer } fails { Error } {
+    match move ShareConsumer.ask(.CommitSync { wait_ms })? { .Committed { results } => results, _ => [] }
+}
+
+/// The same without a wait. `committed` has the results.
+pub fn ShareConsumer.commit_async() needs { ShareConsumer } fails { Error } { let _ = ShareConsumer.ask(.CommitAsync)? }
+
+/// Whether to keep the results of all acknowledgements for `committed`. They are not kept at first.
+pub fn ShareConsumer.watch_commits(is_on: bool) needs { ShareConsumer } fails { Error } { let _ = ShareConsumer.ask(.Watch { is_on })? }
+
+/// What became of acknowledgements since the last look, in the order in which it was known. New results come
+/// here during `poll`, `commit_sync`, `commit_async` and `close`, where Java calls its callback.
+pub fn ShareConsumer.committed() -> Vec<kafka.share.Committed> needs { ShareConsumer } fails { Error } {
+    match move ShareConsumer.ask(.Committed)? { .Committed { results } => results, _ => [] }
+}
+
+/// How long this member may work on the records of the last poll before others get them, if a broker has told.
+pub fn ShareConsumer.acquisition_lock_timeout_ms() -> Option<i32> needs { ShareConsumer } fails { Error } {
+    match move ShareConsumer.ask(.LockTimeout)? { .LockTimeout { ms } => ms, _ => .None }
+}
+
+/// Tells the broker what was said about records, gives the others back, leaves the group and ends the connections,
+/// for at most this long; `None` is 30 seconds. A second close does nothing; other calls fail from now on.
+pub fn ShareConsumer.close(wait_ms: Option<i64>) needs { ShareConsumer } fails { Error } { let _ = ShareConsumer.ask(.Close { wait_ms: wait_ms ?? kafka.share.CLOSE_MS })? }
+
+/// Every metric with its value now: the same names, groups and tags as in Java.
+pub fn ShareConsumer.metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> needs { ShareConsumer } {
+    match move ShareConsumer.ask(.Metrics)? catch { _ => .Done } { .Metrics { all } => all, _ => [] }
+}
+
+/// Adds a metric of the program to those that the brokers can ask for. `stat` says what becomes of the values that `record_metric` brings.
+pub fn ShareConsumer.register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat) needs { ShareConsumer } {
+    let _ = ShareConsumer.ask(.RegisterMetric { name: name.clone(), stat })? catch { _ => .Done }
+}
+
+pub fn ShareConsumer.record_metric(name: kafka.metrics.Name, value: f64) needs { ShareConsumer } { let _ = ShareConsumer.ask(.RecordMetric { name: name.clone(), value })? catch { _ => .Done } }
+
+pub fn ShareConsumer.unregister_metric(name: kafka.metrics.Name) needs { ShareConsumer } { let _ = ShareConsumer.ask(.UnregisterMetric { name: name.clone() })? catch { _ => .Done } }
+
+/// The id under which the brokers know the metrics of this consumer. `None` if no broker has given one in time.
+pub fn ShareConsumer.client_instance_id(wait_ms: i64) -> Option<kafka.wire.Uuid> needs { ShareConsumer } fails { Error } {
+    match move ShareConsumer.ask(.InstanceId { wait_ms })? { .InstanceId { id } => id, _ => .None }
+}

@@ -1,0 +1,661 @@
+/// Which node to ask for records and to tell what became of them, and what the answers mean. The
+/// rules are derived from Apache Kafka 4.4.0 (Apache License 2.0), `ShareConsumeRequestManager`.
+namespace kafka.share
+
+@derive(Copy, Eq, Show)
+enum Commit { Async, Sync, Close }
+
+/// What has to be known of a request when its answer comes.
+enum Sent {
+    Fetch { is_renewal: bool, is_final: bool, places: Vec<(kafka.wire.Uuid, i32)> }
+    Acknowledge { kind: Commit, id: u64, is_renewal: bool, places: Vec<(kafka.wire.Uuid, i32)> }
+}
+
+enum Request {
+    Fetch { request: kafka.messages.ShareFetchRequest }
+    Acknowledge { request: kafka.messages.ShareAcknowledgeRequest }
+}
+
+struct Outgoing { node: i32, request: Request, sent: Sent }
+
+/// Acknowledgements that go to one node outside of a fetch, until each of them got a result.
+struct Acking {
+    kind: Commit
+    /// Which tally counts the results; 0 for `Async`, where each counts for itself.
+    id: u64
+    to_send: Held = Held {}
+    /// They go again.
+    incomplete: Held = Held {}
+    in_flight: Held = Held {}
+    deadline: i64
+    timeout_ms: i64
+    failures: i64 = 0
+    not_before: i64 = 0
+    is_sent: bool = false
+    is_processed: bool = false
+}
+
+fn Acking.is_empty(a: Acking) -> bool { a.to_send.is_empty() && a.incomplete.is_empty() && a.in_flight.is_empty() }
+
+fn Acking.is_pending(a: Acking) -> bool { if a.kind == .Close { !a.is_processed } else { !a.is_empty() } }
+
+/// Results that are reported together, when the last one is there.
+struct Tally { id: u64, kind: Commit, left: u64, parts: Vec<Outcome> = [] }
+
+/// What is under way for one node.
+struct Lane { async: Option<Acking> = .None, sync: Vec<Acking> = [], close: Option<Acking> = .None }
+
+struct Requests {
+    who: Asking
+    /// Known once the coordinator let the member in.
+    has_member: bool = false
+    /// The partitions to read. With `RecordLimit` the one that was asked last moves to the end.
+    assigned: Vec<kafka.cluster.TopicPartition> = []
+    sessions: std.OrderedMap<i32, Session> = std.OrderedMap.new()
+    /// Nodes that have not answered. Each gets one request at a time.
+    busy: std.Set<i32> = std.Set.new()
+    wants_records: bool = false
+    /// With `RecordLimit`, the only node that is asked for records.
+    record_node: Option<i32> = .None
+    leaders: std.Map<TopicIdPartition, (i32, i32)> = std.Map.new()
+    ids: std.Map<kafka.cluster.TopicPartition, TopicIdPartition> = std.Map.new()
+    /// Names of what was asked for, for when the metadata forgets them before the answer comes.
+    names: std.Map<(kafka.wire.Uuid, i32), str> = std.Map.new()
+    /// Acknowledgements for the next fetch, by node, and those in the last one.
+    to_send: std.OrderedMap<i32, Held> = std.OrderedMap.new()
+    in_flight: std.OrderedMap<i32, Held> = std.OrderedMap.new()
+    lanes: std.OrderedMap<i32, Lane> = std.OrderedMap.new()
+    tallies: Vec<Tally> = []
+    last_id: u64 = 0
+    buffer: Buffer = Buffer {}
+    /// Nodes whose records the user still works on: their sessions have to stay.
+    user_nodes: Vec<i32> = []
+    /// The user wants to hear what became of acknowledgements.
+    is_watched: bool = false
+    ended: Vec<Ended> = []
+    /// Answered `commit_sync`s.
+    committed: Vec<(u64, Vec<Outcome>)> = []
+    is_closing: bool = false
+    is_closed: bool = false
+    facts: Vec<Fact> = []
+    dice: kafka.Dice
+}
+
+fn Requests.new(move who: Asking, seed: u64) -> Requests { Requests { who, dice: kafka.Dice.new(seed) } }
+
+fn result(tip: TopicIdPartition, acks: Acks, error: Option<kafka.Error>) -> Outcome { Outcome { tip: tip.clone(), acks: acks.clone(), error: error.clone() } }
+
+fn Requests.note_failed(mut r: Requests, acks: Acks) { r.facts.push(.NotAcknowledged { count: acks.len() }) }
+
+/// These are on their way to a node with a session.
+fn Requests.note_sent(mut r: Requests, good: [(i32, Held)]) { for (_, held) in good { for acks in held.all.values() { r.facts.push(.Acknowledged { count: acks.len() }) } } }
+
+fn broken_answer() -> Option<kafka.Error> { .Some(problem(.InvalidRecordState, "Acknowledgement not successful due to invalid response from broker")) }
+
+fn Requests.tell(mut r: Requests, move parts: Vec<Outcome>, may_renew: bool, lock_ms: Option<i32>) {
+    if r.is_watched || may_renew { r.ended.push(Ended { parts, may_renew, lock_ms }) }
+}
+
+fn Requests.tell_one(mut r: Requests, tip: TopicIdPartition, acks: Acks, error: Option<kafka.Error>) { r.tell([result(tip, acks, error)], true, .None) }
+
+fn Requests.settle(mut r: Requests, kind: Commit, id: u64, one: Outcome, may_renew: bool, lock_ms: Option<i32>) {
+    if kind == .Async {
+        r.tell([one.clone()], may_renew, lock_ms)
+        return
+    }
+    let .Some(i) = r.tallies.find_index({ t => t.id == id }) else { return }
+    r.tallies[i].parts.push(one.clone())
+    r.tallies[i].left -= 1
+    if r.tallies[i].left > 0 { return }
+    let done = r.tallies.remove(i) catch { _ => return }
+    let parts: Vec<Outcome> = []
+    for tip in hash_order(done.parts.map({ p => p.tip.clone() })) { for p in done.parts { if p.tip == tip { parts.push(p.clone()) } } }
+    r.tell(parts.clone(), may_renew, lock_ms)
+    if kind == .Sync { r.committed.push((id, parts)) }
+}
+
+fn ascending(move ids: Vec<i32>) -> Vec<i32> {
+    ids.sort()
+    ids
+}
+
+fn Requests.node_ids(r: Requests) -> Vec<i32> { ascending(r.sessions.keys()) }
+
+/// Where the partition is read from now. Nothing when it is not known, and then the metadata is asked for.
+fn Requests.locate(mut r: Requests, tp: kafka.cluster.TopicPartition, mut known: kafka.cluster.Metadata) -> Option<TopicIdPartition> {
+    let tip = if r.ids.lookup(tp) is .Some(t) { t.clone() } else {
+        let id = if known.topic(tp.topic) is .Some(t) { t.id } else { kafka.wire.NO_UUID }
+        if id == kafka.wire.NO_UUID {
+            known.want(false)
+            return .None
+        }
+        let new = TopicIdPartition { topic_id: id, topic: tp.topic.clone(), partition: tp.partition }
+        r.ids.insert(tp.clone(), new.clone())
+        new
+    }
+    let is_known = if r.leaders.lookup(tip) is .Some(l) { known.node(l.0).is_some() } else { false }
+    if !is_known {
+        let leader = known.leader(tp)
+        let .Some(node) = leader.node else {
+            known.want(false)
+            let _ = r.leaders.remove(tip)
+            return .None
+        }
+        r.leaders.insert(tip.clone(), (node.id, leader.epoch ?? -1))
+    }
+    .Some(tip)
+}
+
+/// Why this node cannot take the acknowledgement.
+fn Requests.misplaced(r: Requests, node: i32, tip: TopicIdPartition, mut known: kafka.cluster.Metadata) -> Option<kafka.Error> {
+    if r.leaders.lookup(tip) is .Some(l) && known.node(l.0).is_some() { return broker_error(if l.0 != node { NOT_LEADER } else { NETWORK_EXCEPTION }) }
+    if known.leader(tip.tp()).node is .Some(leader) {
+        if leader.id != node { return broker_error(NOT_LEADER) }
+    } else { known.want(false) }
+    broker_error(NETWORK_EXCEPTION)
+}
+
+/// The user polls and got everything. `said` goes with the next fetch.
+fn Requests.want_records(mut r: Requests, said: [Said]) {
+    r.wants_records = true
+    for one in said {
+        let held = r.to_send.remove(one.node) ?? Held {}
+        held.add(one.tip, one.acks)
+        let _ = r.to_send.insert(one.node, held.clone())
+    }
+}
+
+/// By node, and what of it cannot be sent because there is no session.
+fn Requests.split(r: Requests, said: [Said]) -> (Vec<(i32, Held)>, Vec<(i32, Held)>) {
+    let by_node: std.OrderedMap<i32, Held> = std.OrderedMap.new()
+    for one in said {
+        let held = by_node.remove(one.node) ?? Held {}
+        held.add(one.tip, one.acks)
+        let _ = by_node.insert(one.node, held.clone())
+    }
+    let good: Vec<(i32, Held)> = []
+    let lost: Vec<(i32, Held)> = []
+    for node in ascending(by_node.keys()) {
+        let .Some(held) = by_node.remove(node) else { continue }
+        if r.sessions.contains(node) { good.push((node, held.clone())) } else { lost.push((node, held.clone())) }
+    }
+    (good, lost)
+}
+
+fn Requests.new_tally(mut r: Requests, kind: Commit, left: u64) -> u64 {
+    r.last_id += 1
+    if left > 0 { r.tallies.push(Tally { id: r.last_id, kind, left }) }
+    r.last_id
+}
+
+/// The answer comes in `committed`, under the number that this gives.
+fn Requests.commit_sync(mut r: Requests, said: [Said], deadline: i64, mut known: kafka.cluster.Metadata, now: i64) -> u64 {
+    let (good, lost) = r.split(said)
+    let count = 0u64
+    for (_, held) in good { count += held.all.len() }
+    for (_, held) in lost { count += held.all.len() }
+    let id = r.new_tally(.Sync, count)
+    r.note_sent(good)
+    if count == 0 { r.committed.push((id, [])) }
+    for (node, held) in good {
+        let lane = r.lanes.remove(node) ?? Lane {}
+        lane.sync.push(Acking { kind: .Sync, id, to_send: held.clone(), deadline, timeout_ms: deadline - now })
+        let _ = r.lanes.insert(node, lane.clone())
+    }
+    for (node, held) in lost { for tip in held.order() {
+        let error = r.misplaced(node, tip, mut known)
+        r.settle(.Sync, id, result(tip, held.all.get_cloned(tip) ?? Acks {}, error), true, .None)
+    } }
+    id
+}
+
+fn Requests.commit_async(mut r: Requests, said: [Said], deadline: i64, mut known: kafka.cluster.Metadata, now: i64) {
+    let (good, lost) = r.split(said)
+    r.note_sent(good)
+    for (node, held) in good {
+        let lane = r.lanes.remove(node) ?? Lane {}
+        let acking = std.mem.replace(mut lane.async, .None) ?? Acking { kind: .Async, id: 0, deadline, timeout_ms: deadline - now }
+        for (tip, acks) in held.all.entries() { acking.to_send.add(tip, acks) }
+        lane.async = .Some(acking.clone())
+        let _ = r.lanes.insert(node, lane.clone())
+    }
+    for (node, held) in lost { r.lose(node, held, mut known) }
+}
+
+fn Requests.lose(mut r: Requests, node: i32, held: Held, mut known: kafka.cluster.Metadata) {
+    for tip in held.order() {
+        let error = r.misplaced(node, tip, mut known)
+        r.tell_one(tip, held.all.get_cloned(tip) ?? Acks {}, error)
+    }
+}
+
+/// Ends every session, with the last acknowledgements. `is_closed` says when that is over.
+fn Requests.close(mut r: Requests, said: [Said], deadline: i64, mut known: kafka.cluster.Metadata, now: i64) {
+    if r.is_closing { return }
+    r.is_closing = true
+    let all = said.to_vec()
+    for node in ascending(r.to_send.keys()) {
+        let .Some(held) = r.to_send.get_cloned(node) else { continue }
+        for (tip, acks) in held.all.entries() { all.push(Said { tip: tip.clone(), node, acks: acks.clone() }) }
+    }
+    let (good, lost) = r.split(all)
+    let count = 0u64
+    for (_, held) in good { count += held.all.len() }
+    let id = r.new_tally(.Close, count)
+    r.note_sent(good)
+    for node in r.node_ids() {
+        let held = Held {}
+        for (at, one) in good { if at == node { held = one.clone() } }
+        let lane = r.lanes.remove(node) ?? Lane {}
+        lane.close = .Some(Acking { kind: .Close, id, to_send: held, deadline, timeout_ms: deadline - now })
+        let _ = r.lanes.insert(node, lane.clone())
+    }
+    for (node, held) in lost { r.lose(node, held, mut known) }
+}
+
+/// The requests that are due. The first word goes to acknowledgements outside of fetches.
+fn Requests.poll(mut r: Requests, mut known: kafka.cluster.Metadata, now: i64) -> Vec<Outgoing> {
+    if !r.has_member {
+        if r.is_closing { r.is_closed = true }
+        return []
+    }
+    let out = r.acknowledge(mut known, now)
+    if out.len() > 0 || r.clean() { return out }
+    if r.is_closing {
+        r.is_closed = true
+        return out
+    }
+    if r.wants_records { r.fetch(mut known) } else { out }
+}
+
+/// How long until an acknowledgement goes again.
+fn Requests.wait_ms(r: Requests, now: i64) -> i64 {
+    let wait = i64.MAX
+    for (node, lane) in r.lanes.entries() {
+        if r.busy.contains(node) { continue }
+        for one in lane.all() { if one.is_pending() && one.not_before > now { wait = std.num.min<i64>(wait, one.not_before - now) } }
+    }
+    wait
+}
+
+fn Lane.all(l: Lane) -> Vec<Acking> {
+    let out = l.sync.clone()
+    if l.async is .Some(a) { out.push(a.clone()) }
+    if l.close is .Some(a) { out.push(a.clone()) }
+    out
+}
+
+fn Requests.acknowledge(mut r: Requests, mut known: kafka.cluster.Metadata, now: i64) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    for node in ascending(r.lanes.keys()) {
+        if r.busy.contains(node) { continue }
+        let .Some(lane) = r.lanes.remove(node) else { continue }
+        // The others wait for the asynchronous ones, so that the broker hears things in their order.
+        let goes_on = true
+        if std.mem.replace(mut lane.async, .None) is .Some(a) {
+            let one = a
+            goes_on = r.start(node, mut one, mut known, now, mut out)
+            lane.async = .Some(move one)
+        }
+        if goes_on && !r.busy.contains(node) {
+            if lane.sync.len() > 0 {
+                for i in 0..lane.sync.len() {
+                    if r.busy.contains(node) { break }
+                    let _ = r.start(node, mut lane.sync[i], mut known, now, mut out)
+                }
+            } else if std.mem.replace(mut lane.close, .None) is .Some(a) {
+                let one = a
+                let _ = r.start(node, mut one, mut known, now, mut out)
+                lane.close = .Some(move one)
+            }
+        }
+        let _ = r.lanes.insert(node, lane.clone())
+    }
+    out
+}
+
+/// Whether what comes after it may go, which it may not while this waits to go again.
+fn Requests.start(mut r: Requests, node: i32, mut a: Acking, mut known: kafka.cluster.Metadata, now: i64, mut out: Vec<Outgoing>) -> bool {
+    if !a.is_pending() { return true }
+    if a.failures > 0 && now >= a.deadline {
+        for (tip, acks) in a.incomplete.take_all() {
+            r.note_failed(acks)
+            r.settle(a.kind, a.id, result(tip, acks, broker_error(TIMED_OUT)), true, .None)
+        }
+        a.start_over(now)
+        return true
+    }
+    if a.is_sent || now < a.not_before { return false }
+    let session = r.sessions.remove(node) ?? Session {}
+    let is_there = known.node(node).is_some()
+    if is_there && a.kind == .Close { session.epoch = FINAL_EPOCH }
+    let is_again = !a.incomplete.is_empty()
+    let acks = if is_again { a.incomplete.take_all() } else { a.to_send.take_all() }
+    let made: Option<kafka.messages.ShareAcknowledgeRequest> = if is_there { session.acknowledge(r.who, acks) } else { .None }
+    let _ = r.sessions.insert(node, session.clone())
+    let .Some(request) = made else {
+        for (tip, one) in acks {
+            let error = r.misplaced(node, tip, mut known)
+            r.settle(a.kind, a.id, result(tip, one, error), true, .None)
+        }
+        r.finish(mut a, now)
+        return false
+    }
+    a.is_processed = false
+    a.is_sent = true
+    for (tip, one) in acks { a.in_flight.add(tip, one) }
+    let _ = r.busy.insert(node)
+    out.push(Outgoing { node, sent: .Acknowledge { kind: a.kind, id: a.id, is_renewal: request.is_renew_ack, places: acks.map({ x => (x.0.topic_id, x.0.partition) }) }, request: .Acknowledge { request } })
+    true
+}
+
+/// `Async` lives on for what is said later, with all its time again.
+fn Acking.start_over(mut a: Acking, now: i64) {
+    if a.kind != .Async { return }
+    a.deadline = plus(now, a.timeout_ms)
+    a.failures = 0
+    a.not_before = 0
+    a.is_sent = false
+}
+
+fn Requests.finish(mut r: Requests, mut a: Acking, now: i64) {
+    r.drop_in_flight(mut a, broken_answer())
+    a.is_processed = true
+    a.start_over(now)
+}
+
+fn Requests.drop_in_flight(mut r: Requests, mut a: Acking, error: Option<kafka.Error>) {
+    for (tip, acks) in a.in_flight.take_all() { r.settle(a.kind, a.id, result(tip, acks, error), true, .None) }
+}
+
+/// Forgets what is over. Whether anything is left.
+fn Requests.clean(mut r: Requests) -> bool {
+    for node in r.lanes.keys() {
+        let .Some(lane) = r.lanes.remove(node) else { continue }
+        if lane.async is .Some(a) && !a.is_pending() { lane.async = .None }
+        if !lane.sync.any({ a => a.is_pending() }) { lane.sync = [] }
+        if lane.close is .Some(a) && !a.is_pending() { lane.close = .None }
+        if lane.async.is_some() || lane.sync.len() > 0 || lane.close.is_some() { let _ = r.lanes.insert(node, lane.clone()) }
+    }
+    !r.lanes.is_empty()
+}
+
+/// Part of a fetch request that is being put together.
+struct Plan { wanted: Vec<TopicIdPartition> = [], acks: Vec<(TopicIdPartition, Acks)> = [] }
+
+fn Requests.fetch(mut r: Requests, mut known: kafka.cluster.Metadata) -> Vec<Outgoing> {
+    let tips: Vec<TopicIdPartition> = []
+    for tp in r.assigned.clone() { if r.locate(tp, mut known) is .Some(tip) { tips.push(tip.clone()) } }
+    let plans: std.OrderedMap<i32, Plan> = std.OrderedMap.new()
+    for tip in tips {
+        let .Some((node, _)) = r.leaders.get_cloned(tip) else { continue }
+        if r.busy.contains(node) { continue }
+        if !r.sessions.contains(node) { let _ = r.sessions.insert(node, Session {}) }
+        let plan = plans.remove(node) ?? Plan {}
+        let held = r.to_send.remove(node) ?? Held {}
+        if held.take(tip) is .Some(acks) && r.attach(node, tip, acks) { plan.acks.push((tip.clone(), acks.clone())) }
+        let _ = r.to_send.insert(node, held.clone())
+        plan.wanted.push(tip.clone())
+        let _ = plans.insert(node, plan.clone())
+        r.remember(tip)
+        if r.who.options.acquire_mode == .RecordLimit && r.record_node.is_none() {
+            r.record_node = .Some(node)
+            r.assigned.retain({ tp => tp != tip.tp() })
+            r.assigned.push(tip.tp())
+        }
+    }
+    let buffered = r.buffer.nodes()
+    for node in r.user_nodes { buffered.push(node) }
+    let gone: Vec<i32> = []
+    for node in r.node_ids() {
+        if known.node(node).is_none() {
+            gone.push(node)
+            continue
+        }
+        if r.busy.contains(node) { continue }
+        let has_acks = if r.to_send.get_cloned(node) is .Some(h) { !h.is_empty() } else { false }
+        let session = r.sessions.get_cloned(node) ?? Session {}
+        if session.parts.is_empty() && session.epoch != 0 && !plans.contains(node) && !buffered.contains(node) && !has_acks {
+            session.epoch = FINAL_EPOCH
+            let _ = r.sessions.insert(node, session.clone())
+        }
+        let plan = plans.remove(node) ?? Plan {}
+        if r.to_send.remove(node) is .Some(h) {
+            let held = h.clone()
+            for (tip, acks) in held.take_all() {
+                let is_leader = if r.leaders.lookup(tip) is .Some(l) { l.0 == node } else { false }
+                if !is_leader {
+                    let error = r.misplaced(node, tip, mut known)
+                    r.tell_one(tip, acks, error)
+                } else if r.attach(node, tip, acks) {
+                    plan.acks.push((tip.clone(), acks.clone()))
+                    r.remember(tip)
+                }
+            }
+        }
+        let _ = plans.insert(node, plan.clone())
+    }
+    let out: Vec<Outgoing> = []
+    for node in ascending(plans.keys()) {
+        let .Some(plan) = plans.get_cloned(node) else { continue }
+        let news_only = r.who.options.acquire_mode == .RecordLimit && r.record_node != .Some(node)
+        let session = r.sessions.remove(node) ?? Session {}
+        let made = session.fetch(r.who, plan.wanted, Saying { acks: plan.acks.clone(), news_only })
+        let _ = r.sessions.insert(node, session.clone())
+        let .Some(request) = made else { continue }
+        let _ = r.busy.insert(node)
+        let places: Vec<(kafka.wire.Uuid, i32)> = []
+        for t in request.topics { for p in t.partitions { places.push((t.topic_id, p.partition_index)) } }
+        out.push(Outgoing { node, sent: .Fetch { is_renewal: request.is_renew_ack, is_final: request.share_session_epoch == FINAL_EPOCH, places }, request: .Fetch { request } })
+    }
+    for node in gone {
+        if r.busy.contains(node) { continue }
+        if r.to_send.remove(node) is .Some(h) {
+            let held = h.clone()
+            for (tip, acks) in held.take_all() { r.tell_one(tip, acks, broker_error(NETWORK_EXCEPTION)) }
+        }
+        let _ = r.sessions.remove(node)
+    }
+    out
+}
+
+fn Requests.remember(mut r: Requests, tip: TopicIdPartition) { if !r.names.contains((tip.topic_id, tip.partition)) { r.names.insert((tip.topic_id, tip.partition), tip.topic.clone()) } }
+
+/// Whether the next fetch can carry it: a new session has none of the records that it is about.
+fn Requests.attach(mut r: Requests, node: i32, tip: TopicIdPartition, acks: Acks) -> bool {
+    if (r.sessions.get_cloned(node) ?? Session {}).epoch == 0 {
+        r.tell_one(tip, acks, broker_error(NETWORK_EXCEPTION))
+        return false
+    }
+    r.facts.push(.Acknowledged { count: acks.len() })
+    let held = r.in_flight.remove(node) ?? Held {}
+    held.add(tip, acks)
+    let _ = r.in_flight.insert(node, held.clone())
+    true
+}
+
+fn Requests.name(mut r: Requests, place: (kafka.wire.Uuid, i32), known: kafka.cluster.Metadata) -> Option<TopicIdPartition> {
+    let topic: Option<str> = .None
+    for name in known.topics.keys() { if known.topic(name) is .Some(t) && t.id == place.0 { topic = .Some(name.clone()) } }
+    if topic.is_none() { topic = r.names.remove(place) }
+    let .Some(name) = topic else { return .None }
+    .Some(TopicIdPartition { topic_id: place.0, topic: name, partition: place.1 })
+}
+
+/// The partition's error says that the metadata is out of date. Gives the new leader if the broker told it.
+fn Requests.heed(mut r: Requests, code: i16, tip: TopicIdPartition, leader: i32, epoch: i32) -> Option<kafka.cluster.Moved> {
+    if code == UNKNOWN_TOPIC || code == UNKNOWN_TOPIC_ID {
+        let _ = r.leaders.remove(tip)
+        let _ = r.ids.remove(tip.tp())
+    }
+    if code != NOT_LEADER && code != FENCED_LEADER_EPOCH { return .None }
+    if leader == -1 || epoch == -1 {
+        let _ = r.leaders.remove(tip)
+        return .None
+    }
+    let is_newer = if r.leaders.lookup(tip) is .Some(l) { epoch > l.1 } else { true }
+    if is_newer { r.leaders.insert(tip.clone(), (leader, epoch)) }
+    .Some(kafka.cluster.Moved { to: tip.tp(), leader, epoch })
+}
+
+/// Takes in the answer to a fetch, or why there is none.
+fn Requests.fetched(mut r: Requests, node: i32, sent: Sent, move answer: Result<kafka.messages.ShareFetchResponse, kafka.Error>, mut known: kafka.cluster.Metadata) {
+    let .Fetch { is_renewal, is_final, places } = sent else { return }
+    if r.sessions.contains(node) {
+        match move answer {
+            .Ok(response) => r.read_fetch(node, is_renewal, move response, mut known)
+            .Err(e) => {
+                let _ = r.sessions.insert(node, Session { epoch: 0, parts: (r.sessions.get_cloned(node) ?? Session {}).parts })
+                let held = r.in_flight.remove(node) ?? Held {}
+                for place in places {
+                    let .Some(tip) = r.name(place, known) else { continue }
+                    if held.take(tip) is .Some(acks) {
+                        r.note_failed(acks)
+                        r.tell([result(tip, acks, .Some(e.clone()))], is_renewal, .None)
+                    }
+                }
+                if !held.is_empty() { let _ = r.in_flight.insert(node, held.clone()) }
+            }
+        }
+    }
+    if r.record_node == .Some(node) { r.record_node = .None }
+    let _ = r.busy.remove(node)
+    if is_final { let _ = r.sessions.remove(node) }
+}
+
+fn Requests.hear(mut r: Requests, node: i32, code: i16, is_fetch: bool) -> bool {
+    let session = r.sessions.remove(node) ?? Session {}
+    let is_good = session.hear(code, is_fetch)
+    let _ = r.sessions.insert(node, session.clone())
+    is_good
+}
+
+fn Requests.read_fetch(mut r: Requests, node: i32, is_renewal: bool, move response: kafka.messages.ShareFetchResponse, mut known: kafka.cluster.Metadata) {
+    let code = response.error_code
+    let held = r.in_flight.remove(node) ?? Held {}
+    if !r.hear(node, code, true) {
+        if code == UNKNOWN_TOPIC_ID { known.want(false) }
+        let error = broker_error(if code == SESSION_NOT_FOUND || code == INVALID_SESSION_EPOCH { NETWORK_EXCEPTION } else { code })
+        let parts = held.take_all().map({ x => result(x.0, x.1, error) })
+        for p in parts { r.note_failed(p.acks) }
+        if parts.len() > 0 { r.tell(parts, is_renewal, .None) }
+        return
+    }
+    let lock_ms: Option<i32> = if response.acquisition_lock_timeout_ms > 0 { .Some(response.acquisition_lock_timeout_ms) } else { .None }
+    let moves: Vec<kafka.cluster.Moved> = []
+    let fetched: Vec<Fetched> = []
+    for t in response.responses { for p in t.partitions {
+        let .Some(tip) = r.name((t.topic_id, p.partition_index), known) else { continue }
+        if held.take(tip) is .Some(acks) {
+            let error = kafka.error_with(p.acknowledge_error_code, p.acknowledge_error_message)
+            if error.is_some() { r.note_failed(acks) }
+            r.tell([result(tip, acks, error)], is_renewal, lock_ms)
+        }
+        if r.heed(p.error_code, tip, p.current_leader.leader_id, p.current_leader.leader_epoch) is .Some(m) { moves.push(m.clone()) }
+        if p.acquired_records.len() > 0 { r.wants_records = false }
+        fetched.push(Fetched.of(node, tip, p.clone(), lock_ms))
+    } }
+    r.buffer.add(move fetched)
+    for (tip, acks) in held.take_all() { r.tell_one(tip, acks, broken_answer()) }
+    if moves.len() > 0 {
+        let nodes = response.node_endpoints.map({ n => kafka.cluster.Node { id: n.node_id, host: n.host.clone(), port: n.port, rack: n.rack.clone() } })
+        nodes.retain({ n => n.id != -1 })
+        let _ = known.moved(moves, nodes)
+    }
+}
+
+/// Takes in the answer to acknowledgements, or why there is none.
+fn Requests.acknowledged(mut r: Requests, node: i32, sent: Sent, move answer: Result<kafka.messages.ShareAcknowledgeResponse, kafka.Error>, mut known: kafka.cluster.Metadata, now: i64) {
+    let .Acknowledge { kind, id, is_renewal, places } = sent else { return }
+    let _ = r.busy.remove(node)
+    let .Some(lane) = r.lanes.remove(node) else { return }
+    match kind {
+        .Async => if std.mem.replace(mut lane.async, .None) is .Some(a) {
+            let one = a
+            r.take_answer(node, mut one, is_renewal, places, move answer, mut known, now)
+            lane.async = .Some(move one)
+        }
+        .Close => if std.mem.replace(mut lane.close, .None) is .Some(a) {
+            let one = a
+            r.take_answer(node, mut one, is_renewal, places, move answer, mut known, now)
+            lane.close = .Some(move one)
+            let _ = r.sessions.remove(node)
+        }
+        .Sync => if lane.sync.find_index({ a => a.id == id }) is .Some(i) { r.take_answer(node, mut lane.sync[i], is_renewal, places, move answer, mut known, now) }
+    }
+    let _ = r.lanes.insert(node, lane.clone())
+}
+
+fn Requests.fail_attempt(mut r: Requests, mut a: Acking, now: i64) {
+    a.is_sent = false
+    a.not_before = plus(now, r.who.options.retry.delay(a.failures, r.dice.fraction()))
+    a.failures += 1
+}
+
+fn Requests.take_answer(mut r: Requests, node: i32, mut a: Acking, is_renewal: bool, places: [(kafka.wire.Uuid, i32)], move answer: Result<kafka.messages.ShareAcknowledgeResponse, kafka.Error>, mut known: kafka.cluster.Metadata, now: i64) {
+    let response = match move answer {
+        .Ok(response) => response
+        .Err(e) => {
+            let session = r.sessions.remove(node) ?? Session {}
+            session.epoch = 0
+            let _ = r.sessions.insert(node, session.clone())
+            r.fail_attempt(mut a, now)
+            for place in places {
+                let .Some(tip) = r.name(place, known) else { continue }
+                if a.in_flight.take(tip) is .Some(acks) {
+                    r.note_failed(acks)
+                    r.settle(a.kind, a.id, result(tip, acks, broker_error(e.code())), is_renewal, .None)
+                }
+            }
+            r.finish(mut a, now)
+            return
+        }
+    }
+    let lock_ms: Option<i32> = if response.acquisition_lock_timeout_ms > 0 { .Some(response.acquisition_lock_timeout_ms) } else { .None }
+    if a.kind != .Close && !r.hear(node, response.error_code, false) {
+        r.fail_attempt(mut a, now)
+        let error = error_of_code(response.error_code)
+        if error.kind.is_retriable() {
+            for (tip, acks) in a.in_flight.take_all() { a.incomplete.add(tip, acks) }
+        } else {
+            r.drop_in_flight(mut a, .Some(error))
+            r.finish(mut a, now)
+        }
+        return
+    }
+    let moves: Vec<kafka.cluster.Moved> = []
+    let goes_again = false
+    for t in response.responses { for p in t.partitions {
+        let .Some(tip) = r.name((t.topic_id, p.partition_index), known) else { continue }
+        let error = broker_error(p.error_code)
+        if a.kind != .Close {
+            if r.heed(p.error_code, tip, p.current_leader.leader_id, p.current_leader.leader_epoch) is .Some(m) { moves.push(m.clone()) }
+            let is_moved = p.error_code == NOT_LEADER || p.error_code == FENCED_LEADER_EPOCH || p.error_code == UNKNOWN_TOPIC || p.error_code == UNKNOWN_TOPIC_ID
+            if error is .Some(e) && !is_moved && e.kind.is_retriable() {
+                if a.in_flight.take(tip) is .Some(acks) {
+                    a.incomplete.add(tip, acks)
+                    goes_again = true
+                }
+                continue
+            }
+        }
+        if a.in_flight.take(tip) is .Some(acks) {
+            if error.is_some() { r.note_failed(acks) }
+            r.settle(a.kind, a.id, result(tip, acks, error), is_renewal, if error.is_none() || a.kind == .Close { lock_ms } else { .None })
+        }
+    } }
+    if goes_again {
+        r.fail_attempt(mut a, now)
+        r.drop_in_flight(mut a, broken_answer())
+    } else {
+        a.is_sent = false
+        a.failures = 0
+        a.not_before = 0
+        r.finish(mut a, now)
+    }
+    if moves.len() > 0 {
+        let nodes = response.node_endpoints.map({ n => kafka.cluster.Node { id: n.node_id, host: n.host.clone(), port: n.port, rack: n.rack.clone() } })
+        nodes.retain({ n => n.id != -1 })
+        let _ = known.moved(moves, nodes)
+    }
+}

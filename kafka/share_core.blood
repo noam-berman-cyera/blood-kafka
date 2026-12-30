@@ -1,0 +1,550 @@
+/// A whole share consumer without threads and sockets. `begin` and `go_on` are the user's side: they
+/// never touch the network, only leave notes for it. `turn` and `hear` are the network's side. Time
+/// comes in as an argument. The order of effects is derived from Apache Kafka 4.4.0 (Apache License
+/// 2.0), `ShareConsumerImpl`, `ApplicationEventProcessor` and `ConsumerNetworkThread`.
+namespace kafka.share
+
+/// One call of the user.
+pub enum Ask {
+    Subscribe { topics: Vec<str> }
+    Subscription
+    Poll { wait_ms: i64, check: fn(Raw) -> Option<Origin> }
+    /// `by_number` is for records that could not be read.
+    Acknowledge { topic: str, partition: i32, offset: i64, what: AcknowledgeType, by_number: bool }
+    CommitSync { wait_ms: Option<i64> }
+    CommitAsync
+    Watch { is_on: bool }
+    Committed
+    LockTimeout
+    Close { wait_ms: i64 }
+    Metrics
+    RegisterMetric { name: kafka.metrics.Name, stat: kafka.metrics.Stat }
+    RecordMetric { name: kafka.metrics.Name, value: f64 }
+    UnregisterMetric { name: kafka.metrics.Name }
+    InstanceId { wait_ms: i64 }
+}
+
+pub enum Answer {
+    Done
+    Subscription { topics: Vec<str> }
+    Records { records: Vec<Raw> }
+    Unreadable { origin: Origin, record: Raw }
+    Committed { results: Vec<Committed> }
+    LockTimeout { ms: Option<i32> }
+    Metrics { all: Vec<(kafka.metrics.Name, kafka.metrics.Value)> }
+    InstanceId { id: Option<kafka.wire.Uuid> }
+}
+
+/// What became of the acknowledgements of one partition.
+@derive(Eq)
+pub struct Committed { pub partition: TopicIdPartition, pub offsets: Vec<i64>, pub error: Option<kafka.Error> }
+
+/// What a call has come to.
+enum Step {
+    Done { answer: Answer }
+    Failed { error: kafka.Error }
+    /// Look again when there is news, and at this time at the latest.
+    Waiting { until: i64 }
+}
+
+/// A note for the network's side.
+enum Note {
+    Subscribe { topics: Vec<str> }
+    Leave
+    Polled { at: i64 }
+    Fetch { said: Vec<Said> }
+    CommitAsync { said: Vec<Said>, deadline: i64 }
+    CommitSync { said: Vec<Said>, deadline: i64 }
+    Watch { is_on: bool }
+    Close { said: Vec<Said>, deadline: i64 }
+    /// The metadata is out of date.
+    Refresh
+    StopLookup
+    End { deadline: i64 }
+}
+
+/// A call that waits.
+@derive(Copy)
+enum Call {
+    Poll { deadline: i64, until: i64 }
+    Commit { deadline: i64 }
+    Unsubscribe { deadline: i64 }
+    Close { stage: Stage, deadline: i64 }
+    InstanceId { until: i64 }
+}
+
+@derive(Copy, Eq)
+enum Stage { Acknowledging, Leaving, Ending }
+
+struct Core {
+    options: Options
+    topics: Vec<str> = []
+    call: Option<Call> = .None
+    /// How the poll that waits wants its records.
+    how: Reading
+    /// With the time when each was left.
+    notes: Vec<(Note, i64)> = []
+    /// What the user has in hand.
+    current: Delivered = Delivered {}
+    /// The next empty poll asks for records, once.
+    wants_fetch: bool = false
+    is_watching: bool = false
+    committed: Vec<Committed> = []
+    is_awake: bool = false
+    /// `Cluster.lasting`.
+    lasting: Option<kafka.Error> = .None
+    close_error: Option<kafka.Error> = .None
+    is_shut: bool = false
+
+    requests: Requests
+    group: Group
+    post: Post = Post {}
+    seen_metadata: u64 = 0
+    /// Until when what is under way may end after the user is gone.
+    end_at: Option<i64> = .None
+    is_ended: bool = false
+
+    meters: Meters
+    facts: Vec<Fact> = []
+    polled_at: Option<i64> = .None
+    /// How long before that the poll before it began.
+    since_poll: i64 = 0
+    turned_at: Option<i64> = .None
+    /// When each of the errors for the user came up.
+    errors_at: Vec<i64> = []
+}
+
+fn Core.new(options: Options, move meters: Meters, member_id: str, seed: u64, now: i64) -> Core {
+    Core {
+        options: options.clone()
+        how: Reading { most: options.max_poll_records.to_u64(), check_crcs: options.check_crcs, keeps: options.is_explicit }
+        requests: Requests.new(Asking { group_id: options.group_id.clone(), member_id: member_id.clone(), options: options.clone() }, seed)
+        group: Group.new(options, member_id, now, seed + 1)
+        meters
+    }
+}
+
+// The user's side.
+
+fn done() -> Step { .Done { answer: .Done } }
+
+fn failed(kind: kafka.Kind, message: str) -> Step { .Failed { error: problem(kind, message) } }
+
+fn Core.begin(mut k: Core, move ask: Ask, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+    if ask is .Close { wait_ms } { return k.begin_close(wait_ms, now) }
+    let asked = k.ask_meters(ask, now)
+    if asked is .Some(step) { return step.clone() }
+    // What the last acknowledgements came to is known after the end only.
+    if k.is_shut && !(ask is .Committed) { return failed(.IllegalState, "This consumer has already been closed.") }
+    if k.lasting is .Some(why) {
+        k.group.errors.retain({ e => e.kind != why.kind })
+        k.errors_at = []
+        return .Failed { error: why.clone() }
+    }
+    match move ask {
+        .Subscribe { topics } => k.subscribe(topics, now)
+        .Subscription => .Done { answer: .Subscription { topics: k.topics.clone() } }
+        .Poll { wait_ms, .. } => {
+            if wait_ms < 0 { return failed(.IllegalArgument, "Invalid negative timeout $wait_ms") }
+            let step = k.poll(wait_ms, check, now)
+            k.end_poll(step, now)
+            step
+        }
+        .Acknowledge { topic, partition, offset, what, by_number } => {
+            if !k.options.is_explicit { return failed(.IllegalState, "Implicit acknowledgement of delivery is being used.") }
+            try { k.current.acknowledge(topic, partition, offset, what, by_number)? } catch { e => return .Failed { error: e.clone() } }
+            done()
+        }
+        .CommitSync { wait_ms } => {
+            let said = k.say_all()
+            if said.len() == 0 { return .Done { answer: .Committed { results: [] } } }
+            let deadline = plus(now, wait_ms ?? k.options.default_api_timeout_ms)
+            k.note(.CommitSync { said, deadline }, now)
+            k.wait_for(.Commit { deadline }, deadline)
+        }
+        .CommitAsync => {
+            let said = k.say_all()
+            if said.len() > 0 { k.note(.CommitAsync { said, deadline: plus(now, k.options.default_api_timeout_ms) }, now) }
+            done()
+        }
+        .Watch { is_on } => {
+            if is_on != k.is_watching { k.note(.Watch { is_on }, now) }
+            if !is_on { k.committed = [] }
+            k.is_watching = is_on
+            done()
+        }
+        .Committed => .Done { answer: .Committed { results: std.mem.replace(mut k.committed, []) } }
+        .LockTimeout => .Done { answer: .LockTimeout { ms: k.current.lock_ms } }
+        _ => done()
+    }
+}
+
+/// Goes on with the call that waits.
+fn Core.go_on(mut k: Core, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+    let .Some(call) = std.mem.replace(mut k.call, .None) else { return done() }
+    match call {
+        .Poll { deadline, until } => {
+            if !k.requests.buffer.has_new() && !k.is_awake && k.group.errors.len() == 0 && now < until { return k.wait_for(call, until) }
+            let step = k.look_again(deadline, check, now)
+            k.end_poll(step, now)
+            step
+        }
+        .Commit { deadline } => {
+            if k.is_awake {
+                k.is_awake = false
+                return .Failed { error: wakeup_error() }
+            }
+            if k.requests.committed.len() > 0 {
+                let results: Vec<Committed> = []
+                for (_, parts) in std.mem.replace(mut k.requests.committed, []) { for p in parts { results.push(committed_of(p)) } }
+                k.take_ended()
+                return .Done { answer: .Committed { results } }
+            }
+            if k.is_overdue(deadline, now) { return overdue("ShareAcknowledgeSyncEvent", deadline, now) }
+            k.wait_for(call, deadline)
+        }
+        .Unsubscribe { deadline } => {
+            if k.notes.len() == 0 && !k.group.is_leaving { return done() }
+            if k.is_overdue(deadline, now) { return overdue("ShareUnsubscribeEvent", deadline, now) }
+            k.wait_for(call, deadline)
+        }
+        .Close { stage, deadline } => k.close_on(stage, deadline, now)
+        .InstanceId { until } => {
+            let id = k.meters.instance_id()
+            if id.is_none() && now < until && !k.is_ended { return k.wait_for(call, until) }
+            .Done { answer: .InstanceId { id } }
+        }
+    }
+}
+
+/// What the user wants to know of the metrics, which a closed consumer still tells.
+fn Core.ask_meters(mut k: Core, ask: Ask, now: i64) -> Option<Step> {
+    match ask {
+        .Metrics => {
+            k.gauge(now)
+            return .Some(.Done { answer: .Metrics { all: k.meters.metrics.snapshot(now) } })
+        }
+        .RegisterMetric { name, stat } => if k.meters.telemetry.is_some() { k.meters.metrics.register(name, stat, now) }
+        .RecordMetric { name, value } => k.meters.metrics.record_registered(name, value, now)
+        .UnregisterMetric { name } => k.meters.metrics.unregister(name)
+        .InstanceId { wait_ms } => {
+            if k.meters.telemetry.is_none() { return .Some(failed(.IllegalState, "Telemetry is not enabled. Set config `enable.metrics.push` to `true`.")) }
+            if wait_ms < 0 { return .Some(failed(.IllegalArgument, "The timeout cannot be negative.")) }
+            k.call = .Some(.InstanceId { until: plus(now, wait_ms) })
+            return .Some(k.go_on({ _ => .None }, now))
+        }
+        _ => return .None
+    }
+    .Some(done())
+}
+
+fn Core.note(mut k: Core, move note: Note, now: i64) { k.notes.push((note, now)) }
+
+fn Core.wait_for(mut k: Core, call: Call, until: i64) -> Step {
+    k.call = .Some(call.clone())
+    .Waiting { until }
+}
+
+/// Whatever was asked gets one chance, even without any time for it.
+fn Core.is_overdue(k: Core, deadline: i64, now: i64) -> bool { now >= deadline && k.notes.len() == 0 }
+
+fn overdue(what: str, deadline: i64, now: i64) -> Step { failed(.Timeout, "$what was ${now - deadline} ms past its expiration of $deadline") }
+
+fn wakeup_error() -> kafka.Error { kafka.Error { kind: .Wakeup, message: "" } }
+
+/// Any thread may do this. The call that waits, or else the next one that would, ends with `Wakeup`.
+fn Core.wake(mut k: Core) { if !k.is_shut { k.is_awake = true } }
+
+fn Core.subscribe(mut k: Core, topics: [str], now: i64) -> Step {
+    if topics.len() == 0 {
+        k.topics = []
+        k.note(.Leave, now)
+        let deadline = plus(now, k.options.default_api_timeout_ms)
+        return k.wait_for(.Unsubscribe { deadline }, deadline)
+    }
+    if k.options.group_id == "" { return failed(.InvalidGroupId, "You must provide a valid group.id in the consumer configuration.") }
+    if topics.any({ t => t.trim() == "" }) { return failed(.IllegalArgument, "Topic collection to subscribe to cannot contain null or empty topic") }
+    let names: Vec<str> = []
+    for t in topics { if !names.contains(t) { names.push(t.clone()) } }
+    k.topics = names.clone()
+    k.note(.Subscribe { topics: names }, now)
+    done()
+}
+
+/// Everything said about records so far, and with implicit acknowledgement that the rest is fine.
+fn Core.say_all(mut k: Core) -> Vec<Said> {
+    k.take_ended()
+    if !k.options.is_explicit { k.current.accept_all() }
+    k.current.take_acks()
+}
+
+fn committed_of(o: Outcome) -> Committed { Committed { partition: o.tip.clone(), offsets: o.acks.offsets(), error: o.error.clone() } }
+
+/// Takes in what became of acknowledgements. The user hears of it at these points only, as he does in
+/// Java, and a renewed record comes back to him no earlier.
+fn Core.take_ended(mut k: Core) {
+    for ended in std.mem.replace(mut k.requests.ended, []) {
+        if ended.may_renew { k.current.renew(ended) }
+        if k.is_watching { for one in ended.parts { k.committed.push(committed_of(one)) } }
+    }
+}
+
+/// The first error that came up in the background. The others are dropped.
+fn Core.take_error(mut k: Core, now: i64) -> Option<kafka.Error> {
+    let errors = std.mem.replace(mut k.group.errors, [])
+    let times = std.mem.replace(mut k.errors_at, [])
+    if errors.len() == 0 { return .None }
+    for i in 0..errors.len() { k.facts.push(.ErrorRead { waited_ms: if i < times.len() { now - times[i] } else { 0 } }) }
+    k.facts.push(.ErrorsRead)
+    .Some(errors[0].clone())
+}
+
+fn Core.poll(mut k: Core, wait_ms: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+    if k.take_error(now) is .Some(error) { return .Failed { error: error.clone() } }
+    k.take_ended()
+    if !k.options.is_explicit { k.current.accept_all() } else if !k.current.is_all_marked() {
+        return failed(.IllegalState, "All records must be acknowledged in explicit acknowledgement mode.")
+    }
+    k.since_poll = if k.polled_at is .Some(at) { now - at } else { 0 }
+    k.polled_at = .Some(now)
+    k.facts.push(.PolledAgain { after_ms: k.since_poll })
+    if k.topics.len() == 0 { return failed(.IllegalState, "Consumer is not subscribed to any topics.") }
+    k.wants_fetch = true
+    k.look(plus(now, wait_ms), check, now)
+}
+
+/// Notes how much of the time went into polls, if this one is over.
+fn Core.end_poll(mut k: Core, step: Step, now: i64) {
+    if step is .Waiting { .. } { return }
+    let took = now - (k.polled_at ?? 0)
+    let cycle = took + k.since_poll
+    k.facts.push(.Polled { idle: if cycle == 0 { 0.0 } else { took.to_f64() / cycle.to_f64() } })
+}
+
+/// One round of a poll, up to where it waits.
+fn Core.look(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+    if k.is_awake {
+        k.is_awake = false
+        return .Failed { error: wakeup_error() }
+    }
+    k.note(.Polled { at: now }, now)
+    let said = k.current.take_acks()
+    if k.collect(said, check, now) is .Some(step) { return step.clone() }
+    // A long wait still counts as polling.
+    let until = std.num.min<i64>(deadline, plus(now, std.num.max<i64>(k.options.max_poll_interval_ms / 2, 1)))
+    if k.requests.buffer.has_new() { return k.look_again(deadline, check, now) }
+    k.wait_for(.Poll { deadline, until }, until)
+}
+
+/// What a poll does after it waited.
+fn Core.look_again(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+    if k.collect([], check, now) is .Some(step) { return step.clone() }
+    if k.take_error(now) is .Some(error) { return .Failed { error: error.clone() } }
+    if now < deadline { return k.look(deadline, check, now) }
+    k.take_ended()
+    .Done { answer: .Records { records: [] } }
+}
+
+/// Records for the user, if there are some. `said` goes with the next fetch, or alone.
+fn Core.collect(mut k: Core, said: [Said], check: fn(Raw) -> Option<Origin>, now: i64) -> Option<Step> {
+    let left = said.to_vec()
+    let has_renewals = k.current.has_renewals()
+    if !has_renewals && k.current.is_empty() {
+        let c = k.requests.buffer.collect(k.how, check)
+        if c.is_stale { k.note(.Refresh, now) }
+        if c.failure is .Some(failure) {
+            // As in Java, `said` is lost here: its records come again when their locks run out.
+            if c.counts { k.current = std.mem.replace(mut c.got, Delivered {}) }
+            return .Some(match failure {
+                .Error { error } => .Failed { error: error.clone() }
+                .Unreadable { what } => .Done { answer: .Unreadable { origin: what.origin, record: what.record.clone() } }
+            })
+        }
+        if !c.got.is_empty() {
+            k.current = std.mem.replace(mut c.got, Delivered {})
+            k.commit_later(left, now)
+            k.take_ended()
+            return .Some(.Done { answer: .Records { records: k.current.records() } })
+        }
+        k.commit_later(c.got.take_acks(), now)
+        if k.wants_fetch {
+            k.note(.Fetch { said: left }, now)
+            k.wants_fetch = false
+            left = []
+        }
+        k.commit_later(left, now)
+        return .None
+    }
+    if has_renewals {
+        k.current.take_renewed()
+        if k.current.has_renewals() && k.wants_fetch {
+            k.note(.Fetch { said: left }, now)
+            k.wants_fetch = false
+            left = []
+        }
+    }
+    k.commit_later(left, now)
+    if k.current.is_empty() { return .None }
+    k.take_ended()
+    .Some(.Done { answer: .Records { records: k.current.records() } })
+}
+
+fn Core.commit_later(mut k: Core, said: [Said], now: i64) { if said.len() > 0 { k.note(.CommitAsync { said: said.to_vec(), deadline: plus(now, k.options.default_api_timeout_ms) }, now) } }
+
+// The end.
+
+fn Core.begin_close(mut k: Core, wait_ms: i64, now: i64) -> Step {
+    if wait_ms < 0 { return failed(.IllegalArgument, "The timeout cannot be negative.") }
+    if k.is_shut { return done() }
+    k.is_shut = true
+    k.is_awake = false
+    k.meters.start_end()
+    let deadline = plus(now, std.num.min<i64>(wait_ms, k.options.request_timeout_ms))
+    k.note(.Close { said: k.current.take_acks(), deadline }, now)
+    k.wait_for(.Close { stage: .Acknowledging, deadline }, deadline)
+}
+
+fn Core.close_on(mut k: Core, stage: Stage, deadline: i64, now: i64) -> Step {
+    let next = stage
+    if next == .Acknowledging {
+        if !k.requests.is_closed && !k.is_overdue(deadline, now) { return k.wait_for(.Close { stage: next, deadline }, deadline) }
+        k.note(.Leave, now)
+        next = .Leaving
+    }
+    if next == .Leaving {
+        k.keep_close_error(now)
+        if (k.notes.len() > 0 || k.group.is_leaving) && !k.is_overdue(deadline, now) { return k.wait_for(.Close { stage: next, deadline }, deadline) }
+        k.take_ended()
+        k.note(.StopLookup, now)
+        k.note(.End { deadline }, now)
+        next = .Ending
+    }
+    k.keep_close_error(now)
+    if !k.is_ended { return k.wait_for(.Close { stage: next, deadline }, plus(deadline, 1_000)) }
+    if std.mem.replace(mut k.close_error, .None) is .Some(e) { return .Failed { error: kafka.Error { kind: .Kafka, message: "Failed to close Kafka share consumer", cause: "$e" } } }
+    done()
+}
+
+/// Leaving does not fail because the group or its topics are not ours to use.
+fn Core.keep_close_error(mut k: Core, now: i64) {
+    if k.take_error(now) is .Some(e) && k.close_error.is_none() && e.kind != .GroupAuthorization && e.kind != .TopicAuthorization && e.kind != .InvalidTopic && e.kind != .BootstrapResolution { k.close_error = .Some(e.clone()) }
+}
+
+// The network's side.
+
+/// Reads the notes and starts requests. Gives how long the network may wait, or nothing at the end.
+fn Core.turn(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) -> Option<i64> {
+    if k.turned_at is .Some(at) { k.facts.push(.Turned { after_ms: now - at }) }
+    k.turned_at = .Some(now)
+    let notes = std.mem.replace(mut k.notes, [])
+    for (note, at) in notes {
+        k.facts.push(.NoteRead { waited_ms: now - at })
+        k.follow(note, mut c, now)
+    }
+    if notes.len() > 0 { k.facts.push(.NotesFollowed { began: now }) }
+    if k.end_at is .Some(at) {
+        k.post.send(mut c, k.options, now)
+        if (k.post.waiting.len() == 0 && k.post.failed.len() == 0 && c.total_in_flight() == 0) || now >= at {
+            k.is_ended = true
+            k.meters.end()
+            return .None
+        }
+        return .Some(std.num.min<i64>(at - now, LONGEST_WAIT_MS))
+    }
+    if k.group.starts_lookup(now) { k.post.waiting.push(Letter { node: .None, tag: .Coordinator, body: .Coordinator, since: now }) }
+    k.beat(now)
+    k.group.reconcile(mut c.metadata)
+    if k.group.is_reassigned {
+        k.group.is_reassigned = false
+        k.requests.assigned = k.group.assigned.clone()
+    }
+    if k.group.has_epoch { k.requests.has_member = true }
+    k.requests.user_nodes = k.current.nodes()
+    for out in k.requests.poll(mut c.metadata, now) {
+        k.post.waiting.push(Letter { node: c.metadata.node(out.node), tag: .Share { node: out.node, sent: out.sent.clone() }, body: .Share { request: out.request.clone() }, since: now })
+    }
+    k.post.send(mut c, k.options, now)
+    if k.post.failed.len() > 0 { return .Some(0) }
+    .Some(std.num.min<i64>(LONGEST_WAIT_MS, std.num.min<i64>(k.group.wait_ms(now), k.requests.wait_ms(now))))
+}
+
+const LONGEST_WAIT_MS: i64 = 5_000
+
+fn Core.beat(mut k: Core, now: i64) {
+    if k.group.heartbeat(now) is .Some((request, counts)) {
+        k.post.waiting.push(Letter { node: k.group.coordinator.clone(), tag: .Heartbeat { counts }, body: .Heartbeat { request }, since: now })
+    }
+}
+
+fn Core.follow(mut k: Core, note: Note, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    match note {
+        .Subscribe { topics } => {
+            if !has_same(topics, k.group.topics) {
+                c.topics = .Names { names: topics.clone(), auto_create: k.options.auto_create_topics }
+                c.metadata.want_new_topics()
+            }
+            k.group.subscribe(topics)
+        }
+        .Leave => {
+            c.topics = .Names { names: [], auto_create: k.options.auto_create_topics }
+            k.group.leave()
+        }
+        .Polled { at } => {
+            k.group.reconcile(mut c.metadata)
+            k.group.polled(at)
+        }
+        .Fetch { said } => k.requests.want_records(said)
+        .Refresh => c.metadata.want(false)
+        .CommitAsync { said, deadline } => k.requests.commit_async(said, deadline, mut c.metadata, now)
+        .CommitSync { said, deadline } => { let _ = k.requests.commit_sync(said, deadline, mut c.metadata, now) }
+        .Watch { is_on } => k.requests.is_watched = is_on
+        .Close { said, deadline } => k.requests.close(said, deadline, mut c.metadata, now)
+        .StopLookup => k.group.is_closing = true
+        .End { deadline } => {
+            k.end_at = .Some(deadline)
+            if k.group.state == .Leaving { k.beat(now) }
+        }
+    }
+}
+
+fn has_same(a: [str], b: Vec<str>) -> bool { a.len() == b.len() && !a.any({ x => !b.contains(x) }) }
+
+/// Takes in what the network brought.
+fn Core.hear(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    k.post.take(mut c).drain_with({ move ending => {
+        let Ending { tag, at, how } = move ending
+        match tag {
+            .Coordinator => k.group.found(try { read<kafka.messages.FindCoordinatorResponse>(move how)? }, at)
+            .Heartbeat { counts } => if counts { k.group.beaten(try { read<kafka.messages.ShareGroupHeartbeatResponse>(move how)? }, at) }
+            .Share { node, sent } => if sent is .Fetch { .. } {
+                k.requests.fetched(node, sent, try { read<kafka.messages.ShareFetchResponse>(move how)? }, mut c.metadata)
+            } else {
+                k.requests.acknowledged(node, sent, try { read<kafka.messages.ShareAcknowledgeResponse>(move how)? }, mut c.metadata, at)
+            }
+        }
+    } })
+    if c.metadata.version != k.seen_metadata {
+        k.seen_metadata = c.metadata.version
+        let invalid = std.mem.replace(mut c.metadata.invalid, [])
+        let denied = std.mem.replace(mut c.metadata.unauthorized, [])
+        if invalid.len() > 0 { k.group.errors.push(problem(.InvalidTopic, "Invalid topics: [${std.text.join(invalid, ", ")}]")) } else if denied.len() > 0 {
+            k.group.errors.push(problem(.TopicAuthorization, "Not authorized to access topics: [${std.text.join(denied, ", ")}]"))
+        }
+    }
+    if k.lasting.is_none() { k.lasting = c.lasting.clone() }
+    if std.mem.replace(mut c.refused, .None) is .Some(why) { k.group.errors.push(why.clone()) }
+    k.measure(mut c, now)
+    k.meters.told(mut c, now)
+}
+
+/// Whether the call that waits can go on, so that its thread is only woken for something.
+fn Core.has_news(k: Core) -> bool {
+    match k.call {
+        .None => false
+        .Some(.Poll { .. }) => k.requests.buffer.has_new() || k.is_awake || k.group.errors.len() > 0
+        .Some(.InstanceId { .. }) => k.is_ended || k.meters.instance_id().is_some()
+        .Some(.Commit { .. }) => k.requests.committed.len() > 0 || k.is_awake
+        .Some(.Unsubscribe { .. }) => k.notes.len() == 0 && !k.group.is_leaving
+        .Some(.Close { stage, .. }) => k.is_ended || (stage == .Acknowledging && k.requests.is_closed) || (stage == .Leaving && k.notes.len() == 0 && !k.group.is_leaving)
+    }
+}

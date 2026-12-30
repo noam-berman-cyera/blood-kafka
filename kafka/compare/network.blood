@@ -1,0 +1,52 @@
+namespace kafka_compare
+
+/// Fetches from the leader of `thin` again and again and prints what changes, until `seconds` have passed.
+pub fn watch(port: u16, seconds: i64) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {
+    let metadata = kafka.cluster.Metadata.new(kafka.Backoff { first_ms: 100, most_ms: 1000 }, 300_000)
+    metadata.start([("localhost", port.to_i32())])
+    let cluster = kafka.cluster.Cluster.new<str>(kafka.cluster.Options {
+        client_id: "watch", reconnect: kafka.Backoff { first_ms: 50, most_ms: 1000 }, setup: kafka.Backoff { first_ms: 10_000, most_ms: 30_000 }
+        request_timeout_ms: 5_000, max_in_flight: 1, rebootstrap: true, rebootstrap_after_ms: 300_000, cluster_check: false, idle_ms: 540_000
+    }, move metadata, 1)
+    cluster.topics = .Names { names: ["thin"], auto_create: false }
+    let net = kafka.net.Network.new(move cluster, kafka.net.Guard.none())
+    defer kafka.net.Network.close(move net)
+    let begun = kafka.net.now_ms()
+    let last = ""
+    let answers = 0i64
+    while kafka.net.now_ms() - begun < seconds * 1000 {
+        let now = kafka.net.now_ms()
+        let tp = kafka.cluster.TopicPartition { topic: "thin", partition: 0 }
+        let state = "no leader"
+        if net.cluster.metadata.leader(tp).node is .Some(node) {
+            if net.cluster.ready(node, now) {
+                let api = kafka.messages.FetchRequest.API
+                let topic = net.cluster.metadata.topic("thin")
+                let id = if topic is .Some(t) { t.id } else { kafka.wire.NO_UUID }
+                let request = kafka.messages.FetchRequest { max_wait_ms: 100, min_bytes: 1_000_000, topics: [kafka.messages.FetchRequest.FetchTopic {
+                    topic_id: id, partitions: [kafka.messages.FetchRequest.FetchPartition { partition: 0, fetch_offset: 0, partition_max_bytes: 1 << 20 }]
+                }] }
+                let version = net.cluster.version(node.id, api, "FETCH", 13, api.max) catch { _ => 13 }
+                let _ = try net.cluster.send(node.id, request, kafka.cluster.Sending { version, timeout_ms: 5000 }, "fetch", now)
+            }
+            state = "leader ${node.id} ${std.text.show(net.cluster.phase(node.id))}"
+        }
+        net.turn(100)
+        for done in net.cluster.take_done() {
+            match done.outcome.clone() {
+                .Answered { frame } => {
+                    answers += 1
+                    let got = kafka.net.decode<kafka.messages.FetchResponse>(frame.clone(), done.api, done.version, done.correlation) catch { _ => continue }
+                    state = "fetched, error ${got.error_code}/${got.responses[0].partitions[0].error_code}, high watermark ${got.responses[0].partitions[0].high_watermark}"
+                }
+                .Sent => {}
+                .Lost { timed_out, .. } => state = "lost, timed out: $timed_out"
+            }
+        }
+        if state != last && !(state.starts_with("leader") && last.starts_with("fetched")) {
+            std.sys.Stdio.write_out("${(kafka.net.now_ms() - begun) / 100}  $state\n")?
+            last = state
+        }
+    }
+    std.sys.Stdio.write_out("answers: $answers\n")?
+}

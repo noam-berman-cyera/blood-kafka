@@ -1,0 +1,80 @@
+/// The configs of a client that say who it is and whom it trusts.
+namespace kafka.security
+
+/// Values under the names that Java gives them, as text. A name that is absent has Java's default.
+/// `properties` are what a Java client takes from its system properties (`-Dname=value`): which login
+/// modules, URLs and files are allowed.
+pub struct Settings {
+    pub values: Map<str, str>
+    pub properties: Map<str, str>
+}
+
+const DEFAULTS: [(str, str); 23] = [
+    ("sasl.mechanism", "GSSAPI"),
+    ("sasl.login.refresh.window.factor", "0.8"),
+    ("sasl.login.refresh.window.jitter", "0.05"),
+    ("sasl.login.refresh.min.period.seconds", "60"),
+    ("sasl.login.refresh.buffer.seconds", "300"),
+    ("sasl.login.retry.backoff.ms", "100"),
+    ("sasl.login.retry.backoff.max.ms", "10000"),
+    ("sasl.oauthbearer.jwt.retriever.class", "org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever"),
+    ("sasl.oauthbearer.jwt.validator.class", "org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator"),
+    ("sasl.oauthbearer.assertion.algorithm", "RS256"),
+    ("sasl.oauthbearer.assertion.claim.exp.seconds", "300"),
+    ("sasl.oauthbearer.assertion.claim.nbf.seconds", "60"),
+    ("sasl.oauthbearer.assertion.claim.jti.include", "false"),
+    ("sasl.oauthbearer.scope.claim.name", "scope"),
+    ("sasl.oauthbearer.sub.claim.name", "sub"),
+    ("sasl.oauthbearer.header.urlencode", "false"),
+    ("ssl.protocol", "TLSv1.3"),
+    ("ssl.enabled.protocols", "TLSv1.2,TLSv1.3"),
+    ("ssl.keystore.type", "JKS"),
+    ("ssl.truststore.type", "JKS"),
+    ("ssl.endpoint.identification.algorithm", "https"),
+    ("ssl.keymanager.algorithm", "SunX509"),
+    ("ssl.trustmanager.algorithm", "PKIX"),
+]
+
+pub fn Settings.get(s: Settings, name: str) -> Option<str> {
+    if s.values.lookup(name) is .Some(value) { return .Some(value) }
+    for (known, value) in DEFAULTS { if known == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// A config of OAUTHBEARER: one that starts with the mechanism's name goes first.
+fn Settings.bearer(s: Settings, name: str) -> Option<str> {
+    if s.values.lookup("oauthbearer.$name") is .Some(value) { return .Some(value) }
+    s.get(name)
+}
+
+priv fn config_error(message: str) -> kafka.Error { kafka.Error { kind: .Config, message: message.clone() } }
+
+priv fn invalid_value(name: str, value: str, why: str) -> kafka.Error {
+    config_error("Invalid value $value for configuration $name${if why.is_empty() { "" } else { ": $why" }}")
+}
+
+/// What Java can do and Blood cannot. A client with such a setting must not start.
+priv fn impossible(name: str, value: str, why: str) -> kafka.Error { invalid_value(name, value, "$why. This client cannot do that") }
+
+/// The text of `name` without the spaces around it. None when there is nothing else.
+fn Settings.text(s: Settings, name: str) -> Option<str> {
+    let value = s.bearer(name)?
+    if value.trim().is_empty() { .None } else { .Some(value.trim()) }
+}
+
+fn Settings.required(s: Settings, name: str) -> str fails { kafka.Error } {
+    s.text(name) ?? fail config_error("The OAuth configuration option $name value is required")
+}
+
+fn Settings.whole(s: Settings, name: str) -> Option<i64> fails { kafka.Error } {
+    let .Some(value) = s.bearer(name) else { return .None }
+    let n = std.num.parse_i64(value.trim()) catch { _ => fail invalid_value(name, value, "Not a number of type INT") }
+    .Some(n)
+}
+
+fn Settings.fraction(s: Settings, name: str) -> f64 fails { kafka.Error } {
+    let value = s.get(name) ?? ""
+    std.num.parse_f64(value.trim()) catch { _ => fail invalid_value(name, value, "Not a number of type DOUBLE") }
+}
+
+fn Settings.is_on(s: Settings, name: str) -> bool { std.text.eq_ignore_ascii_case(s.text(name) ?? "", "true") }

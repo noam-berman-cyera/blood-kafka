@@ -1,0 +1,300 @@
+/// Takes the requests of an admin client to the right node: picks it, waits until it is ready, keeps
+/// one request at a time on it, and says when time is out. What to ask and what an answer means is
+/// for the caller, which hears about its calls as `Event`s. It opens no socket and reads no clock.
+namespace kafka.admin
+
+/// Where a request may go.
+@derive(Copy, Eq, Show, Hash)
+pub enum Place {
+    Any
+    Controller
+    /// Any broker, or the active controller when the client is connected to the controllers.
+    AnyOrController
+    Broker { id: i32 }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct CallId { pub caller: u64, pub number: u64 }
+
+/// A request that wants a node. It is made only when the node is there, because it depends on the
+/// versions that the node has.
+pub struct Call {
+    pub id: CallId
+    /// For messages.
+    pub name: str
+    pub to: Place
+    pub not_before: i64
+    pub deadline: i64
+    /// Whether the caller can look for another node when the cluster does not have this one.
+    pub can_move: bool = false
+}
+
+/// A request that is ready to be sent.
+pub struct Body { pub api: kafka.wire.Api, pub version: i16, pub bytes: Vec<u8> }
+
+impl kafka.wire.Request for Body { fn api(b: Body) -> kafka.wire.Api { b.api } }
+
+impl kafka.wire.Message for Body {
+    fn put(b: Body, _version: i16, mut out: kafka.wire.Writer) fails { kafka.wire.Error } { out.raw(b.bytes) }
+    fn take(mut from_bytes: kafka.wire.Reader, version: i16) -> Self fails { kafka.wire.Error } {
+        Body { api: kafka.wire.Api { key: 0, min: 0, max: 0, flexible: 0 }, version, bytes: from_bytes.raw(from_bytes.left())? }
+    }
+}
+
+pub enum Command {
+    Start { call: Call }
+    /// Answers `Event.Free`.
+    Send { id: CallId, body: Body, timeout_ms: i32 }
+    Drop { id: CallId }
+    /// A node said that it is not the controller.
+    ForgetController
+}
+
+pub enum Event {
+    /// The node waits for the request and takes no other until it comes.
+    Free { number: u64, node: kafka.cluster.Node, versions: Option<kafka.net.Versions>, timeout_ms: i32 }
+    Answered { number: u64, answer: Answer }
+    Failed { number: u64, error: kafka.Error }
+    /// The cluster does not have the node.
+    Gone { number: u64 }
+}
+
+pub struct Answer {
+    pub node: kafka.cluster.Node
+    pub api: kafka.wire.Api
+    pub version: i16
+    pub correlation: i32
+    pub frame: Vec<u8>
+    /// Whether the client is connected to the controllers.
+    pub has_controllers: bool
+}
+
+priv enum State { Waiting, Assigned { node: i32 }, Offered { node: i32 }, Sent { node: i32 } }
+
+priv struct Order { call: Call, state: State }
+
+pub struct Calls {
+    priv orders: Vec<Order>
+    /// By when a node must be ready.
+    priv ready_by: std.Map<i32, i64>
+    priv events: Vec<(u64, Event)>
+    priv seen: u64
+    priv request_timeout_ms: i64
+    priv retry_backoff_ms: i64
+}
+
+pub fn Calls.new(request_timeout_ms: i64, retry_backoff_ms: i64) -> Calls {
+    Calls { orders: [], ready_by: std.Map.new(), events: [], seen: 0, request_timeout_ms, retry_backoff_ms }
+}
+
+pub fn Calls.is_empty(c: Calls) -> bool { c.orders.len() == 0 }
+
+/// What the callers have to know, each with the number of the caller.
+pub fn Calls.take_events(mut c: Calls) -> Vec<(u64, Event)> { std.mem.replace(mut c.events, []) }
+
+/// Forgets the calls of a caller that is gone.
+pub fn Calls.leave(mut c: Calls, caller: u64) { c.orders.retain({ o => o.call.id.caller != caller }) }
+
+priv fn Calls.find(c: Calls, id: CallId) -> Option<u64> { c.orders.find_index({ o => o.call.id == id }) }
+
+priv fn Calls.fail(mut c: Calls, i: u64, move error: kafka.Error) {
+    let id = c.orders[i].call.id
+    if node_of(c.orders[i].state) is .Some(node) { let _ = c.ready_by.remove(node) }
+    let _ = try c.orders.remove(i)
+    c.events.push((id.caller, .Failed { number: id.number, error }))
+}
+
+priv fn node_of(state: State) -> Option<i32> {
+    match state { .Waiting => .None, .Assigned(node) | .Offered(node) | .Sent(node) => .Some(node) }
+}
+
+pub fn Calls.take(mut c: Calls, move command: Command, mut cluster: kafka.cluster.Cluster<CallId>, now: i64) {
+    match move command {
+        .Start(call) => c.orders.push(Order { call, state: .Waiting })
+        .Drop(id) => if c.find(id) is .Some(i) { let _ = try c.orders.remove(i) }
+        .ForgetController => {
+            cluster.metadata.controller = .None
+            cluster.metadata.want(true)
+        }
+        .Send { id, body, timeout_ms } => {
+            let .Some(i) = c.find(id) else { return }
+            let .Some(node) = node_of(c.orders[i].state) else { return }
+            // The connection can break while the request is made.
+            if cluster.phase(node) != .Some(.Ready) {
+                c.orders[i].state = .Waiting
+                return
+            }
+            let how = kafka.cluster.Sending { version: body.version, timeout_ms: timeout_ms.to_i64() }
+            match try { cluster.send(node, body, how, id, now)? } {
+                .Ok(_) => c.orders[i].state = .Sent(node)
+                .Err(e) => c.fail(i, error_of_net(e))
+            }
+        }
+    }
+}
+
+pub fn error_of_net(e: kafka.net.Error) -> kafka.Error {
+    match e {
+        .Disconnected(why) => kafka.Error { kind: .Disconnect, message: why.clone() }
+        .TimedOut(waited_ms) => kafka.Error { kind: .Timeout, message: "Timed out after $waited_ms ms" }
+        .UnsupportedVersion(why) => kafka.Error { kind: .UnsupportedVersion, message: why.clone() }
+        .Protocol(why) => kafka.Error { kind: .Schema, message: why.clone() }
+    }
+}
+
+/// Moves every call as far as it can go now. Answers how long to wait for the network.
+pub fn Calls.work(mut c: Calls, mut cluster: kafka.cluster.Cluster<CallId>, now: i64) -> i64 {
+    for done in cluster.take_done() { c.finish(done, mut cluster) }
+    if cluster.metadata.version != c.seen {
+        c.seen = cluster.metadata.version
+        if is_known(cluster) { cluster.forgive() }
+        for i in 0u64..c.orders.len() { c.unassign(i) }
+    }
+    for i in 0u64..c.orders.len() {
+        if c.orders[i].state is .Assigned(node) && is_down(cluster.phase(node)) { c.unassign(i) }
+    }
+    let wait = c.give_up(mut cluster, now)
+    wait = std.num.min<i64>(wait, c.assign(mut cluster, now))
+    std.num.min<i64>(wait, c.offer(mut cluster, now))
+}
+
+priv fn is_down(phase: Option<kafka.cluster.Phase>) -> bool { phase == .Some(.Lost) || phase == .Some(.Refused) }
+
+/// Whether the cluster itself has said which nodes it has.
+priv fn is_known(cluster: kafka.cluster.Cluster<CallId>) -> bool { cluster.metadata.nodes.any({ n => n.id >= 0 }) }
+
+priv fn Calls.unassign(mut c: Calls, i: u64) {
+    if c.orders[i].state is .Assigned(node) {
+        let _ = c.ready_by.remove(node)
+        c.orders[i].state = .Waiting
+    }
+}
+
+priv fn Calls.finish(mut c: Calls, done: kafka.cluster.Done<CallId>, mut cluster: kafka.cluster.Cluster<CallId>) {
+    let .Some(i) = c.find(done.tag) else { return }
+    match done.outcome {
+        .Answered(frame) => {
+            let answer = Answer { node: known_or_bare(cluster, done.conn), api: done.api, version: done.version, correlation: done.correlation, frame: frame.clone(), has_controllers: cluster.has_controllers() }
+            let _ = try c.orders.remove(i)
+            c.events.push((done.tag.caller, .Answered { number: done.tag.number, answer }))
+        }
+        .Sent => {}
+        .Lost { refused, .. } => c.fail(i, if refused is .Some(why) { why.clone() } else {
+            kafka.Error { kind: .Disconnect, message: "Cancelled ${c.orders[i].call.name} request with correlation id ${done.correlation} due to node ${done.conn} being disconnected" }
+        })
+    }
+}
+
+/// Ends what has no time left. Answers when the next one will have none.
+priv fn Calls.give_up(mut c: Calls, mut cluster: kafka.cluster.Cluster<CallId>, now: i64) -> i64 {
+    let wait = i64.MAX
+    let i = 0u64
+    while i < c.orders.len() {
+        let left = c.orders[i].call.deadline - now
+        let name = c.orders[i].call.name.clone()
+        let late = match c.orders[i].state {
+            .Waiting => "Timed out waiting for a node assignment. Call: $name"
+            _ => "Timed out waiting to send the call. Call: $name"
+        }
+        if left >= 0 { wait = std.num.min<i64>(wait, left + 1) } else {
+            if c.orders[i].state is .Sent(node) { cluster.close(node, now) } else {
+                c.fail(i, kafka.Error { kind: .Timeout, message: late })
+                continue
+            }
+        }
+        i += 1
+    }
+    for done in cluster.take_done() { c.finish(done, mut cluster) }
+    wait
+}
+
+/// The error for which no node can be asked for anything.
+priv fn fatal(cluster: kafka.cluster.Cluster<CallId>) -> Option<kafka.Error> {
+    if cluster.lasting is .Some(why) { return .Some(why.clone()) }
+    if cluster.refused is .Some(why) { return .Some(why.clone()) }
+    if cluster.wrong_endpoint is .Some(e) { return .Some(e.clone()) }
+    if cluster.fault is .Some(e) { return .Some(error_of_net(e)) }
+    .None
+}
+
+priv fn Calls.assign(mut c: Calls, mut cluster: kafka.cluster.Cluster<CallId>, now: i64) -> i64 {
+    let wait = i64.MAX
+    let i = 0u64
+    while i < c.orders.len() {
+        if !(c.orders[i].state is .Waiting) {
+            i += 1
+            continue
+        }
+        if c.orders[i].call.not_before > now {
+            wait = std.num.min<i64>(wait, c.orders[i].call.not_before - now)
+            i += 1
+            continue
+        }
+        if fatal(cluster) is .Some(error) {
+            c.fail(i, error)
+            continue
+        }
+        let to = c.orders[i].call.to
+        let is_known = is_known(cluster)
+        let node: Option<i32> = if !is_known { .None } else {
+            let asks_controller = to == .Controller || (to == .AnyOrController && cluster.has_controllers())
+            if asks_controller { cluster.metadata.controller } else if to is .Broker(id) {
+                if cluster.metadata.node(id).is_some() { .Some(id) } else { .None }
+            } else { if cluster.least_loaded(now).node is .Some(n) { .Some(n.id) } else { .None } }
+        }
+        if node is .Some(id) { c.orders[i].state = .Assigned(id) } else {
+            if !is_known || !(to is .Any | .AnyOrController) { cluster.metadata.want(false) }
+            if is_known && c.orders[i].call.can_move {
+                let id = c.orders[i].call.id
+                let _ = try c.orders.remove(i)
+                c.events.push((id.caller, .Gone(id.number)))
+                continue
+            }
+            wait = std.num.min<i64>(wait, c.retry_backoff_ms)
+        }
+        i += 1
+    }
+    wait
+}
+
+/// Hands each free node to the first call that waits for it.
+priv fn Calls.offer(mut c: Calls, mut cluster: kafka.cluster.Cluster<CallId>, now: i64) -> i64 {
+    let wait = i64.MAX
+    let seen: std.Set<i32> = std.Set.new()
+    for o in c.orders { if o.state is .Offered(node) | .Sent(node) { let _ = seen.insert(node) } }
+    for i in 0u64..c.orders.len() {
+        let .Assigned(id) = c.orders[i].state else { continue }
+        if !seen.insert(id) { continue }
+        let .Some(node) = cluster.metadata.node(id) else { continue }
+        let by = c.ready_by.get(id) catch { _ => 0 }
+        if !cluster.ready(node, now) {
+            if by == 0 {
+                by = now + c.request_timeout_ms
+                let _ = c.ready_by.insert(id, by)
+            }
+            if now >= by {
+                cluster.close(id, now)
+                for j in 0u64..c.orders.len() { if c.orders[j].state is .Assigned(other) && other == id { c.unassign(j) } }
+                let _ = c.ready_by.remove(id)
+                wait = 0
+                continue
+            }
+            wait = std.num.min<i64>(wait, std.num.min<i64>(by - now, cluster.delay(id, now)))
+            continue
+        }
+        let _ = c.ready_by.remove(id)
+        let time = if by == 0 { c.request_timeout_ms } else { std.num.max<i64>(by - now, 0) }
+        time = std.num.min<i64>(time, std.num.max<i64>(c.orders[i].call.deadline - now, 0))
+        c.orders[i].state = .Offered(id)
+        let call = c.orders[i].call.id
+        c.events.push((call.caller, .Free { number: call.number, node: known_or_bare(cluster, id), versions: cluster.versions(id), timeout_ms: time.to_i32() }))
+    }
+    wait
+}
+
+priv fn known_or_bare(cluster: kafka.cluster.Cluster<CallId>, id: i32) -> kafka.cluster.Node {
+    cluster.metadata.node(id) ?? kafka.cluster.Node { id, host: "", port: -1 }
+}
+
+/// As Java shows a node.
+priv fn node_text(n: kafka.cluster.Node) -> str { "${n.host}:${n.port} (id: ${n.id} rack: ${n.rack ?? "null"} isFenced: false)" }

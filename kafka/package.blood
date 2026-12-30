@@ -1,0 +1,12 @@
+Package {
+    name: "kafka"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

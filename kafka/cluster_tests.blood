@@ -1,0 +1,174 @@
+namespace kafka.cluster_tests
+
+
+priv fn cluster() -> kafka.cluster.Cluster<str> {
+    let metadata = kafka.cluster.Metadata.new(kafka.Backoff { first_ms: 100, most_ms: 1000 }, 300_000)
+    metadata.start([("one", 1001)])
+    let c = kafka.cluster.Cluster.new<str>(kafka.cluster.Options {
+        client_id: "me", reconnect: kafka.Backoff { first_ms: 50, most_ms: 1000 }, setup: kafka.Backoff { first_ms: 10_000, most_ms: 30_000 }
+        request_timeout_ms: 30_000, max_in_flight: 5, rebootstrap: true, rebootstrap_after_ms: 300_000, cluster_check: true, idle_ms: 540_000
+    }, move metadata, 7)
+    c.topics = .Names { names: ["t"], auto_create: true }
+    c
+}
+
+/// What the client did, in one line each.
+priv fn steps(mut c: kafka.cluster.Cluster<str>) -> Vec<str> {
+    c.take_steps().map({ step => match step {
+        .Connect { conn, host, port } => "connect $conn $host:$port"
+        .Write { conn, bytes } => "write $conn api ${bytes[5]} version ${bytes[7]}"
+        .Close { conn } => "close $conn"
+    } })
+}
+
+priv fn reply<R: kafka.wire.Message>(answer: R, version: i16, correlation: i32, flexible: bool) -> Vec<u8> fails { kafka.wire.Error } {
+    let out = kafka.wire.Writer.new()
+    kafka.wire.Message.put(kafka.messages.ResponseHeader { correlation_id: correlation }, if flexible { 1 } else { 0 }, mut out)?
+    kafka.wire.Message.put(answer, version, mut out)?
+    kafka.wire.Writer.into_vec(move out)
+}
+
+priv fn versions() -> kafka.messages.ApiVersionsResponse {
+    let apis: Vec<(i16, i16)> = [(18, 4), (3, 13), (0, 12), (1, 17)]
+    kafka.messages.ApiVersionsResponse { api_keys: apis.map({ one => kafka.messages.ApiVersionsResponse.ApiVersion { api_key: one.0, min_version: 0, max_version: one.1 } }) }
+}
+
+priv fn metadata(leader: i32, epoch: i32) -> kafka.messages.MetadataResponse {
+    kafka.messages.MetadataResponse {
+        cluster_id: .Some("c"), controller_id: 1
+        brokers: [1i32, 2].to_vec().map({ id => kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: id, host: "b$id", port: 1000 + id } })
+        topics: [kafka.messages.MetadataResponse.MetadataResponseTopic {
+            name: .Some("t"), topic_id: kafka.wire.Uuid { hi: 1, lo: 1 }
+            partitions: [kafka.messages.MetadataResponse.MetadataResponsePartition { partition_index: 0, leader_id: leader, leader_epoch: epoch, replica_nodes: [1, 2], isr_nodes: [1, 2] }]
+        }]
+    }
+}
+
+/// Goes through the first connection until metadata is known. Uses correlation ids 0 and 1.
+priv fn begin(mut c: kafka.cluster.Cluster<str>) fails { kafka.wire.Error } {
+    let _ = c.start(1000)
+    assert steps(mut c) == ["connect -1 one:1001"]
+    c.connected(-1, 1010)
+    assert steps(mut c) == ["write -1 api 18 version 5"]
+    c.sent(-1, 1010)
+    // This broker is older: it says so, and lists what it has.
+    c.received(-1, reply(kafka.messages.ApiVersionsResponse { error_code: 35, api_keys: versions().api_keys }, 0, 0, false)?, 1020)
+    assert steps(mut c) == ["write -1 api 18 version 4"]
+    c.sent(-1, 1020)
+    c.received(-1, reply(versions(), 4, 1, false)?, 1030)
+    let _ = c.start(1030)
+    assert steps(mut c) == ["write -1 api 3 version 13"]
+    c.sent(-1, 1030)
+    c.received(-1, reply(metadata(1, 5), 13, 2, true)?, 1040)
+    assert c.metadata.cluster_id == .Some("c")
+}
+
+priv fn tp() -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: "t", partition: 0 } }
+
+test "a client learns the cluster from a configured address, then talks to the leader" {
+    let c = cluster()
+    begin(mut c)?
+    let leader = c.metadata.leader(tp())
+    assert leader.epoch == .Some(5)
+    let node = leader.node ?? kafka.cluster.Node { id: 0, host: "", port: 0 }
+    assert node.host == "b1"
+    assert !c.ready(node, 1050)
+    assert steps(mut c) == ["connect 1 b1:1001"]
+    c.connected(1, 1060)
+    let _ = c.take_steps()
+    c.sent(1, 1060)
+    c.received(1, reply(versions(), 5, 3, false)?, 1070)
+    assert c.ready(node, 1070)
+    let how = kafka.cluster.Sending { version: c.version(1, kafka.messages.ProduceRequest.API, "PRODUCE", 3, 13)?, timeout_ms: 500, wants_answer: false }
+    assert how.version == 12
+    c.send(1, kafka.messages.ProduceRequest {}, how, "quiet", 1070)?
+    // The next one waits until the first has left.
+    assert !c.ready(node, 1070)
+    c.sent(1, 1071)
+    c.send(1, kafka.messages.ProduceRequest {}, kafka.cluster.Sending { version: 12, timeout_ms: 500 }, "loud", 1072)?
+    c.sent(1, 1073)
+    c.expire(1572)
+    assert c.take_done().map({ d => "${d.tag} ${d.outcome is .Sent}" }) == ["quiet true"]
+    c.expire(1573)
+    assert c.take_done().map({ d => "${d.tag} ${d.outcome is .Lost { timed_out: true, .. }}" }) == ["loud true"]
+    assert c.is_waiting(1, 1573)
+    assert c.metadata.is_wanted()
+}
+
+test "an answer from a broker that is behind does not replace a newer leader" {
+    let c = cluster()
+    begin(mut c)?
+    let asked = c.metadata.ask(2000, false)
+    c.metadata.update(metadata(2, 4), 13, asked, 2000, { _, _, _ => true })
+    assert c.metadata.leader(tp()).epoch == .Some(5)
+    c.metadata.update(metadata(2, 6), 13, asked, 2100, { _, _, _ => true })
+    assert (c.metadata.leader(tp()).node ?? kafka.cluster.Node { id: 0, host: "", port: 0 }).id == 2
+    assert c.metadata.saw_epoch(tp(), 7)
+    assert c.metadata.leader(tp()).node.is_none()
+}
+
+test "a broker that refuses the credentials is reported and not tried at once" {
+    let c = cluster()
+    let _ = c.start(1000)
+    let _ = c.take_steps()
+    let no = kafka.Error { kind: .SaslAuthentication, message: "no" }
+    c.lost(-1, .Some(no.clone()), 1010)
+    assert c.refused == .Some(no.clone())
+    assert c.refusal(-1) == .Some(no)
+    assert c.phase(-1) == .Some(.Refused)
+    let _ = c.start(1011)
+    assert steps(mut c).len() == 0
+}
+
+test "waiting grows from the first value to the last" {
+    let b = kafka.Backoff { first_ms: 50, most_ms: 1000 }
+    let waits: Vec<i64> = []
+    for n in 0i64..7 { waits.push(b.delay(n, 0.5)) }
+    assert waits == [50, 100, 200, 400, 800, 1000, 1000]
+    assert b.delay(0, 0.0) == 40
+    assert kafka.Backoff { first_ms: 50, most_ms: 20 }.delay(3, 0.1) == 20
+}
+
+test "a connection that nobody uses is closed after its time" {
+    let c = cluster()
+    begin(mut c)?
+    let _ = steps(mut c)
+    c.expire(1040 + 540_000)
+    assert steps(mut c).len() == 0
+    c.expire(1040 + 540_001)
+    assert steps(mut c) == ["close -1"]
+}
+
+test "a client that learns nothing for five minutes starts from the configured addresses again" {
+    let c = cluster()
+    begin(mut c)?
+    c.lost(-1, .None, 1050)
+    let _ = steps(mut c)
+    c.metadata.want(true)
+    // Brokers 1 and 2 are the only ones known now, and neither answers.
+    let now = 2000i64
+    let tried: std.Set<str> = std.Set.new()
+    while now < 2000 + 299_000 {
+        let _ = c.start(now)
+        for step in steps(mut c) {
+            if step.starts_with("connect 1 ") { c.lost(1, .None, now); let _ = tried.insert("1") }
+            if step.starts_with("connect 2 ") { c.lost(2, .None, now); let _ = tried.insert("2") }
+            assert !step.starts_with("connect -1")
+        }
+        c.expire(now)
+        now += 100
+    }
+    assert tried.len() == 2
+    let back = false
+    while now < 2000 + 310_000 && !back {
+        let _ = c.start(now)
+        for step in steps(mut c) {
+            if step.starts_with("connect 1 ") { c.lost(1, .None, now) }
+            if step.starts_with("connect 2 ") { c.lost(2, .None, now) }
+            if step == "connect -1 one:1001" { back = true }
+        }
+        c.expire(now)
+        now += 100
+    }
+    assert back
+}

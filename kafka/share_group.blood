@@ -1,0 +1,390 @@
+/// Membership of a share group: finding its coordinator, telling it regularly that this member is
+/// alive, and taking the partitions that it gives. The rules are derived from Apache Kafka 4.4.0
+/// (Apache License 2.0), `CoordinatorRequestManager`, `AbstractHeartbeatRequestManager` and
+/// `AbstractMembershipManager`.
+namespace kafka.share
+
+@derive(Copy, Eq, Show)
+enum State {
+    Unsubscribed
+    Joining
+    /// There is an assignment that was not taken yet.
+    Reconciling
+    /// It was taken, and the coordinator does not know.
+    Acknowledging
+    Stable
+    Leaving
+    /// It left because the user did not poll, and joins again when he does.
+    Stale
+    Fatal
+}
+
+/// What the coordinator wants this member to read. `round` counts the changes.
+@derive(Eq)
+struct Target { round: i64, parts: Vec<(kafka.wire.Uuid, Vec<i32>)> }
+
+/// Something that is asked again after failures, a bit later each time.
+struct Attempts { is_sent: bool = false, failures: i64 = 0, not_before: i64 = 0 }
+
+fn Attempts.can_send(a: Attempts, now: i64) -> bool { !a.is_sent && now >= a.not_before }
+
+struct Group {
+    options: Options
+    member_id: str
+    /// 0 to join, -1 to leave.
+    epoch: i32 = 0
+    state: State = .Unsubscribed
+    topics: Vec<str> = []
+    is_changed: bool = false
+    target: Option<Target> = .None
+    current: Option<Target> = .None
+    names: std.Map<kafka.wire.Uuid, str> = std.Map.new()
+    assigned: Vec<kafka.cluster.TopicPartition> = []
+    is_reassigned: bool = false
+    has_epoch: bool = false
+
+    is_late: bool = false
+    /// The user has to poll before.
+    poll_until: i64
+    interval_ms: i64 = 0
+    beat_at: i64 = 0
+    beat: Attempts = Attempts {}
+    sent_rack: bool = false
+    sent_topics: Option<Vec<str>> = .None
+
+    coordinator: Option<kafka.cluster.Node> = .None
+    lookup: Attempts = Attempts {}
+    lookup_error: Option<kafka.Error> = .None
+    /// Somebody waits until the group was left.
+    is_leaving: bool = false
+    is_closing: bool = false
+    /// For the user, who hears of them in the next poll.
+    errors: Vec<kafka.Error> = []
+    /// When the last heartbeat was sent.
+    beaten_at: Option<i64> = .None
+    facts: Vec<Fact> = []
+    dice: kafka.Dice
+}
+
+fn Group.new(options: Options, member_id: str, now: i64, seed: u64) -> Group {
+    Group { options: options.clone(), member_id: member_id.clone(), poll_until: plus(now, options.max_poll_interval_ms), dice: kafka.Dice.new(seed) }
+}
+
+fn Group.failed(mut g: Group, a: Attempts, now: i64) -> Attempts {
+    Attempts { is_sent: false, failures: a.failures + 1, not_before: now + g.options.retry.delay(a.failures, g.dice.fraction()) }
+}
+
+// The coordinator.
+
+/// Whether it is time to ask which broker the coordinator is.
+fn Group.starts_lookup(mut g: Group, now: i64) -> bool {
+    if g.is_closing || g.coordinator.is_some() || !g.lookup.can_send(now) { return false }
+    g.lookup.is_sent = true
+    true
+}
+
+fn Group.found(mut g: Group, move answer: Result<kafka.messages.FindCoordinatorResponse, kafka.Error>, now: i64) {
+    g.lookup_error = .None
+    let result = try {
+        let response = move answer?
+        let id = g.options.group_id.clone()
+        let one = if response.coordinators.find_index({ c => c.key == id }) is .Some(i) { response.coordinators[i].clone() } else if response.coordinators.len() == 0 && response.host != "" {
+            kafka.messages.FindCoordinatorResponse.Coordinator { node_id: response.node_id, host: response.host.clone(), port: response.port, error_code: response.error_code }
+        } else { fail problem(.IllegalState, "Response did not contain expected coordinator section for groupId: $id") }
+        if one.error_code == 30 { fail g.denied() }
+        if broker_error(one.error_code) is .Some(e) { fail e.clone() }
+        one
+    }
+    match move result {
+        .Ok(one) => {
+            // Its own connection, so that a fetch that waits for records does not hold up heartbeats.
+            g.coordinator = .Some(kafka.cluster.Node { id: i32.MAX - one.node_id, host: one.host.clone(), port: one.port })
+            g.lookup = Attempts { not_before: now + g.options.retry.delay(0, g.dice.fraction()) }
+        }
+        .Err(e) => {
+            g.lookup = g.failed(g.lookup, now)
+            g.coordinator = .None
+            if !e.kind.is_retriable() { g.lookup_error = .Some(e.clone()) }
+        }
+    }
+}
+
+fn Group.denied(g: Group) -> kafka.Error { problem(.GroupAuthorization, "Not authorized to access group: ${g.options.group_id}") }
+
+// What the user does.
+
+/// The topics changed. Joining waits for the next poll.
+fn Group.subscribe(mut g: Group, topics: [str]) {
+    g.topics = topics.to_vec()
+    g.is_changed = true
+}
+
+/// The user polls.
+fn Group.polled(mut g: Group, now: i64) {
+    if g.is_changed {
+        g.is_changed = false
+        if g.state == .Unsubscribed { g.join() }
+    }
+    if now >= g.poll_until {
+        g.is_late = false
+        if g.state == .Stale { g.join() }
+    }
+    g.poll_until = plus(now, g.options.max_poll_interval_ms)
+}
+
+/// `is_leaving` turns false when the coordinator knows, or cannot be told.
+fn Group.leave(mut g: Group) {
+    g.topics = []
+    if g.state == .Unsubscribed || g.state == .Fatal || g.state == .Stale {
+        g.assign([])
+        return
+    }
+    if g.state == .Leaving { return }
+    g.is_leaving = true
+    g.drop_assignment()
+    g.start_leaving()
+}
+
+// Membership.
+
+fn Group.set_epoch(mut g: Group, epoch: i32) {
+    if g.epoch != epoch { g.has_epoch = true }
+    g.epoch = epoch
+}
+
+fn Group.join(mut g: Group) {
+    if g.state == .Fatal { return }
+    g.set_epoch(0)
+    g.state = .Joining
+    g.forget_target()
+}
+
+fn Group.start_leaving(mut g: Group) {
+    g.set_epoch(-1)
+    g.current = .None
+    g.state = .Leaving
+}
+
+fn Group.forget_target(mut g: Group) {
+    g.target = .None
+    g.names.clear()
+}
+
+fn Group.assign(mut g: Group, move parts: Vec<kafka.cluster.TopicPartition>) {
+    g.assigned = parts
+    g.is_reassigned = true
+}
+
+fn Group.drop_assignment(mut g: Group) {
+    g.assign([])
+    g.current = .None
+    g.forget_target()
+}
+
+fn Group.is_reconciled(g: Group) -> bool { g.current == g.target }
+
+/// The coordinator does not know this member any more.
+fn Group.fenced(mut g: Group) {
+    if g.state == .Leaving {
+        g.state = .Unsubscribed
+        g.is_leaving = false
+        return
+    }
+    if g.state == .Unsubscribed { return }
+    g.drop_assignment()
+    g.join()
+}
+
+fn Group.fatal(mut g: Group, e: kafka.Error) {
+    g.errors.push(e.clone())
+    g.state = .Fatal
+    g.has_epoch = true
+    if g.is_leaving {
+        g.is_leaving = false
+        return
+    }
+    g.drop_assignment()
+}
+
+fn Group.end_rebalance(mut g: Group, next: State) {
+    g.state = next
+    g.facts.push(.Rebalanced)
+}
+
+/// Takes the assignment, as far as the names of its topics are known.
+fn Group.reconcile(mut g: Group, mut known: kafka.cluster.Metadata) {
+    if g.state != .Reconciling || g.is_reconciled() { return }
+    let .Some(target) = g.target else { return }
+    let parts: Vec<(kafka.wire.Uuid, Vec<i32>)> = []
+    let tps: Vec<kafka.cluster.TopicPartition> = []
+    let is_missing = false
+    for (id, numbers) in target.parts {
+        let name = g.names.get_cloned(id)
+        for topic in known.topics.values() { if topic.id == id { name = .Some(topic.name.clone()) } }
+        let .Some(topic) = name else {
+            is_missing = true
+            continue
+        }
+        g.names.insert(id, topic.clone())
+        parts.push((id, numbers.clone()))
+        for n in numbers { tps.push(kafka.cluster.TopicPartition { topic: topic.clone(), partition: n }) }
+    }
+    if is_missing { known.want(true) }
+    if g.current is .Some(c) && c.parts == parts {
+        if c.round == target.round { return }
+        g.current = .Some(Target { round: target.round, parts })
+        g.end_rebalance(.Acknowledging)
+        return
+    }
+    tps.sort_by({ a, b => if a.topic == b.topic { a.partition.cmp(b.partition) } else { a.topic.cmp(b.topic) } })
+    g.assign(tps)
+    g.names.retain({ id, _ => parts.any({ p => p.0 == id }) })
+    g.current = .Some(Target { round: target.round, parts })
+    g.end_rebalance(.Acknowledging)
+}
+
+// Heartbeats.
+
+/// The heartbeat that is due, and whether its answer matters.
+fn Group.heartbeat(mut g: Group, now: i64) -> Option<(kafka.messages.ShareGroupHeartbeatRequest, bool)> {
+    let is_silent = g.state == .Unsubscribed || g.state == .Fatal || g.state == .Stale
+    if g.coordinator.is_none() || is_silent {
+        if g.state == .Leaving {
+            g.state = .Unsubscribed
+            g.is_leaving = false
+        }
+        if std.mem.replace(mut g.lookup_error, .None) is .Some(e) { g.errors.push(e.clone()) }
+        return .None
+    }
+    if now >= g.poll_until && g.state != .Leaving {
+        g.is_late = true
+        g.start_leaving()
+        let q = g.make_heartbeat(now)
+        g.start_beating_over()
+        return .Some((q, false))
+    }
+    let is_urgent = g.state == .Leaving || ((g.state == .Acknowledging || g.state == .Joining) && !g.beat.is_sent)
+    if !is_urgent && !(now >= g.beat_at && g.beat.can_send(now)) { return .None }
+    .Some((g.make_heartbeat(now), true))
+}
+
+fn Group.start_beating_over(mut g: Group) {
+    g.beat = Attempts {}
+    g.beat_at = 0
+    g.sent_rack = false
+    g.sent_topics = .None
+}
+
+fn Group.make_heartbeat(mut g: Group, now: i64) -> kafka.messages.ShareGroupHeartbeatRequest {
+    let q = kafka.messages.ShareGroupHeartbeatRequest { group_id: g.options.group_id.clone(), member_id: g.member_id.clone(), member_epoch: g.epoch }
+    if !g.sent_rack && g.options.client_rack != "" {
+        q.rack_id = .Some(g.options.client_rack.clone())
+        g.sent_rack = true
+    }
+    let topics = g.topics.clone()
+    topics.sort()
+    if g.state == .Joining || g.sent_topics != .Some(topics.clone()) {
+        q.subscribed_topic_names = .Some(g.topics.clone())
+        g.sent_topics = .Some(topics)
+    }
+    g.beat.is_sent = true
+    g.beaten_at = .Some(now)
+    g.beat_at = now + g.interval_ms
+    if g.state == .Acknowledging { g.state = if g.is_reconciled() { .Stable } else { .Reconciling } }
+    if g.state == .Leaving {
+        if g.is_late {
+            g.state = .Stale
+            g.drop_assignment()
+        } else { g.state = .Unsubscribed }
+    }
+    q
+}
+
+/// Takes in the answer to a heartbeat, or why there is none.
+fn Group.beaten(mut g: Group, move answer: Result<kafka.messages.ShareGroupHeartbeatResponse, kafka.Error>, now: i64) {
+    match move answer {
+        .Ok(response) => if response.error_code == 0 { g.succeeded(response, now) } else { g.refused(response, now) }
+        .Err(e) => {
+            g.fail_beat(now)
+            if e.kind.is_retriable() {
+                if e.kind == .Disconnect { g.coordinator = .None }
+            } else if e.kind == .UnsupportedVersion {
+                g.fatal(kafka.Error {
+                    kind: .UnsupportedVersion, cause: "$e"
+                    message: "The cluster does not support the share group protocol using ShareGroupHeartbeat API version 1 or later. This version of the API was introduced in Apache Kafka v4.1."
+                })
+            } else { g.fatal(e) }
+            g.end_leaving()
+        }
+    }
+}
+
+/// A failed heartbeat is not sent again when it was to tell that the member left.
+fn Group.end_leaving(mut g: Group) { if g.state == .Unsubscribed { g.is_leaving = false } }
+
+fn Group.fail_beat(mut g: Group, now: i64) {
+    g.beat = g.failed(g.beat, now)
+    g.beat_at = 0
+    g.sent_rack = false
+    g.sent_topics = .None
+}
+
+fn Group.succeeded(mut g: Group, response: kafka.messages.ShareGroupHeartbeatResponse, now: i64) {
+    let interval = response.heartbeat_interval_ms.to_i64()
+    if interval != g.interval_ms {
+        g.interval_ms = interval
+        g.beat_at = now + interval
+    }
+    g.beat = Attempts { not_before: now + g.options.retry.delay(0, g.dice.fraction()) }
+    if g.state == .Leaving { return }
+    if response.member_epoch < 0 {
+        if g.state != .Stale && g.state != .Fatal { g.is_leaving = false }
+        return
+    }
+    if g.state == .Unsubscribed || g.state == .Fatal || g.state == .Stale { return }
+    g.set_epoch(response.member_epoch)
+    let .Some(assignment) = response.assignment else { return }
+    let parts: Vec<(kafka.wire.Uuid, Vec<i32>)> = []
+    for t in assignment.topic_partitions {
+        let numbers = t.partitions.clone()
+        numbers.sort()
+        parts.push((t.topic_id, numbers))
+    }
+    parts.sort_by({ a, b => if a.0.hi == b.0.hi { a.0.lo.cmp(b.0.lo) } else { a.0.hi.cmp(b.0.hi) } })
+    let round = if g.target is .Some(t) { if t.parts == parts { t.round } else { t.round + 1 } } else { 0 }
+    g.target = .Some(Target { round, parts })
+    if !g.is_reconciled() { g.state = .Reconciling } else if g.state == .Reconciling { g.end_rebalance(.Stable) } else if g.state == .Joining { g.state = .Stable }
+}
+
+fn Group.refused(mut g: Group, response: kafka.messages.ShareGroupHeartbeatResponse, now: i64) {
+    let code = response.error_code
+    g.fail_beat(now)
+    let error = kafka.error_with(code, response.error_message) ?? problem(.Kafka, "")
+    match code {
+        // The coordinator moved, or is not there yet.
+        16 | 15 => {
+            g.coordinator = .None
+            g.start_beating_over()
+        }
+        14 => {}
+        30 => g.fatal(g.denied())
+        29 => g.errors.push(error_of_code(code))
+        110 | 25 => {
+            g.fenced()
+            g.start_beating_over()
+        }
+        69 => if g.state != .Unsubscribed { g.fatal(error) }
+        35 => g.fatal(problem(.UnsupportedVersion, "The cluster does not support the share group protocol. To use share groups, the cluster must have the share group protocol enabled."))
+        _ => g.fatal(error)
+    }
+    g.end_leaving()
+}
+
+/// How long there is nothing to do.
+fn Group.wait_ms(g: Group, now: i64) -> i64 {
+    if g.coordinator.is_none() { return if g.lookup.is_sent || g.is_closing { i64.MAX } else { std.num.max<i64>(g.lookup.not_before - now, 0) } }
+    if g.state == .Unsubscribed || g.state == .Fatal || g.state == .Stale { return i64.MAX }
+    if g.state == .Leaving || ((g.state == .Acknowledging || g.state == .Joining) && !g.beat.is_sent) { return 0 }
+    if g.beat.is_sent && now >= g.beat_at { return i64.MAX }
+    std.num.max<i64>(std.num.max<i64>(g.beat_at, if g.beat.is_sent { 0 } else { g.beat.not_before }) - now, 0)
+}

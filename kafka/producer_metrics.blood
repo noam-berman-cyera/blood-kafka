@@ -1,0 +1,88 @@
+/// What a producer records about itself.
+namespace kafka.producer
+
+/// Something that Java's producer has a metric for. The producer notes it, and `Meters` records it.
+enum Fact {
+    /// All that goes to one broker in one round, also if it is nothing.
+    Request { batches: Vec<BatchFact> }
+    Answered { conn: i32, took_ms: i64 }
+    Retried { topic: str, records: i32 }
+    Failed { topic: str, records: i32 }
+    Split
+}
+
+pub struct BatchFact {
+    topic: str
+    records: i32
+    bytes: u64
+    ratio: f32
+    queued_ms: i64
+    largest: u64
+}
+
+struct Meters {
+    metrics: kafka.metrics.Metrics
+    links: kafka.metrics.Links
+    all: kafka.metrics.Set<kafka.metrics.Producer>
+    topics: std.Map<str, kafka.metrics.Set<kafka.metrics.ProducerTopic>>
+}
+
+/// `started_at` is in milliseconds since 1970.
+fn Meters.new(client_id: str, windows: kafka.metrics.Windows, started_at: i64, now: i64) -> Meters {
+    let metrics = kafka.metrics.Metrics.new(client_id, windows, started_at, now)
+    let links = kafka.metrics.Links.open(mut metrics, "producer", now)
+    let all = metrics.open<kafka.metrics.Producer>("producer", [], now)
+    Meters { metrics, links, all, topics: std.Map.new() }
+}
+
+fn Meters.record(mut m: Meters, sensor: kafka.metrics.Producer, value: f64, now: i64) { m.metrics.record(m.all, sensor, value, now) }
+
+fn Meters.record_topic(mut m: Meters, topic: str, sensor: kafka.metrics.ProducerTopic, value: f64, now: i64) {
+    if m.topics.get_view_str(topic) is .Some(set) { m.metrics.record(set, sensor, value, now) }
+}
+
+fn Meters.take(mut m: Meters, facts: [Fact], now: i64) {
+    for fact in facts {
+        match fact {
+            .Request { batches } => {
+                let records = 0i32
+                for b in batches {
+                    m.sent(b, now)
+                    records += b.records
+                }
+                m.record(.RecordsPerRequest, records.to_f64(), now)
+            }
+            .Answered { conn, took_ms } => {
+                m.record(.RequestTime, took_ms.to_f64(), now)
+                m.links.record_latency(mut m.metrics, conn, took_ms, now)
+            }
+            .Retried { topic, records } => {
+                m.record(.RecordRetries, records.to_f64(), now)
+                m.record_topic(topic, .RecordRetries, records.to_f64(), now)
+            }
+            .Failed { topic, records } => {
+                m.record(.Errors, records.to_f64(), now)
+                m.record_topic(topic, .RecordErrors, records.to_f64(), now)
+            }
+            .Split => m.record(.BatchSplitRate, 1.0, now)
+        }
+    }
+}
+
+/// A topic gets metrics of its own with its first batch.
+fn Meters.sent(mut m: Meters, b: BatchFact, now: i64) {
+    if !m.topics.contains(b.topic) { let _ = m.topics.insert(b.topic.clone(), m.metrics.open<kafka.metrics.ProducerTopic>("producer", [("topic", b.topic.clone())], now)) }
+    m.record_topic(b.topic, .RecordsPerBatch, b.records.to_f64(), now)
+    m.record_topic(b.topic, .Bytes, b.bytes.to_f64(), now)
+    m.record_topic(b.topic, .CompressionRate, b.ratio.to_f64(), now)
+    m.record(.BatchSize, b.bytes.to_f64(), now)
+    m.record(.QueueTime, b.queued_ms.to_f64(), now)
+    m.record(.CompressionRate, b.ratio.to_f64(), now)
+    m.record(.RecordSize, b.largest.to_f64(), now)
+}
+
+/// Takes what happened on the connections.
+fn Meters.hear(mut m: Meters, readings: kafka.cluster.Readings, now: i64) {
+    m.links.record(mut m.metrics, readings)
+    for ms in kafka.metrics.throttles(readings) { m.record(.ProduceThrottleTime, ms, now) }
+}

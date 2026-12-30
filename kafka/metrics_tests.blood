@@ -1,0 +1,189 @@
+namespace kafka.metrics_tests
+
+fn stats_of(kind: str) -> Vec<kafka.metrics.Stat> {
+    match kind {
+        "Avg" => [.Recent(.Avg)]
+        "Max" => [.Recent(.Max)]
+        "Min" => [.Recent(.Min)]
+        "Sum" => [.Recent(.Sum)]
+        "Count" => [.Recent(.Count)]
+        "RateSum" => [.Rate(.Sum, .Second)]
+        "RateCount" => [.Rate(.Count, .Second)]
+        "RateNanos" => [.Rate(.Sum, .Nanosecond)]
+        "RateHour" => [.Rate(.Count, .Hour)]
+        "SimpleRate" => [.SimpleRate]
+        "Total" => [.Total]
+        "Times" => [.Times]
+        "Last" => [.Last]
+        "MeterSum" => [.Total, .Rate(.Sum, .Second)]
+        _ => [.Times, .Rate(.Count, .Second)]
+    }
+}
+
+@overflow(wrap)
+fn mixed(hash: u64, value: f64) -> u64 { hash * 31 + std.f64.to_bits(value) }
+
+test "every statistic says what Java's says" {
+    provide { std.sys.SystemFs } {
+        let d = kafka.javarandom.Dice.new(44)
+        let runs = 0u64
+        for line in std.sys.Fs.read_text("kafka/testdata/metric_stats.txt")?.lines() {
+            let word = line.split(" ")
+            let windows = kafka.metrics.Windows { count: 1 + d.below(4).to_i64(), ms: 1 + d.below(20_000).to_i64() }
+            let now: i64 = 1_000_000 + d.below(1000).to_i64()
+            let series: Vec<kafka.metrics.Series> = []
+            for stat in stats_of(word[0]) { series.push(kafka.metrics.Series.new(stat)) }
+            let hash = 0u64
+            let last: f64 = 0.0
+            for _ in 0..400 {
+                now += d.below(match d.below(8) {
+                    0 => 30_000
+                    1 => if word[0] == "RateHour" { 5_000_000 } else { 3_000 }
+                    _ => 100
+                }).to_i64()
+                let value = d.below(1_000_000).to_f64() / 7.0 - 1000.0
+                if d.below(3) > 0 { for i in 0u64..series.len() { series[i].record(value, windows, now) } } else {
+                    for i in 0u64..series.len() {
+                        last = series[i].measure(windows, now)
+                        hash = mixed(hash, last)
+                    }
+                }
+            }
+            std.test.assert_eq_str(word[0], "${word[0]} ${windows.count} ${windows.ms} ${hash.to_i64()} ${std.f64.to_bits(last).to_i64()}", line)
+            runs += 1
+        }
+        assert runs == 180
+    }
+}
+
+fn new_metrics() -> kafka.metrics.Metrics { kafka.metrics.Metrics.new("c1", kafka.metrics.Windows {}, 5, 0) }
+
+fn open<S: kafka.metrics.Sensors + std.Variants>(mut m: kafka.metrics.Metrics, prefix: str, tags: [(str, str)]) {
+    let _ = m.open<S>(prefix, tags, 0)
+}
+
+const NODE: [(str, str); 1] = [("node-id", "node-7")]
+
+/// The sets that each client opens, as Java's clients do.
+fn client(name: str) -> kafka.metrics.Metrics {
+    let m = new_metrics()
+    let kind = name.split("-")[0]
+    let is_used = name.ends_with("-used")
+    let prefix = match kind {
+        "producer" => "producer"
+        "share" => "consumer-share"
+        "admin" => "admin-client"
+        _ => "consumer"
+    }
+    open<kafka.metrics.Network>(mut m, if kind == "share" { "consumer" } else { prefix }, [])
+    if is_used && (kind == "producer" || kind == "admin") { open<kafka.metrics.Node>(mut m, prefix, NODE) }
+    if kind == "producer" {
+        open<kafka.metrics.Producer>(mut m, prefix, [])
+        if is_used { open<kafka.metrics.ProducerTopic>(mut m, prefix, [("topic", "T")]) }
+    }
+    if kind == "classic" || kind == "consumer" {
+        open<kafka.metrics.Poll>(mut m, prefix, [])
+        open<kafka.metrics.Fetch>(mut m, prefix, [])
+        let has_group = !name.ends_with("-alone")
+        if kind == "classic" { if has_group { open<kafka.metrics.ClassicCoordinator>(mut m, prefix, []) } } else {
+            open<kafka.metrics.Background>(mut m, prefix, [])
+            open<kafka.metrics.Callbacks>(mut m, prefix, [])
+            if has_group {
+                open<kafka.metrics.Heartbeat>(mut m, prefix, [])
+                open<kafka.metrics.Commit>(mut m, prefix, [])
+                open<kafka.metrics.Rebalance>(mut m, prefix, [])
+            }
+        }
+        // A topic with a dot in its name also has metrics under its old name, with a line instead.
+        if is_used { for (topic, partition) in [("T", "3"), ("a.b", "0"), ("a_b", "0")] {
+            open<kafka.metrics.FetchTopic>(mut m, prefix, [("topic", topic.clone())])
+            open<kafka.metrics.FetchPartition>(mut m, prefix, [("topic", topic.clone()), ("partition", partition.clone())])
+        } }
+    }
+    if kind == "share" {
+        open<kafka.metrics.SharePoll>(mut m, prefix, [])
+        open<kafka.metrics.ShareFetch>(mut m, prefix, [])
+        open<kafka.metrics.Background>(mut m, prefix, [])
+        open<kafka.metrics.Heartbeat>(mut m, prefix, [])
+        open<kafka.metrics.ShareRebalance>(mut m, prefix, [])
+    }
+    m
+}
+
+fn listed(m: kafka.metrics.Metrics) -> Vec<str> {
+    let out: Vec<str> = []
+    for sensor in m.sensors { for metric in sensor {
+        let n = metric.name.clone()
+        let tags = std.text.join(n.tags.map({ t => "${t.0}=${t.1}" }), ",")
+        let stat = "${metric.series.stat}".replace("Stat.", ".").replace("Fold.", ".").replace("Per.", ".").replace(" { 0: ", "(").replace(", 1: ", ", ").replace(" }", ")")
+        out.push("${n.group}\t${n.name}\t$tags\t$stat\t${n.description}\tINFO never expires")
+    } }
+    out.sort()
+    out
+}
+
+test "whole clients have the metrics of Java's clients" {
+    provide { std.sys.SystemFs } {
+        let java: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+        for line in std.sys.Fs.read_text("kafka/testdata/metric_names.txt")?.lines() {
+            let at = line.find("\t")?
+            let name = line[0..at].clone()
+            let lines = java.get(name) ?? []
+            lines.push(line[at + 1..].clone())
+            let _ = java.insert(name, lines)
+        }
+        assert java.len() == 10
+        for (name, lines) in java.entries() {
+            let ours = listed(client(name))
+            for i in 0u64..std.num.min<u64>(ours.len(), lines.len()) {
+                std.test.assert_eq_str(name, ours[i], lines[i])
+                if ours[i] != lines[i] { break }
+            }
+            assert ours.len() == lines.len()
+        }
+    }
+}
+
+fn value(m: kafka.metrics.Metrics, name: str, now: i64) -> str {
+    let all = m.clone()
+    std.text.join(all.snapshot(now).filter({ v => v.0.name == name }).map({ v => "${v.1}" }), " ")
+}
+
+test "a closed set is gone, and its place is used again" {
+    let m = new_metrics()
+    let a = m.open<kafka.metrics.ProducerTopic>("producer", [("topic", "a")], 0)
+    m.record(a, .Bytes, 5.0, 0)
+    std.test.assert_eq_str("", value(m, "byte-total", 0), "5.0")
+    std.test.assert_eq_str("", value(m, "count", 0), "13.0")
+    let places = m.sensors.len()
+    m.close(move a)
+    std.test.assert_eq_str("", value(m, "byte-total", 0), "")
+    std.test.assert_eq_str("", value(m, "count", 0), "4.0")
+    let b = m.open<kafka.metrics.ProducerTopic>("producer", [("topic", "b")], 0)
+    assert m.sensors.len() == places
+    m.record(b, .Bytes, 7.0, 0)
+    std.test.assert_eq_str("", value(m, "byte-total", 0), "7.0")
+}
+
+test "what every client has" {
+    let m = new_metrics()
+    std.test.assert_eq_str("", "${value(m, "version", 0)} ${value(m, "commit-id", 0)} ${value(m, "start-time-ms", 0)}", "4.4.0 1156b2752aaa28ea 5")
+    let first = m.sensors[0][0].name.clone()
+    std.test.assert_eq_str("", "$first", "MetricName [name=commit-id, group=app-info, description=Metric indicating commit-id, tags={client-id=c1}]")
+}
+
+test "the connections with each cipher are counted, and a cipher that none has any more stays with 0" {
+    let m = kafka.metrics.Metrics.new("c", kafka.metrics.Windows {}, 0, 0)
+    let links = kafka.metrics.Links.open(mut m, "producer", 0)
+    let seen: Vec<str> = []
+    for (cipher, has_begun) in [("A", true), ("A", true), ("B", true), ("B", false), ("A", false)] {
+        links.record(mut m, kafka.cluster.Readings { ciphers: [kafka.cluster.Secured { cipher: cipher.clone(), has_begun, at: 1 }] })
+        let texts: Vec<str> = []
+        for (name, value) in m.snapshot(1) {
+            if name.name == "connections" { texts.push("${std.text.join([tag.1.clone() for tag in name.tags if tag.0 != "client-id"], " ")} $value") }
+        }
+        texts.sort()
+        seen.push(std.text.join(texts, ","))
+    }
+    std.test.assert_eq_str("counts", std.text.join(seen, "; "), "A TLSv1.3 1; A TLSv1.3 2; A TLSv1.3 2,B TLSv1.3 1; A TLSv1.3 2,B TLSv1.3 0; A TLSv1.3 1,B TLSv1.3 0")
+}

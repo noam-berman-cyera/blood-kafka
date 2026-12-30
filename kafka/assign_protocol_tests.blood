@@ -1,0 +1,83 @@
+namespace kafka.assign
+
+priv fn some_partitions(mut d: kafka.javarandom.Dice) -> Vec<TopicPartition> {
+    let all: Vec<TopicPartition> = []
+    for _ in 0..d.below(8) {
+        let topic = "t${d.below(4)}"
+        all.push(TopicPartition { topic, partition: d.below(300).to_i32() })
+    }
+    all
+}
+
+priv fn some_data(mut d: kafka.javarandom.Dice) -> Option<Vec<u8>> {
+    if d.one(2) { return .None }
+    let count = d.below(6)
+    .Some(d.bytes(count))
+}
+
+priv fn damaged(mut d: kafka.javarandom.Dice, made: Vec<u8>) -> Vec<u8> {
+    let bad = made.clone()
+    match d.below(4) {
+        0 => bad.truncate(d.below(made.len()))
+        1 => bad[1] = d.below(9).to_u8()
+        2 => bad[0] = 0xff
+        _ => {
+            let at = 2 + d.below(made.len() - 2)
+            bad[at] = d.below(256).to_u8()
+        }
+    }
+    bad
+}
+
+priv fn shown_data(data: Option<Vec<u8>>) -> str { if data is .Some(bytes) { "x${std.enc.hex_str(bytes)}" } else { "-" } }
+
+priv fn shown_partitions(all: Vec<TopicPartition>) -> str {
+    let out = "["
+    for tp in all { out.push("${kafka.javarandom.hex(hash_of_partition(tp.topic, tp.partition))},") }
+    out.push("]")
+    out
+}
+
+priv fn read_subscription(bytes: Vec<u8>) -> str {
+    let s = Subscription.decode(bytes) catch { e => return "!${e.kind.name()}: ${e.message}" }
+    let out = "["
+    for topic in s.topics { out.push("${kafka.javarandom.hex(hash_of(topic))},") }
+    let generation = if s.generation is .Some(g) { "$g" } else { "-" }
+    let rack = if s.rack is .Some(r) { kafka.javarandom.hex(hash_of(r)) } else { "-" }
+    "$out]${shown_data(s.user_data)}${shown_partitions(s.owned)}$generation/$rack"
+}
+
+priv fn read_assignment(bytes: Vec<u8>) -> str {
+    let a = Assignment.decode(bytes) catch { e => return "!${e.kind.name()}: ${e.message}" }
+    "${shown_partitions(a.partitions)}${shown_data(a.user_data)}"
+}
+
+test "1,601 subscriptions and assignments, half of them damaged, have the same bytes and are read as in Java" {
+    provide { std.sys.SystemFs } {
+        let rows = std.sys.Fs.read_text("kafka/testdata/assign_bytes.txt")?.lines()
+        assert rows.len() == 1601
+        let d = kafka.javarandom.Dice.new(9)
+        for i in 0u64..400 {
+            let topics: Vec<str> = []
+            for _ in 0..d.below(4) { topics.push("t${d.below(9)}") }
+            let user_data = some_data(mut d)
+            let owned = some_partitions(mut d)
+            let generation = d.below(9).to_i32() - 2
+            let rack: Option<str> = if d.one(2) { .None } else { .Some("r${d.below(3)}") }
+            let version = d.below(6).to_i16()
+            let mine = Subscription { topics, user_data, owned, generation: .Some(generation), rack }
+            let made = mine.encode(version)?
+            assert "$i s ${std.enc.hex_str(made)} ${read_subscription(made)}" == "$i ${rows[4 * i]}"
+            let bad = damaged(mut d, made)
+            assert "$i S ${std.enc.hex_str(bad)} ${read_subscription(bad)}" == "$i ${rows[4 * i + 1]}"
+            let partitions = some_partitions(mut d)
+            let assignment = Assignment { partitions, user_data: some_data(mut d) }
+            made = assignment.encode(d.below(6).to_i16())?
+            assert "$i a ${std.enc.hex_str(made)} ${read_assignment(made)}" == "$i ${rows[4 * i + 2]}"
+            bad = damaged(mut d, made)
+            assert "$i A ${std.enc.hex_str(bad)} ${read_assignment(bad)}" == "$i ${rows[4 * i + 3]}"
+        }
+        let twice = std.enc.hex_decode_vec("00000000000200017400000001000000010001740000000100000002ffffffff")?
+        assert "A ${std.enc.hex_str(twice)} ${read_assignment(twice)}" == rows[1600]
+    }
+}

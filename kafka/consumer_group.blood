@@ -1,0 +1,535 @@
+/// What both group protocols need: the coordinator, and the offsets that are written there and read
+/// back. The rules are derived from Apache Kafka 4.4.0 (Apache License 2.0), `AbstractCoordinator`,
+/// `ConsumerCoordinator` and `CommitRequestManager`.
+namespace kafka.consumer
+
+/// Who this member is to the coordinator.
+@derive(Eq)
+pub struct Generation { pub id: i32 = -1, pub member: str = "", pub protocol: Option<str> = .None }
+
+/// Java's `ConsumerGroupMetadata`, which a transactional producer needs.
+@derive(Eq)
+pub struct GroupMetadata { pub group_id: str, pub generation: i32 = -1, pub member_id: str = "", pub instance_id: Option<str> = .None }
+
+@derive(Copy, Eq)
+priv enum CommitKind {
+    /// A call waits for it.
+    Sync
+    Async
+    Auto
+    /// Goes ahead of a rebalance.
+    Prepare
+}
+
+priv struct Commit {
+    id: u64
+    kind: CommitKind
+    offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>
+    is_sent: bool = false
+    failures: i64 = 0
+    retry_at: i64 = 0
+    /// Until when it is tried again.
+    deadline: i64
+    is_done: bool = false
+    error: Option<kafka.Error> = .None
+}
+
+/// Committed offsets that are looked up. Several calls for the same partitions share one.
+priv struct Lookup {
+    id: u64
+    partitions: Vec<kafka.cluster.TopicPartition>
+    generation: Generation
+    is_sent: bool = false
+    failures: i64 = 0
+    retry_at: i64 = 0
+    is_done: bool = false
+    error: Option<kafka.Error> = .None
+    found: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> = []
+    /// What is known although some partitions must be asked for again.
+    is_half: bool = false
+}
+
+/// The end of a commit that the user hears about.
+priv struct Completed { id: Option<u64>, offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>, error: Option<kafka.Error> }
+
+pub struct Group {
+    pub id: Option<str>
+    priv coordinator: Option<kafka.cluster.Node> = .None
+    priv is_looking: bool = false
+    priv look_at: i64 = 0
+    priv look_failures: i64 = 0
+    /// Why the coordinator cannot be had at all.
+    priv look_error: Option<kafka.Error> = .None
+    priv commits: Vec<Commit> = []
+    priv lookups: Vec<Lookup> = []
+    priv completed: Vec<Completed> = []
+    /// Another member took this one's instance id: every later call fails.
+    priv fenced: Option<kafka.Error> = .None
+    priv next_id: u64 = 1
+    priv auto_at: i64 = 0
+    /// The lookup that gives new partitions their first position.
+    priv starting: Option<u64> = .None
+}
+
+priv const NO_GROUP: str = "To use the group management or offset commit APIs, you must provide a valid group.id in the consumer configuration."
+
+pub fn Core.group_id(k: Core) -> str fails { kafka.Error } { k.group.id.clone() ?? fail problem(.InvalidGroupId, NO_GROUP) }
+
+pub fn Core.group_name(k: Core) -> str { k.group.id.clone() ?? "" }
+
+priv fn retriable_commit(e: kafka.Error) -> kafka.Error {
+    kafka.Error { kind: .RetriableCommitFailed, message: "Offset commit failed with a retriable exception. You should retry committing the latest consumed offsets.", cause: "$e" }
+}
+
+priv fn commit_failed() -> kafka.Error {
+    problem(.CommitFailed, "Commit cannot be completed since the group has already rebalanced and assigned the partitions to another member. This means that the time between subsequent calls to poll() was longer than the configured max.poll.interval.ms, which typically implies that the poll loop is spending too much time message processing. You can address this either by increasing max.poll.interval.ms or by reducing the maximum size of batches returned in poll() with max.poll.records.")
+}
+
+priv fn group_denied(group: str) -> kafka.Error { problem(.GroupAuthorization, "Not authorized to access group: $group") }
+
+priv fn error_text(code: i16) -> str { if kafka.error_of(code) is .Some(e) { e.message.clone() } else { "" } }
+
+priv fn broker_error(code: i16) -> kafka.Error { kafka.error_of(code) ?? problem(.Kafka, "") }
+
+/// The coordinator, unless its connection broke.
+pub fn Core.coordinator(mut k: Core, c: kafka.cluster.Cluster<Tag>) -> Option<kafka.cluster.Node> {
+    let .Some(node) = k.group.coordinator else { return .None }
+    let phase = c.phase(node.id)
+    if phase is .Some(.Lost) || phase is .Some(.Refused) {
+        k.group.coordinator = .None
+        return .None
+    }
+    .Some(node.clone())
+}
+
+/// The coordinator must be looked up again. A connection that still works is closed, as in Java.
+pub fn Core.lose_coordinator(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, is_broken: bool, now: i64) {
+    if k.group.coordinator is .Some(node) && !is_broken { c.close(node.id, now) }
+    k.group.coordinator = .None
+}
+
+pub fn Core.look_up_coordinator(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    let .Some(group) = k.group.id else { return }
+    if k.modern.is_closing || k.group.is_looking || now < k.group.look_at || k.group.look_error.is_some() || k.coordinator(c) is .Some(_) { return }
+    let found = c.least_loaded(now).node
+    // In the new protocol a broker that refuses the client is no answer to this question.
+    let anyone = k.is_modern()
+    if found.is_none() && !anyone { return }
+    let node = found ?? kafka.cluster.Node { id: -1, host: "", port: 0 }
+    k.group.is_looking = true
+    k.post.push(Outgoing { node, what: .Coordinator { group: group.clone() }, tag: .Coordinator, since: now, timeout_ms: k.options.request_timeout_ms, anyone })
+}
+
+pub fn Core.coordinator_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, move outcome: Outcome, now: i64) {
+    k.group.is_looking = false
+    let result = try {
+        let answer = read<kafka.messages.FindCoordinatorResponse>(move outcome)?
+        let one = if answer.coordinators.len() > 0 { answer.coordinators[0].clone() } else {
+            kafka.messages.FindCoordinatorResponse.Coordinator { node_id: answer.node_id, host: answer.host.clone(), port: answer.port, error_code: answer.error_code, error_message: answer.error_message.clone() }
+        }
+        if one.error_code == GROUP_DENIED { fail group_denied(k.group_name()) }
+        if one.error_code != 0 { fail broker_error(one.error_code) }
+        // Its own connection, so that a long wait there holds up nothing else.
+        kafka.cluster.Node { id: i32.MAX - one.node_id, host: one.host.clone(), port: one.port }
+    }
+    match move result {
+        .Ok(node) => {
+            k.group.coordinator = .Some(node.clone())
+            k.group.look_failures = 0
+            k.classic.session_until = plus(now, k.options.session_timeout_ms.to_i64())
+            if !k.is_modern() { let _ = c.ready(node, now) }
+        }
+        .Err(e) => {
+            if e.kind.is_retriable() {
+                k.group.look_at = now + k.delay(k.group.look_failures)
+                k.group.look_failures += 1
+            } else {
+                k.group.look_error = .Some(e.clone())
+            }
+            k.fail_waiting_commits(e)
+        }
+    }
+}
+
+/// How long to wait after so many failures.
+pub fn Core.delay(mut k: Core, failures: i64) -> i64 {
+    kafka.Backoff { first_ms: k.options.retry_backoff_ms, most_ms: k.options.retry_backoff_max_ms }.delay(failures, k.dice.fraction())
+}
+
+/// Commits without a call that waits get one attempt to find the coordinator.
+pub fn Core.fail_waiting_commits(mut k: Core, e: kafka.Error) {
+    if k.is_modern() && e.kind.is_retriable() { return }
+    for i in 0..k.group.commits.len() {
+        let one = k.group.commits[i].clone()
+        if one.is_sent || one.is_done || (one.kind == .Sync && !k.is_modern()) { continue }
+        k.end_commit(i, .Some(if k.is_modern() { e.clone() } else { retriable_commit(e) }), 0)
+    }
+    if !k.is_modern() { return }
+    for i in 0..k.group.lookups.len() {
+        if k.group.lookups[i].is_sent || k.group.lookups[i].is_done { continue }
+        k.group.lookups[i].is_done = true
+        k.group.lookups[i].error = .Some(e.clone())
+    }
+}
+
+/// Fails once with the reason for which there is no coordinator.
+pub fn Core.check_coordinator(mut k: Core) fails { kafka.Error } {
+    if k.group.look_error is .Some(e) {
+        let error = e.clone()
+        k.group.look_error = .None
+        fail error
+    }
+}
+
+pub fn Core.needs_coordinator(k: Core) -> bool {
+    if k.group.id.is_none() { return false }
+    if k.group.commits.any({ one => !one.is_done }) || k.group.lookups.any({ one => !one.is_done }) { return true }
+    if k.is_modern() { !k.modern.is_closing || k.modern.is_member() } else { k.classic.is_enabled || (k.positions.is_auto() && k.is_polling()) }
+}
+
+priv const GROUP_DENIED: i16 = 30
+
+/// Hands offsets over to be committed. Answers the number of the commit.
+pub fn Core.commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, kind: CommitKind, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], deadline: i64, now: i64) -> u64 {
+    let id = k.group.next_id
+    k.group.next_id += 1
+    for (tp, at) in offsets { if at.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
+    k.group.commits.push(Commit { id, kind, offsets: offsets.to_vec(), deadline })
+    if offsets.len() == 0 { k.end_commit(k.group.commits.len() - 1, .None, now) }
+    id
+}
+
+pub fn Core.find_commit(k: Core, id: u64) -> Option<u64> { k.group.commits.find_index({ one => one.id == id }) }
+
+/// The end of a commit, if it came. A finished commit is forgotten.
+pub fn Core.take_commit(mut k: Core, id: u64) -> Option<Commit> {
+    let .Some(i) = k.find_commit(id) else { return .None }
+    if !k.group.commits[i].is_done { return .None }
+    .Some(k.group.commits.remove(i) catch { _ => return .None })
+}
+
+pub fn Core.drop_commit(mut k: Core, id: u64) { k.group.commits.retain({ one => one.id != id }) }
+
+/// Whether commits that nobody waits for are still on their way.
+pub fn Core.has_async_commits(k: Core) -> bool { k.group.commits.any({ one => !one.is_done && one.kind != .Sync }) }
+
+pub fn Core.end_commit(mut k: Core, i: u64, error: Option<kafka.Error>, now: i64) {
+    k.group.commits[i].is_done = true
+    k.group.commits[i].is_sent = false
+    k.group.commits[i].error = error.clone()
+    k.is_dirty = true
+    let one = k.group.commits[i].clone()
+    let user: Option<u64> = if one.kind == .Async { .Some(one.id) } else { .None }
+    if one.offsets.len() > 0 && error.is_none() || user.is_some() {
+        // Java's new client gives no offsets with an error.
+        k.group.completed.push(Completed { id: user, offsets: if k.is_modern() && error.is_some() { [] } else { one.offsets.clone() }, error: error.clone() })
+    }
+    if error is .Some(e) {
+        if e.kind == .FencedInstanceId && !k.is_modern() && one.kind != .Sync { k.group.fenced = .Some(e.clone()) }
+        if one.kind == .Auto && (e.kind == .RetriableCommitFailed || e.kind.is_retriable()) { k.group.auto_at = now + k.options.retry_backoff_ms }
+    }
+}
+
+/// Forgets commits that nobody will ask for again.
+pub fn Core.sweep_commits(mut k: Core) { k.group.commits.retain({ one => !one.is_done || one.kind == .Sync || one.kind == .Prepare }) }
+
+/// Sends the commits and lookups that can go now.
+pub fn Core.send_offsets(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    let .Some(node) = k.coordinator(c) else { return }
+    for i in 0..k.group.commits.len() {
+        let one = k.group.commits[i].clone()
+        if one.is_done || one.is_sent || now < one.retry_at { continue }
+        let made = try {
+            let was = if k.is_modern() { k.modern_generation() } else { k.commit_generation()? }
+            let instance: Option<str> = if k.is_modern() || k.positions.is_auto() { k.options.group_instance_id.clone() } else { .None }
+            (k.commit_request(c, was, instance, one.offsets, k.is_modern()), was)
+        }
+        match move made {
+            .Ok(what) => {
+                k.group.commits[i].is_sent = true
+                let (request, was) = move what
+                k.post.push(Outgoing { node: node.clone(), what: move request, tag: .Commit { id: one.id, was }, since: now, timeout_ms: k.options.request_timeout_ms })
+            }
+            .Err(e) => k.end_commit(i, .Some(e.clone()), now)
+        }
+    }
+    for i in 0..k.group.lookups.len() {
+        let one = k.group.lookups[i].clone()
+        if one.is_done || one.is_sent || now < one.retry_at { continue }
+        k.group.lookups[i].is_sent = true
+        k.group.lookups[i].generation = k.lookup_generation()
+        let (body, latest) = k.lookup_request(c, one.partitions)
+        k.post.push(Outgoing { node: node.clone(), what: .Committed { body, latest }, tag: .Committed { id: one.id, epoch: k.modern.epoch }, since: now, timeout_ms: k.options.request_timeout_ms })
+    }
+}
+
+pub fn Core.lookup_generation(k: Core) -> Generation { if !k.is_modern() && k.classic.stage == .Stable { k.classic.generation.clone() } else { Generation {} } }
+
+/// The topics of a request body, by name or by id when all ids are known and wanted.
+priv struct Grouping { topics: Vec<(str, kafka.wire.Uuid, Vec<u64>)> = [], has_ids: bool = true }
+
+priv fn grouped(c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) -> Grouping {
+    let out = Grouping {}
+    for i in 0..partitions.len() {
+        let name = partitions[i].topic
+        let at = out.topics.find_index({ t => t.0 == name }) ?? out.topics.len()
+        if at == out.topics.len() {
+            let id = if c.metadata.topic(name) is .Some(t) { t.id } else { kafka.wire.NO_UUID }
+            if id == kafka.wire.NO_UUID { out.has_ids = false }
+            out.topics.push((name.clone(), id, []))
+        }
+        out.topics[at].2.push(i)
+    }
+    out
+}
+
+/// The request for a commit, by topic id when `by_id` and all ids are known.
+pub fn Core.commit_request(k: Core, c: kafka.cluster.Cluster<Tag>, was: Generation, instance: Option<str>, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], by_id: bool) -> Request {
+    let grouping = grouped(c, offsets.to_vec().map({ o => o.0.clone() }))
+    let with_ids = by_id && grouping.has_ids
+    let topics: Vec<kafka.messages.OffsetCommitRequest.OffsetCommitRequestTopic> = []
+    for (name, id, members) in grouping.topics {
+        topics.push(kafka.messages.OffsetCommitRequest.OffsetCommitRequestTopic {
+            name: name.clone(), topic_id: if with_ids { id } else { kafka.wire.NO_UUID }
+            partitions: members.map({ i => kafka.messages.OffsetCommitRequest.OffsetCommitRequestPartition {
+                partition_index: offsets[i].0.partition, committed_offset: offsets[i].1.offset
+                committed_leader_epoch: offsets[i].1.epoch ?? -1, committed_metadata: .Some(offsets[i].1.metadata.clone())
+            } })
+        })
+    }
+    .Commit {
+        body: kafka.messages.OffsetCommitRequest { group_id: k.group_name(), generation_id_or_member_epoch: was.id, member_id: was.member.clone(), group_instance_id: instance.clone(), topics }
+        latest: if with_ids { kafka.messages.OffsetCommitRequest.API.max } else { 9 }
+    }
+}
+
+/// The request for committed offsets, and the newest version it may go in.
+pub fn Core.lookup_request(k: Core, c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) -> (kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup, i16) {
+    let grouping = grouped(c, partitions)
+    let with_ids = k.is_modern() && grouping.has_ids
+    let topics: Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics> = []
+    for (name, id, members) in grouping.topics {
+        topics.push(kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics {
+            name: name.clone(), topic_id: if with_ids { id } else { kafka.wire.NO_UUID }, partition_indexes: members.map({ i => partitions[i].partition })
+        })
+    }
+    let body = kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup { group_id: k.group_name(), topics: .Some(topics) }
+    if k.is_modern() && k.modern.epoch > 0 {
+        body.member_id = .Some(k.modern.member.clone())
+        body.member_epoch = k.modern.epoch
+    }
+    (body, if with_ids { kafka.messages.OffsetFetchRequest.API.max } else { 9 })
+}
+
+/// What a coordinator says about each partition of a commit: the first error that counts.
+priv struct CommitErrors { code: i16 = 0, denied: Vec<str> = [] }
+
+pub fn Core.commit_errors(k: Core, c: kafka.cluster.Cluster<Tag>, answer: kafka.messages.OffsetCommitResponse) -> CommitErrors {
+    let out = CommitErrors {}
+    for t in answer.topics {
+        let name = if t.name == "" { k.name_of(c, t.topic_id) ?? "" } else { t.name.clone() }
+        for p in t.partitions {
+            if p.error_code == TOPIC_DENIED { if !out.denied.contains(name) { out.denied.push(name.clone()) } } else if p.error_code != 0 {
+                out.code = p.error_code
+                return out
+            }
+        }
+    }
+    out
+}
+
+pub fn Core.commit_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, id: u64, was: Generation, move outcome: Outcome, now: i64) {
+    if outcome is .Failed { error } && error.kind == .Disconnect { k.lose_coordinator(mut c, true, now) }
+    let made = try {
+        let answer = read<kafka.messages.OffsetCommitResponse>(move outcome)?
+        let errors = k.commit_errors(c, answer)
+        if errors.code != 0 { fail if k.is_modern() { k.modern_commit_error(mut c, errors.code, now) } else { k.classic_commit_error(mut c, errors.code, was, now) } }
+        if errors.denied.len() > 0 { fail topics_denied(errors.denied) }
+    }
+    let .Some(i) = k.find_commit(id) else { return }
+    let error: Option<kafka.Error> = if made is .Err(e) { .Some(e.clone()) } else { .None }
+    let one = k.group.commits[i].clone()
+    if error is .Some(e) {
+        let may_retry = match one.kind {
+            .Sync => e.kind.is_retriable() && now < one.deadline
+            .Prepare => k.is_modern() && (e.kind.is_retriable() || k.modern_may_retry(e, was.id)) && e.kind != .UnknownTopicOrPartition && now < one.deadline
+            _ => false
+        }
+        if may_retry {
+            let wait = k.delay(one.failures)
+            k.group.commits[i].is_sent = false
+            k.group.commits[i].failures += 1
+            k.group.commits[i].retry_at = now + wait
+            if one.kind == .Prepare { k.group.commits[i].offsets = k.positions.consumed() }
+            return
+        }
+        let is_user = one.kind == .Async
+        if e.kind.is_retriable() && (is_user || !k.is_modern()) && one.kind != .Sync {
+            k.end_commit(i, .Some(retriable_commit(e)), now)
+            return
+        }
+        if k.is_modern() && one.kind == .Sync && e.kind == .StaleMemberEpoch {
+            k.end_commit(i, .Some(problem(.CommitFailed, "OffsetCommit failed with stale member epoch. ${e.message}")), now)
+            return
+        }
+    }
+    k.end_commit(i, error, now)
+}
+
+/// The time to commit what was read.
+pub fn Core.auto_commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    if !k.options.auto_commit || k.group.id.is_none() || now < k.group.auto_at { return }
+    if k.is_modern() && k.group.commits.any({ one => !one.is_done && one.kind == .Auto }) { return }
+    k.group.auto_at = now + k.options.auto_commit_interval_ms.to_i64()
+    let _ = k.commit(mut c, .Auto, k.positions.consumed(), i64.MAX, now)
+}
+
+/// Asks for the committed offsets of these partitions, together with an earlier request for the same.
+pub fn Core.look_up(mut k: Core, partitions: [kafka.cluster.TopicPartition]) -> u64 {
+    let generation = k.lookup_generation()
+    for one in k.group.lookups {
+        if one.is_done || one.partitions.len() != partitions.len() || (one.is_sent && one.generation != generation) { continue }
+        if !partitions.any({ tp => !one.partitions.contains(tp) }) { return one.id }
+    }
+    let id = k.group.next_id
+    k.group.next_id += 1
+    k.group.lookups.push(Lookup { id, partitions: partitions.to_vec(), generation })
+    id
+}
+
+/// The lookup, when it is over. It stays for others that wait for it until the end of the step.
+pub fn Core.lookup(k: Core, id: u64) -> Option<Lookup> {
+    let .Some(i) = k.group.lookups.find_index({ one => one.id == id }) else { return .None }
+    if k.group.lookups[i].is_done { .Some(k.group.lookups[i].clone()) } else { .None }
+}
+
+/// The new client answers with what it has when the time is up.
+pub fn Core.half_found(k: Core, id: u64) -> Option<Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)>> {
+    for one in k.group.lookups { if one.id == id && one.is_half { return .Some(one.found.clone()) } }
+    .None
+}
+
+/// Lookups that nobody waits for are forgotten.
+pub fn Core.sweep_lookups(mut k: Core) {
+    let wanted: Vec<u64> = []
+    if k.group.starting is .Some(id) { wanted.push(id) }
+    for job in k.jobs { wanted.push(job.lookup) }
+    k.group.lookups.retain({ one => wanted.contains(one.id) || (one.is_sent && !one.is_done) })
+}
+
+pub fn Core.lookup_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, id: u64, epoch: i32, move outcome: Outcome, now: i64) {
+    let was_lost = outcome is .Failed { error } && error.kind == .Disconnect
+    if was_lost { k.lose_coordinator(mut c, true, now) }
+    let .Some(i) = k.group.lookups.find_index({ one => one.id == id }) else { return }
+    k.group.lookups[i].is_sent = false
+    let unknown: Vec<kafka.cluster.TopicPartition> = []
+    let got = try { k.committed_of(mut c, move outcome, mut unknown, now)? }
+    match move got {
+        .Ok(found) => {
+            for tp in unknown { found.push((tp.clone(), .None)) }
+            k.group.lookups[i].found = found
+            k.group.lookups[i].is_half = unknown.len() > 0
+            k.group.lookups[i].is_done = unknown.len() == 0
+            if unknown.len() > 0 {
+                let wait = k.delay(k.group.lookups[i].failures)
+                k.group.lookups[i].retry_at = now + wait
+                k.group.lookups[i].failures += 1
+            }
+        }
+        .Err(e) => {
+            if e.kind.is_retriable() || k.modern_may_retry(e, epoch) {
+                let wait = k.delay(k.group.lookups[i].failures)
+                k.group.lookups[i].retry_at = now + wait
+                k.group.lookups[i].failures += 1
+            } else {
+                k.group.lookups[i].is_done = true
+                k.group.lookups[i].error = .Some(e.clone())
+            }
+        }
+    }
+}
+
+pub fn Core.committed_of(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, move outcome: Outcome, mut unknown: Vec<kafka.cluster.TopicPartition>, now: i64) -> Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> fails { kafka.Error } {
+    let group = k.group_name()
+    let answer = read<kafka.messages.OffsetFetchResponse>(move outcome)?
+    let topics: Vec<(str, kafka.wire.Uuid, Vec<(i32, i64, i32, Option<str>, i16)>)> = []
+    let code = answer.error_code
+    if answer.groups.len() > 0 {
+        code = answer.groups[0].error_code
+        for t in answer.groups[0].topics {
+            topics.push((t.name.clone(), t.topic_id, t.partitions.map({ p => (p.partition_index, p.committed_offset, p.committed_leader_epoch, p.metadata.clone(), p.error_code) })))
+        }
+    } else {
+        for t in answer.topics {
+            topics.push((t.name.clone(), kafka.wire.NO_UUID, t.partitions.map({ p => (p.partition_index, p.committed_offset, p.committed_leader_epoch, p.metadata.clone(), p.error_code) })))
+        }
+    }
+    match code {
+        0 => {}
+        // Coordinator not available, not coordinator.
+        15 | 16 => {
+            k.lose_coordinator(mut c, false, now)
+            fail broker_error(code)
+        }
+        GROUP_DENIED => fail group_denied(group)
+        _ => {
+            let e = broker_error(code)
+            if k.is_modern() && (code == 25 || code == 113) { fail e }
+            fail if e.kind.is_retriable() { e } else { problem(.Kafka, "Unexpected error in fetch offset response: ${e.message}") }
+        }
+    }
+    let found: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> = []
+    let denied: Vec<str> = []
+    let is_unstable = false
+    for (named, id, partitions) in topics {
+        let name = if named == "" { k.name_of(c, id) ?? "" } else { named.clone() }
+        for (partition, offset, epoch, metadata, error) in partitions {
+            let tp = kafka.cluster.TopicPartition { topic: name.clone(), partition }
+            match error {
+                0 => found.push((tp, if offset >= 0 { .Some(OffsetAndMetadata { offset, epoch: if epoch >= 0 { .Some(epoch) } else { .None }, metadata: metadata.clone() ?? "" }) } else { .None }))
+                3 | 100 => {
+                    if !k.is_modern() { fail problem(.Kafka, "Topic or Partition $tp does not exist") }
+                    unknown.push(tp)
+                }
+                TOPIC_DENIED => if !denied.contains(name) { denied.push(name.clone()) }
+                88 => is_unstable = true
+                _ => fail problem(.Kafka, "Unexpected error in fetch offset response for partition $tp: ${error_text(error)}")
+            }
+        }
+    }
+    if denied.len() > 0 { fail topics_denied(denied) }
+    if is_unstable { fail problem(.UnstableOffsetCommit, "There are unstable offsets for the requested topic partitions") }
+    found
+}
+
+pub fn Core.name_of(k: Core, c: kafka.cluster.Cluster<Tag>, id: kafka.wire.Uuid) -> Option<str> {
+    for (name, topic) in c.metadata.topics.entries() { if topic.id == id { return .Some(name.clone()) } }
+    .None
+}
+
+/// Starts new partitions where the group stopped. Whether that is settled for all of them.
+pub fn Core.start_from_committed(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) -> bool fails { kafka.Error } {
+    let new = k.positions.initializing()
+    if k.group.id.is_none() {
+        k.positions.reset_initializing(.None)?
+        return true
+    }
+    if new.len() == 0 { return true }
+    if k.group.starting is .Some(id) {
+        let is_same = k.group.lookups.any({ one => one.id == id && one.partitions.len() == new.len() && !new.any({ tp => !one.partitions.contains(tp) }) })
+        if !is_same { k.group.starting = .None }
+    }
+    let id = k.group.starting ?? k.look_up(new)
+    k.group.starting = .Some(id)
+    if !k.is_modern() && k.coordinator(c) is .None { k.check_coordinator()? }
+    let .Some(done) = k.lookup(id) else { return false }
+    k.group.starting = .None
+    if done.error is .Some(e) { fail e.clone() }
+    for (tp, at) in done.found {
+        let .Some(offset) = at else { continue }
+        if offset.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) }
+        if k.positions.is_assigned(tp) { k.positions.seek(tp, Position { offset: offset.offset, epoch: offset.epoch, leader: c.metadata.leader(tp) })? }
+    }
+    k.positions.reset_initializing(.Some(new))?
+    true
+}

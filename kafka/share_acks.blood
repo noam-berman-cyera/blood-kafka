@@ -1,0 +1,159 @@
+/// What becomes of the records that a member of a share group got. The rules are derived from
+/// Apache Kafka 4.4.0 (Apache License 2.0), `Acknowledgements`.
+namespace kafka.share
+
+/// What to tell the broker about a record.
+@derive(Copy, Eq, Show)
+pub enum AcknowledgeType {
+    /// It was processed.
+    Accept
+    /// It was not. Any member may get it again, with a higher delivery count.
+    Release
+    /// It cannot be processed, by nobody.
+    Reject
+    /// It is still being processed: its lock starts again, and `poll` gives it again.
+    Renew
+}
+
+pub fn AcknowledgeType.id(t: AcknowledgeType) -> i8 { match t { .Accept => 1, .Release => 2, .Reject => 3, .Renew => 4 } }
+
+/// An offset that was handed out and holds no record.
+priv const GAP: i8 = 0
+priv const RENEW: i8 = 4
+
+/// A partition of one topic, and not of another one that had its name before or gets it later.
+@derive(Eq, Show, Hash)
+pub struct TopicIdPartition { pub topic_id: kafka.wire.Uuid, pub topic: str, pub partition: i32 }
+
+pub fn TopicIdPartition.tp(t: TopicIdPartition) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: t.topic.clone(), partition: t.partition } }
+
+fn TopicIdPartition.name(t: TopicIdPartition) -> str { "${t.topic}-${t.partition}" }
+
+/// Java's hash codes, which decide in what order it goes through partitions.
+@overflow(wrap)
+priv fn uuid_hash(id: kafka.wire.Uuid) -> u32 {
+    let x = id.hi ^ id.lo
+    ((x >> 32) & 0xffffffff).to_u32() ^ (x & 0xffffffff).to_u32()
+}
+
+@overflow(wrap)
+priv fn name_hash(topic: str, partition: i32) -> u32 { (31 + partition.to_u32()) * 31 + kafka.assign.text_hash(topic) }
+
+@overflow(wrap)
+priv fn place_hash(t: TopicIdPartition) -> u32 { (31 + uuid_hash(t.topic_id)) * 31 + name_hash(t.topic, t.partition) }
+
+/// Offsets that follow each other. One type stands for all of them, or each has its own.
+@derive(Eq, Show)
+pub struct Range { pub first: i64, pub last: i64, pub types: Vec<i8> }
+
+/// Offsets in order, each with its type.
+@derive(Eq)
+pub struct Acks { priv items: Vec<(i64, i8)> = [] }
+
+fn single(offset: i64, what: AcknowledgeType) -> Acks { Acks { items: [(offset, what.id())] } }
+
+pub fn Acks.len(a: Acks) -> u64 { a.items.len() }
+
+pub fn Acks.offsets(a: Acks) -> Vec<i64> { a.items.map({ i => i.0 }) }
+
+fn Acks.place(a: Acks, offset: i64) -> u64 {
+    let n = a.items.len()
+    if n == 0 || a.items[n - 1].0 < offset { return n }
+    let from_place = 0u64
+    let to_place = n
+    while from_place < to_place {
+        let middle = (from_place + to_place) / 2
+        if a.items[middle].0 < offset { from_place = middle + 1 } else { to_place = middle }
+    }
+    from_place
+}
+
+pub fn Acks.type_of(a: Acks, offset: i64) -> Option<i8> {
+    let at = a.place(offset)
+    if at < a.items.len() && a.items[at].0 == offset { .Some(a.items[at].1) } else { .None }
+}
+
+pub fn Acks.put(mut a: Acks, offset: i64, what: i8) {
+    let at = a.place(offset)
+    if at == a.items.len() { a.items.push((offset, what)) } else if a.items[at].0 == offset { a.items[at].1 = what } else {
+        a.items.insert(at, (offset, what)) catch { _ => {} }
+    }
+}
+
+/// Leaves a type that is there. Whether there was none.
+pub fn Acks.put_first(mut a: Acks, offset: i64, what: i8) -> bool {
+    if a.type_of(offset).is_some() { return false }
+    a.put(offset, what)
+    true
+}
+
+pub fn Acks.merge(mut a: Acks, other: Acks) { for (offset, what) in other.items { a.put(offset, what) } }
+
+pub fn Acks.has_renewal(a: Acks) -> bool { a.items.any({ i => i.1 == RENEW }) }
+
+/// More equal types than this in a row go into a range of their own, which needs only one type.
+priv const MOST_EQUAL: u64 = 10
+
+pub fn Acks.ranges(a: Acks) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let n = a.items.len()
+    let start = 0u64
+    while start < n {
+        let end = start + 1
+        while end < n && a.items[end].0 == a.items[end - 1].0 + 1 { end += 1 }
+        let at = start
+        while at < end {
+            let same = at + 1
+            while same < end && a.items[same].1 == a.items[at].1 { same += 1 }
+            if same - at > MOST_EQUAL {
+                a.range(start, at, mut out)
+                a.range(at, same, mut out)
+                start = same
+            }
+            at = same
+        }
+        a.range(start, end, mut out)
+        start = end
+    }
+    out
+}
+
+fn Acks.range(a: Acks, start: u64, end: u64, mut out: Vec<Range>) {
+    if start >= end { return }
+    let types: Vec<i8> = []
+    for i in start..end { types.push(a.items[i].1) }
+    if !types.any({ t => t != types[0] }) { types.truncate(1) }
+    out.push(Range { first: a.items[start].0, last: a.items[end - 1].0, types })
+}
+
+/// Acknowledgements of several partitions, in the order in which they came.
+struct Held { all: std.OrderedMap<TopicIdPartition, Acks> = std.OrderedMap.new() }
+
+fn Held.is_empty(h: Held) -> bool { h.all.is_empty() }
+
+/// Adds to what is there for the partition.
+fn Held.add(mut h: Held, tip: TopicIdPartition, acks: Acks) {
+    if h.take(tip) is .Some(before) {
+        // The partition keeps its place in Java's order, which does not depend on when it came.
+        let all = before.clone()
+        all.merge(acks)
+        h.all.insert(tip.clone(), all)
+    } else { h.all.insert(tip.clone(), acks.clone()) }
+}
+
+fn Held.take(mut h: Held, tip: TopicIdPartition) -> Option<Acks> { h.all.remove(tip) }
+
+/// Everything, as Java goes through it.
+fn Held.take_all(mut h: Held) -> Vec<(TopicIdPartition, Acks)> {
+    let out: Vec<(TopicIdPartition, Acks)> = []
+    for tip in h.order() { if h.all.remove(tip) is .Some(acks) { out.push((tip.clone(), acks)) } }
+    out
+}
+
+fn Held.order(h: Held) -> Vec<TopicIdPartition> { hash_order(h.all.keys()) }
+
+priv fn hash_order(tips: [TopicIdPartition]) -> Vec<TopicIdPartition> {
+    let keys: Vec<(TopicIdPartition, u32)> = []
+    for tip in tips { keys.push((tip.clone(), place_hash(tip))) }
+    kafka.assign.in_hash_order(keys)
+}

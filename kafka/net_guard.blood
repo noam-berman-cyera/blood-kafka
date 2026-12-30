@@ -1,0 +1,120 @@
+/// Who a client is and whom it trusts, for all its connections.
+namespace kafka.net
+
+pub linear struct Guard {
+    priv client_id: str
+    priv dice: kafka.Dice
+    priv trust: Option<kafka.security.Trust>
+    priv login: Option<kafka.security.Login>
+    priv credentials: std.sync.Shared<std.sync.Mutex<Option<kafka.security.Credentials>>>
+    priv is_over: std.sync.Shared<std.sync.Latch>
+    /// Gets the next token before the last one ends. As in Java, that is a thread of its own, so that a slow token
+    /// server does not hold up the brokers.
+    priv renewal: Option<std.sys.Thread<()>>
+}
+
+/// Reads the `security.protocol`, `ssl.*` and `sasl.*` configs, and logs in when they say so. As in Java that happens
+/// while the client is made, so wrong configs and a token server that refuses are errors of the client itself.
+pub fn Guard.of(s: kafka.config.Settings) -> Guard needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let protocol = s.upper("security.protocol")
+    if protocol == "PLAINTEXT" { return Guard.none() }
+    let given = s.for_security()
+    let client_id = s.text("client.id")
+    let dice = kafka.Dice.new(std.sys.Clock.wall().ns.to_u64())
+    let trust: Option<kafka.security.Trust> = if protocol.ends_with("SSL") { .Some(kafka.security.Trust.new(given)?) } else { .None }
+    if !protocol.starts_with("SASL") {
+        return Guard { client_id, dice, trust, login: .None, credentials: std.sync.Shared.new_mutex(Option<kafka.security.Credentials>.None), is_over: std.sync.Shared.new(std.sync.Latch.new(1)), renewal: .None }
+    }
+    let login = kafka.security.Login.new(given)?
+    let first = login.fetch()?
+    let due = login.refresh_at_ms(first, true, wall_ms(), dice.fraction())
+    let credentials = std.sync.Shared.new_mutex(Option.Some(first))
+    let is_over = std.sync.Shared.new(std.sync.Latch.new(1))
+    let renewal: Option<std.sys.Thread<()>> = match due {
+        .None => .None
+        .Some(at) => {
+            let work = Renewal { login: login.clone(), credentials: credentials.share(), is_over: is_over.share(), due: at, dice: kafka.Dice.new(std.sys.Clock.wall().ns.to_u64() + 1) }
+            match std.sys.Thread.spawn(work, { move w => renew(move w) }) {
+                .Ok(thread) => .Some(move thread)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    end(move arg)
+                    std.sync.Shared.release(move is_over)
+                    std.sync.Shared.release_mutex(move credentials)
+                    fail kafka.Error { kind: .Kafka, message: "Failed to start the renewal of tokens: $error" }
+                }
+            }
+        }
+    }
+    Guard { client_id, dice, trust, login: .Some(login), credentials: move credentials, is_over: move is_over, renewal: move renewal }
+}
+
+/// For connections that are neither encrypted nor authenticated.
+pub fn Guard.none() -> Guard {
+    Guard {
+        client_id: "", dice: kafka.Dice.new(0), trust: .None, login: .None, credentials: std.sync.Shared.new_mutex(Option<kafka.security.Credentials>.None)
+        is_over: std.sync.Shared.new(std.sync.Latch.new(1)), renewal: .None
+    }
+}
+
+fn Guard.is_none(g: Guard) -> bool { g.trust.is_none() && g.login.is_none() }
+
+fn Guard.release(move g: Guard) needs { std.sys.Threads } {
+    let Guard { credentials, is_over, renewal, .. } = move g
+    std.sync.Shared.with(is_over, { l => l.count_down() })
+    if move renewal is .Some(thread) { let _ = std.sys.Thread.join(move thread) }
+    std.sync.Shared.release(move is_over)
+    std.sync.Shared.release_mutex(move credentials)
+}
+
+/// The TLS side of a new connection, or one that changes nothing.
+fn Guard.session(g: Guard, host: str) -> kafka.security.Tls needs { kafka.Host } fails { kafka.Error } {
+    if g.trust is .Some(trust) { trust.connect(host)? } else { kafka.security.Tls.off() }
+}
+
+fn Guard.client_id(g: Guard) -> str { g.client_id.clone() }
+
+fn Guard.has_login(g: Guard) -> bool { g.login.is_some() }
+
+/// `again` is for a connection that is in use already.
+fn Guard.handshake(mut g: Guard, versions: Versions, again: bool) -> kafka.security.Handshake needs { kafka.Host } fails { kafka.Error } {
+    let .Some(login) = g.login else { fail kafka.Error { kind: .IllegalState, message: "No SASL mechanism" } }
+    let .Some(credentials) = std.sync.Shared.with_mutex(g.credentials, { mut c => c.clone() }) else { fail kafka.Error { kind: .IllegalState, message: "No credentials" } }
+    let nonce = kafka.security.scram_nonce() catch { e => fail kafka.Error { kind: .Kafka, message: "$e" } }
+    let client = kafka.security.Client.new(login.mechanism, move credentials, move nonce)?
+    kafka.security.Handshake.new(move client, versions, g.client_id, again, g.dice.fraction())
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv linear struct Renewal {
+    login: kafka.security.Login
+    credentials: std.sync.Shared<std.sync.Mutex<Option<kafka.security.Credentials>>>
+    is_over: std.sync.Shared<std.sync.Latch>
+    due: i64
+    dice: kafka.Dice
+}
+
+priv fn end(move w: Renewal) {
+    let Renewal { credentials, is_over, .. } = move w
+    std.sync.Shared.release(move is_over)
+    std.sync.Shared.release_mutex(move credentials)
+}
+
+priv fn renew(move w: Renewal) needs { kafka.Host } {
+    let due: Option<i64> = .Some(w.due)
+    while due is .Some(at) {
+        let wait = std.num.max<i64>(at - wall_ms(), 0)
+        if std.sync.Shared.with(w.is_over, { l => l.wait_timeout(std.time.millis(wait)) }) { break }
+        due = try {
+            let next = w.login.fetch()?
+            let after = w.login.refresh_at_ms(next, false, wall_ms(), w.dice.fraction())
+            std.sync.Shared.with_mutex(w.credentials, { mut c => c = .Some(next.clone()) })
+            after
+        } catch { e => {
+            std.Log.warn("Could not get a new token, trying again later: $e")
+            .Some(wall_ms() + kafka.security.RELOGIN_AFTER_MS)
+        } }
+    }
+    end(move w)
+}

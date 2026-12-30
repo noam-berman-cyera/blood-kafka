@@ -1,0 +1,889 @@
+// Derived from Apache Kafka 4.4.0 (Apache License 2.0). Printed by java/Tables.java; do not edit.
+namespace kafka
+
+/// Every exception of the Java client, without the word Exception. As in Java, some stand for a
+/// family of others: `Kind.is_a` tells whether a kind belongs to one.
+@derive(Copy, Eq, Hash)
+pub enum Kind {
+    Api
+    ApplicationRecoverable
+    Authentication
+    Authorization
+    AuthorizerNotReady
+    BootstrapResolution
+    BrokerIdNotRegistered
+    BrokerNotAvailable
+    BufferExhausted
+    ClusterAuthorization
+    CommitFailed
+    ConcurrentModification
+    ConcurrentTransactions
+    Config
+    ConsumerInvalidOffset
+    ConsumerOffsetOutOfRange
+    ControllerIdNotRegistered
+    ControllerMoved
+    CoordinatorLoadInProgress
+    CoordinatorNotAvailable
+    CorrelationIdMismatch
+    CorruptRecord
+    DelayedResponseAuthentication
+    DelegationTokenAuthorization
+    DelegationTokenDisabled
+    DelegationTokenExpired
+    DelegationTokenNotFound
+    DelegationTokenOwnerMismatch
+    Disconnect
+    DuplicateBrokerRegistration
+    DuplicateResource
+    DuplicateSequence
+    DuplicateVoter
+    ElectionNotNeeded
+    EligibleLeadersNotAvailable
+    FeatureUpdateFailed
+    FencedInstanceId
+    FencedLeaderEpoch
+    FencedMemberEpoch
+    FencedStateEpoch
+    FetchSessionIdNotFound
+    FetchSessionTopicId
+    GroupAuthorization
+    GroupDeletionFailed
+    GroupIdNotFound
+    GroupMaxSizeReached
+    GroupNotEmpty
+    GroupSubscribedToTopic
+    IllegalArgument
+    IllegalGeneration
+    IllegalSaslState
+    IllegalState
+    InconsistentClusterId
+    InconsistentGroupProtocol
+    InconsistentTopicId
+    InconsistentVoterSet
+    IneligibleReplica
+    Interrupt
+    InvalidCommitOffsetSize
+    InvalidConfiguration
+    InvalidFetchSessionEpoch
+    InvalidFetchSize
+    InvalidGroupId
+    InvalidMetadata
+    InvalidOffset
+    InvalidPartitions
+    InvalidPidMapping
+    InvalidPrincipalType
+    InvalidProducerEpoch
+    InvalidReceive
+    InvalidRecord
+    InvalidRecordState
+    InvalidRegistration
+    InvalidRegularExpression
+    InvalidReplicaAssignment
+    InvalidReplicationFactor
+    InvalidRequest
+    InvalidRequiredAcks
+    InvalidSessionTimeout
+    InvalidShareSessionEpoch
+    InvalidTimestamp
+    InvalidTopic
+    InvalidTxnState
+    InvalidTxnTimeout
+    InvalidUpdateVersion
+    InvalidVoterKey
+    JwtRetriever
+    JwtValidator
+    Kafka
+    KafkaStorage
+    LeaderNotAvailable
+    ListenerNotFound
+    LogDirNotFound
+    LogTruncation
+    MemberIdRequired
+    MismatchedEndpointType
+    Network
+    NewLeaderElected
+    NoAvailableBrokers
+    NoBatchedFindCoordinators
+    NoBatchedOffsetFetchRequest
+    NoOffsetForPartition
+    NoReassignmentInProgress
+    NotController
+    NotCoordinator
+    NotEnoughReplicas
+    NotEnoughReplicasAfterAppend
+    NotLeaderOrFollower
+    NullPointer
+    OAuthBearerConfig
+    OAuthBearerIllegalToken
+    OffsetMetadataTooLarge
+    OffsetMovedToTieredStorage
+    OffsetNotAvailable
+    OffsetOutOfRange
+    OperationNotAttempted
+    OutOfOrderSequence
+    PolicyViolation
+    PositionOutOfRange
+    PreferredLeaderNotAvailable
+    PrincipalDeserialization
+    ProducerFenced
+    QuotaViolation
+    ReassignmentInProgress
+    RebalanceInProgress
+    RebootstrapRequired
+    RecordBatchTooLarge
+    RecordDeserialization
+    RecordTooLarge
+    RefreshRetriable
+    ReplicaNotAvailable
+    ResourceNotFound
+    Retriable
+    RetriableCommitFailed
+    SaslAuthentication
+    Schema
+    SecurityDisabled
+    Serialization
+    ShareFetch
+    ShareInFlightBatch
+    ShareSessionLimitReached
+    ShareSessionNotFound
+    SnapshotNotFound
+    SslAuthentication
+    StaleBrokerEpoch
+    StaleMemberEpoch
+    StaleMetadata
+    StreamsInvalidTopology
+    StreamsInvalidTopologyEpoch
+    StreamsTopologyDescriptionUpdateFailed
+    StreamsTopologyFenced
+    TelemetryTooLarge
+    ThrottlingQuotaExceeded
+    Timeout
+    TopicAuthorization
+    TopicDeletionDisabled
+    TopicExists
+    TransactionAbortable
+    TransactionAborted
+    TransactionCoordinatorFenced
+    TransactionalIdAuthorization
+    TransactionalIdNotFound
+    UnacceptableCredential
+    UnjoinedGroup
+    UnknownControllerId
+    UnknownLeaderEpoch
+    UnknownMemberId
+    UnknownProducerId
+    UnknownServer
+    UnknownSubscriptionId
+    UnknownTopicId
+    UnknownTopicOrPartition
+    UnreleasedInstanceId
+    Unretryable
+    UnstableOffsetCommit
+    UnsupportedAssignor
+    UnsupportedByAuthentication
+    UnsupportedCompressionType
+    UnsupportedEndpointType
+    UnsupportedForMessageFormat
+    UnsupportedOperation
+    UnsupportedProtocolField
+    UnsupportedSaslMechanism
+    UnsupportedVersion
+    VoterNotFound
+    Wakeup
+}
+
+pub const KINDS: [Kind; 186] = [
+    .Api,
+    .ApplicationRecoverable,
+    .Authentication,
+    .Authorization,
+    .AuthorizerNotReady,
+    .BootstrapResolution,
+    .BrokerIdNotRegistered,
+    .BrokerNotAvailable,
+    .BufferExhausted,
+    .ClusterAuthorization,
+    .CommitFailed,
+    .ConcurrentModification,
+    .ConcurrentTransactions,
+    .Config,
+    .ConsumerInvalidOffset,
+    .ConsumerOffsetOutOfRange,
+    .ControllerIdNotRegistered,
+    .ControllerMoved,
+    .CoordinatorLoadInProgress,
+    .CoordinatorNotAvailable,
+    .CorrelationIdMismatch,
+    .CorruptRecord,
+    .DelayedResponseAuthentication,
+    .DelegationTokenAuthorization,
+    .DelegationTokenDisabled,
+    .DelegationTokenExpired,
+    .DelegationTokenNotFound,
+    .DelegationTokenOwnerMismatch,
+    .Disconnect,
+    .DuplicateBrokerRegistration,
+    .DuplicateResource,
+    .DuplicateSequence,
+    .DuplicateVoter,
+    .ElectionNotNeeded,
+    .EligibleLeadersNotAvailable,
+    .FeatureUpdateFailed,
+    .FencedInstanceId,
+    .FencedLeaderEpoch,
+    .FencedMemberEpoch,
+    .FencedStateEpoch,
+    .FetchSessionIdNotFound,
+    .FetchSessionTopicId,
+    .GroupAuthorization,
+    .GroupDeletionFailed,
+    .GroupIdNotFound,
+    .GroupMaxSizeReached,
+    .GroupNotEmpty,
+    .GroupSubscribedToTopic,
+    .IllegalArgument,
+    .IllegalGeneration,
+    .IllegalSaslState,
+    .IllegalState,
+    .InconsistentClusterId,
+    .InconsistentGroupProtocol,
+    .InconsistentTopicId,
+    .InconsistentVoterSet,
+    .IneligibleReplica,
+    .Interrupt,
+    .InvalidCommitOffsetSize,
+    .InvalidConfiguration,
+    .InvalidFetchSessionEpoch,
+    .InvalidFetchSize,
+    .InvalidGroupId,
+    .InvalidMetadata,
+    .InvalidOffset,
+    .InvalidPartitions,
+    .InvalidPidMapping,
+    .InvalidPrincipalType,
+    .InvalidProducerEpoch,
+    .InvalidReceive,
+    .InvalidRecord,
+    .InvalidRecordState,
+    .InvalidRegistration,
+    .InvalidRegularExpression,
+    .InvalidReplicaAssignment,
+    .InvalidReplicationFactor,
+    .InvalidRequest,
+    .InvalidRequiredAcks,
+    .InvalidSessionTimeout,
+    .InvalidShareSessionEpoch,
+    .InvalidTimestamp,
+    .InvalidTopic,
+    .InvalidTxnState,
+    .InvalidTxnTimeout,
+    .InvalidUpdateVersion,
+    .InvalidVoterKey,
+    .JwtRetriever,
+    .JwtValidator,
+    .Kafka,
+    .KafkaStorage,
+    .LeaderNotAvailable,
+    .ListenerNotFound,
+    .LogDirNotFound,
+    .LogTruncation,
+    .MemberIdRequired,
+    .MismatchedEndpointType,
+    .Network,
+    .NewLeaderElected,
+    .NoAvailableBrokers,
+    .NoBatchedFindCoordinators,
+    .NoBatchedOffsetFetchRequest,
+    .NoOffsetForPartition,
+    .NoReassignmentInProgress,
+    .NotController,
+    .NotCoordinator,
+    .NotEnoughReplicas,
+    .NotEnoughReplicasAfterAppend,
+    .NotLeaderOrFollower,
+    .NullPointer,
+    .OAuthBearerConfig,
+    .OAuthBearerIllegalToken,
+    .OffsetMetadataTooLarge,
+    .OffsetMovedToTieredStorage,
+    .OffsetNotAvailable,
+    .OffsetOutOfRange,
+    .OperationNotAttempted,
+    .OutOfOrderSequence,
+    .PolicyViolation,
+    .PositionOutOfRange,
+    .PreferredLeaderNotAvailable,
+    .PrincipalDeserialization,
+    .ProducerFenced,
+    .QuotaViolation,
+    .ReassignmentInProgress,
+    .RebalanceInProgress,
+    .RebootstrapRequired,
+    .RecordBatchTooLarge,
+    .RecordDeserialization,
+    .RecordTooLarge,
+    .RefreshRetriable,
+    .ReplicaNotAvailable,
+    .ResourceNotFound,
+    .Retriable,
+    .RetriableCommitFailed,
+    .SaslAuthentication,
+    .Schema,
+    .SecurityDisabled,
+    .Serialization,
+    .ShareFetch,
+    .ShareInFlightBatch,
+    .ShareSessionLimitReached,
+    .ShareSessionNotFound,
+    .SnapshotNotFound,
+    .SslAuthentication,
+    .StaleBrokerEpoch,
+    .StaleMemberEpoch,
+    .StaleMetadata,
+    .StreamsInvalidTopology,
+    .StreamsInvalidTopologyEpoch,
+    .StreamsTopologyDescriptionUpdateFailed,
+    .StreamsTopologyFenced,
+    .TelemetryTooLarge,
+    .ThrottlingQuotaExceeded,
+    .Timeout,
+    .TopicAuthorization,
+    .TopicDeletionDisabled,
+    .TopicExists,
+    .TransactionAbortable,
+    .TransactionAborted,
+    .TransactionCoordinatorFenced,
+    .TransactionalIdAuthorization,
+    .TransactionalIdNotFound,
+    .UnacceptableCredential,
+    .UnjoinedGroup,
+    .UnknownControllerId,
+    .UnknownLeaderEpoch,
+    .UnknownMemberId,
+    .UnknownProducerId,
+    .UnknownServer,
+    .UnknownSubscriptionId,
+    .UnknownTopicId,
+    .UnknownTopicOrPartition,
+    .UnreleasedInstanceId,
+    .Unretryable,
+    .UnstableOffsetCommit,
+    .UnsupportedAssignor,
+    .UnsupportedByAuthentication,
+    .UnsupportedCompressionType,
+    .UnsupportedEndpointType,
+    .UnsupportedForMessageFormat,
+    .UnsupportedOperation,
+    .UnsupportedProtocolField,
+    .UnsupportedSaslMechanism,
+    .UnsupportedVersion,
+    .VoterNotFound,
+    .Wakeup,
+]
+
+/// The name of the Java class.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Api => "ApiException"
+        .ApplicationRecoverable => "ApplicationRecoverableException"
+        .Authentication => "AuthenticationException"
+        .Authorization => "AuthorizationException"
+        .AuthorizerNotReady => "AuthorizerNotReadyException"
+        .BootstrapResolution => "BootstrapResolutionException"
+        .BrokerIdNotRegistered => "BrokerIdNotRegisteredException"
+        .BrokerNotAvailable => "BrokerNotAvailableException"
+        .BufferExhausted => "BufferExhaustedException"
+        .ClusterAuthorization => "ClusterAuthorizationException"
+        .CommitFailed => "CommitFailedException"
+        .ConcurrentModification => "ConcurrentModificationException"
+        .ConcurrentTransactions => "ConcurrentTransactionsException"
+        .Config => "ConfigException"
+        .ConsumerInvalidOffset => "InvalidOffsetException"
+        .ConsumerOffsetOutOfRange => "OffsetOutOfRangeException"
+        .ControllerIdNotRegistered => "ControllerIdNotRegisteredException"
+        .ControllerMoved => "ControllerMovedException"
+        .CoordinatorLoadInProgress => "CoordinatorLoadInProgressException"
+        .CoordinatorNotAvailable => "CoordinatorNotAvailableException"
+        .CorrelationIdMismatch => "CorrelationIdMismatchException"
+        .CorruptRecord => "CorruptRecordException"
+        .DelayedResponseAuthentication => "DelayedResponseAuthenticationException"
+        .DelegationTokenAuthorization => "DelegationTokenAuthorizationException"
+        .DelegationTokenDisabled => "DelegationTokenDisabledException"
+        .DelegationTokenExpired => "DelegationTokenExpiredException"
+        .DelegationTokenNotFound => "DelegationTokenNotFoundException"
+        .DelegationTokenOwnerMismatch => "DelegationTokenOwnerMismatchException"
+        .Disconnect => "DisconnectException"
+        .DuplicateBrokerRegistration => "DuplicateBrokerRegistrationException"
+        .DuplicateResource => "DuplicateResourceException"
+        .DuplicateSequence => "DuplicateSequenceException"
+        .DuplicateVoter => "DuplicateVoterException"
+        .ElectionNotNeeded => "ElectionNotNeededException"
+        .EligibleLeadersNotAvailable => "EligibleLeadersNotAvailableException"
+        .FeatureUpdateFailed => "FeatureUpdateFailedException"
+        .FencedInstanceId => "FencedInstanceIdException"
+        .FencedLeaderEpoch => "FencedLeaderEpochException"
+        .FencedMemberEpoch => "FencedMemberEpochException"
+        .FencedStateEpoch => "FencedStateEpochException"
+        .FetchSessionIdNotFound => "FetchSessionIdNotFoundException"
+        .FetchSessionTopicId => "FetchSessionTopicIdException"
+        .GroupAuthorization => "GroupAuthorizationException"
+        .GroupDeletionFailed => "GroupDeletionFailedException"
+        .GroupIdNotFound => "GroupIdNotFoundException"
+        .GroupMaxSizeReached => "GroupMaxSizeReachedException"
+        .GroupNotEmpty => "GroupNotEmptyException"
+        .GroupSubscribedToTopic => "GroupSubscribedToTopicException"
+        .IllegalArgument => "IllegalArgumentException"
+        .IllegalGeneration => "IllegalGenerationException"
+        .IllegalSaslState => "IllegalSaslStateException"
+        .IllegalState => "IllegalStateException"
+        .InconsistentClusterId => "InconsistentClusterIdException"
+        .InconsistentGroupProtocol => "InconsistentGroupProtocolException"
+        .InconsistentTopicId => "InconsistentTopicIdException"
+        .InconsistentVoterSet => "InconsistentVoterSetException"
+        .IneligibleReplica => "IneligibleReplicaException"
+        .Interrupt => "InterruptException"
+        .InvalidCommitOffsetSize => "InvalidCommitOffsetSizeException"
+        .InvalidConfiguration => "InvalidConfigurationException"
+        .InvalidFetchSessionEpoch => "InvalidFetchSessionEpochException"
+        .InvalidFetchSize => "InvalidFetchSizeException"
+        .InvalidGroupId => "InvalidGroupIdException"
+        .InvalidMetadata => "InvalidMetadataException"
+        .InvalidOffset => "InvalidOffsetException"
+        .InvalidPartitions => "InvalidPartitionsException"
+        .InvalidPidMapping => "InvalidPidMappingException"
+        .InvalidPrincipalType => "InvalidPrincipalTypeException"
+        .InvalidProducerEpoch => "InvalidProducerEpochException"
+        .InvalidReceive => "InvalidReceiveException"
+        .InvalidRecord => "InvalidRecordException"
+        .InvalidRecordState => "InvalidRecordStateException"
+        .InvalidRegistration => "InvalidRegistrationException"
+        .InvalidRegularExpression => "InvalidRegularExpression"
+        .InvalidReplicaAssignment => "InvalidReplicaAssignmentException"
+        .InvalidReplicationFactor => "InvalidReplicationFactorException"
+        .InvalidRequest => "InvalidRequestException"
+        .InvalidRequiredAcks => "InvalidRequiredAcksException"
+        .InvalidSessionTimeout => "InvalidSessionTimeoutException"
+        .InvalidShareSessionEpoch => "InvalidShareSessionEpochException"
+        .InvalidTimestamp => "InvalidTimestampException"
+        .InvalidTopic => "InvalidTopicException"
+        .InvalidTxnState => "InvalidTxnStateException"
+        .InvalidTxnTimeout => "InvalidTxnTimeoutException"
+        .InvalidUpdateVersion => "InvalidUpdateVersionException"
+        .InvalidVoterKey => "InvalidVoterKeyException"
+        .JwtRetriever => "JwtRetrieverException"
+        .JwtValidator => "JwtValidatorException"
+        .Kafka => "KafkaException"
+        .KafkaStorage => "KafkaStorageException"
+        .LeaderNotAvailable => "LeaderNotAvailableException"
+        .ListenerNotFound => "ListenerNotFoundException"
+        .LogDirNotFound => "LogDirNotFoundException"
+        .LogTruncation => "LogTruncationException"
+        .MemberIdRequired => "MemberIdRequiredException"
+        .MismatchedEndpointType => "MismatchedEndpointTypeException"
+        .Network => "NetworkException"
+        .NewLeaderElected => "NewLeaderElectedException"
+        .NoAvailableBrokers => "NoAvailableBrokersException"
+        .NoBatchedFindCoordinators => "NoBatchedFindCoordinatorsException"
+        .NoBatchedOffsetFetchRequest => "NoBatchedOffsetFetchRequestException"
+        .NoOffsetForPartition => "NoOffsetForPartitionException"
+        .NoReassignmentInProgress => "NoReassignmentInProgressException"
+        .NotController => "NotControllerException"
+        .NotCoordinator => "NotCoordinatorException"
+        .NotEnoughReplicas => "NotEnoughReplicasException"
+        .NotEnoughReplicasAfterAppend => "NotEnoughReplicasAfterAppendException"
+        .NotLeaderOrFollower => "NotLeaderOrFollowerException"
+        .NullPointer => "NullPointerException"
+        .OAuthBearerConfig => "OAuthBearerConfigException"
+        .OAuthBearerIllegalToken => "OAuthBearerIllegalTokenException"
+        .OffsetMetadataTooLarge => "OffsetMetadataTooLarge"
+        .OffsetMovedToTieredStorage => "OffsetMovedToTieredStorageException"
+        .OffsetNotAvailable => "OffsetNotAvailableException"
+        .OffsetOutOfRange => "OffsetOutOfRangeException"
+        .OperationNotAttempted => "OperationNotAttemptedException"
+        .OutOfOrderSequence => "OutOfOrderSequenceException"
+        .PolicyViolation => "PolicyViolationException"
+        .PositionOutOfRange => "PositionOutOfRangeException"
+        .PreferredLeaderNotAvailable => "PreferredLeaderNotAvailableException"
+        .PrincipalDeserialization => "PrincipalDeserializationException"
+        .ProducerFenced => "ProducerFencedException"
+        .QuotaViolation => "QuotaViolationException"
+        .ReassignmentInProgress => "ReassignmentInProgressException"
+        .RebalanceInProgress => "RebalanceInProgressException"
+        .RebootstrapRequired => "RebootstrapRequiredException"
+        .RecordBatchTooLarge => "RecordBatchTooLargeException"
+        .RecordDeserialization => "RecordDeserializationException"
+        .RecordTooLarge => "RecordTooLargeException"
+        .RefreshRetriable => "RefreshRetriableException"
+        .ReplicaNotAvailable => "ReplicaNotAvailableException"
+        .ResourceNotFound => "ResourceNotFoundException"
+        .Retriable => "RetriableException"
+        .RetriableCommitFailed => "RetriableCommitFailedException"
+        .SaslAuthentication => "SaslAuthenticationException"
+        .Schema => "SchemaException"
+        .SecurityDisabled => "SecurityDisabledException"
+        .Serialization => "SerializationException"
+        .ShareFetch => "ShareFetchException"
+        .ShareInFlightBatch => "ShareInFlightBatchException"
+        .ShareSessionLimitReached => "ShareSessionLimitReachedException"
+        .ShareSessionNotFound => "ShareSessionNotFoundException"
+        .SnapshotNotFound => "SnapshotNotFoundException"
+        .SslAuthentication => "SslAuthenticationException"
+        .StaleBrokerEpoch => "StaleBrokerEpochException"
+        .StaleMemberEpoch => "StaleMemberEpochException"
+        .StaleMetadata => "StaleMetadataException"
+        .StreamsInvalidTopology => "StreamsInvalidTopologyException"
+        .StreamsInvalidTopologyEpoch => "StreamsInvalidTopologyEpochException"
+        .StreamsTopologyDescriptionUpdateFailed => "StreamsTopologyDescriptionUpdateFailedException"
+        .StreamsTopologyFenced => "StreamsTopologyFencedException"
+        .TelemetryTooLarge => "TelemetryTooLargeException"
+        .ThrottlingQuotaExceeded => "ThrottlingQuotaExceededException"
+        .Timeout => "TimeoutException"
+        .TopicAuthorization => "TopicAuthorizationException"
+        .TopicDeletionDisabled => "TopicDeletionDisabledException"
+        .TopicExists => "TopicExistsException"
+        .TransactionAbortable => "TransactionAbortableException"
+        .TransactionAborted => "TransactionAbortedException"
+        .TransactionCoordinatorFenced => "TransactionCoordinatorFencedException"
+        .TransactionalIdAuthorization => "TransactionalIdAuthorizationException"
+        .TransactionalIdNotFound => "TransactionalIdNotFoundException"
+        .UnacceptableCredential => "UnacceptableCredentialException"
+        .UnjoinedGroup => "UnjoinedGroupException"
+        .UnknownControllerId => "UnknownControllerIdException"
+        .UnknownLeaderEpoch => "UnknownLeaderEpochException"
+        .UnknownMemberId => "UnknownMemberIdException"
+        .UnknownProducerId => "UnknownProducerIdException"
+        .UnknownServer => "UnknownServerException"
+        .UnknownSubscriptionId => "UnknownSubscriptionIdException"
+        .UnknownTopicId => "UnknownTopicIdException"
+        .UnknownTopicOrPartition => "UnknownTopicOrPartitionException"
+        .UnreleasedInstanceId => "UnreleasedInstanceIdException"
+        .Unretryable => "UnretryableException"
+        .UnstableOffsetCommit => "UnstableOffsetCommitException"
+        .UnsupportedAssignor => "UnsupportedAssignorException"
+        .UnsupportedByAuthentication => "UnsupportedByAuthenticationException"
+        .UnsupportedCompressionType => "UnsupportedCompressionTypeException"
+        .UnsupportedEndpointType => "UnsupportedEndpointTypeException"
+        .UnsupportedForMessageFormat => "UnsupportedForMessageFormatException"
+        .UnsupportedOperation => "UnsupportedOperationException"
+        .UnsupportedProtocolField => "UnsupportedProtocolFieldException"
+        .UnsupportedSaslMechanism => "UnsupportedSaslMechanismException"
+        .UnsupportedVersion => "UnsupportedVersionException"
+        .VoterNotFound => "VoterNotFoundException"
+        .Wakeup => "WakeupException"
+    }
+}
+
+/// The class that this one extends in Java.
+pub fn Kind.parent(k: Kind) -> Option<Kind> {
+    match k {
+        .ApplicationRecoverable | .BrokerIdNotRegistered | .BrokerNotAvailable | .ControllerIdNotRegistered | .ControllerMoved | .DelegationTokenDisabled | .DelegationTokenExpired | .DelegationTokenNotFound | .DelegationTokenOwnerMismatch | .DuplicateBrokerRegistration | .DuplicateResource | .DuplicateSequence | .DuplicateVoter | .FeatureUpdateFailed | .FencedMemberEpoch | .FencedStateEpoch | .GroupDeletionFailed | .GroupIdNotFound | .GroupMaxSizeReached | .GroupNotEmpty | .GroupSubscribedToTopic | .InconsistentClusterId | .InconsistentGroupProtocol | .InconsistentVoterSet | .IneligibleReplica | .InvalidCommitOffsetSize | .InvalidConfiguration | .InvalidFetchSize | .InvalidGroupId | .InvalidOffset | .InvalidPartitions | .InvalidPrincipalType | .InvalidRecordState | .InvalidRegistration | .InvalidRegularExpression | .InvalidReplicaAssignment | .InvalidRequest | .InvalidSessionTimeout | .InvalidTimestamp | .InvalidTxnState | .InvalidTxnTimeout | .InvalidUpdateVersion | .InvalidVoterKey | .LogDirNotFound | .MemberIdRequired | .MismatchedEndpointType | .NewLeaderElected | .NoReassignmentInProgress | .OffsetMetadataTooLarge | .OffsetMovedToTieredStorage | .OperationNotAttempted | .OutOfOrderSequence | .PolicyViolation | .PositionOutOfRange | .PrincipalDeserialization | .ReassignmentInProgress | .RebalanceInProgress | .RebootstrapRequired | .RecordTooLarge | .ResourceNotFound | .Retriable | .SecurityDisabled | .SnapshotNotFound | .StaleBrokerEpoch | .StaleMemberEpoch | .StreamsInvalidTopology | .StreamsInvalidTopologyEpoch | .StreamsTopologyDescriptionUpdateFailed | .StreamsTopologyFenced | .TelemetryTooLarge | .TopicDeletionDisabled | .TopicExists | .TransactionAbortable | .TransactionAborted | .TransactionCoordinatorFenced | .TransactionalIdNotFound | .UnacceptableCredential | .UnknownControllerId | .UnknownServer | .UnknownSubscriptionId | .UnreleasedInstanceId | .UnsupportedAssignor | .UnsupportedByAuthentication | .UnsupportedCompressionType | .UnsupportedEndpointType | .VoterNotFound => .Some(.Api)
+        .FencedInstanceId | .IllegalGeneration | .InvalidPidMapping | .InvalidProducerEpoch | .ProducerFenced | .UnknownMemberId => .Some(.ApplicationRecoverable)
+        .DelayedResponseAuthentication | .IllegalSaslState | .SaslAuthentication | .SslAuthentication | .UnsupportedSaslMechanism => .Some(.Authentication)
+        .ClusterAuthorization | .DelegationTokenAuthorization | .GroupAuthorization | .TopicAuthorization | .TransactionalIdAuthorization => .Some(.Authorization)
+        .ConsumerOffsetOutOfRange | .NoOffsetForPartition => .Some(.ConsumerInvalidOffset)
+        .LogTruncation => .Some(.ConsumerOffsetOutOfRange)
+        .CorrelationIdMismatch => .Some(.IllegalState)
+        .Authentication | .Authorization | .InvalidRecord | .InvalidReplicationFactor | .InvalidRequiredAcks | .InvalidTopic | .RecordBatchTooLarge | .UnsupportedForMessageFormat | .UnsupportedVersion => .Some(.InvalidConfiguration)
+        .ElectionNotNeeded | .EligibleLeadersNotAvailable | .FencedLeaderEpoch | .InconsistentTopicId | .KafkaStorage | .LeaderNotAvailable | .ListenerNotFound | .Network | .NoAvailableBrokers | .NotLeaderOrFollower | .PreferredLeaderNotAvailable | .ReplicaNotAvailable | .StaleMetadata | .UnknownTopicId | .UnknownTopicOrPartition => .Some(.InvalidMetadata)
+        .OffsetOutOfRange => .Some(.InvalidOffset)
+        .Api | .BootstrapResolution | .CommitFailed | .Config | .ConsumerInvalidOffset | .Interrupt | .InvalidReceive | .JwtRetriever | .JwtValidator | .OAuthBearerConfig | .OAuthBearerIllegalToken | .QuotaViolation | .Schema | .Serialization | .Unretryable | .Wakeup => .Some(.Kafka)
+        .UnknownProducerId => .Some(.OutOfOrderSequence)
+        .CoordinatorNotAvailable | .InvalidMetadata | .NotCoordinator => .Some(.RefreshRetriable)
+        .AuthorizerNotReady | .ConcurrentTransactions | .CoordinatorLoadInProgress | .CorruptRecord | .Disconnect | .FetchSessionIdNotFound | .FetchSessionTopicId | .InvalidFetchSessionEpoch | .InvalidShareSessionEpoch | .NotController | .NotEnoughReplicas | .NotEnoughReplicasAfterAppend | .OffsetNotAvailable | .RefreshRetriable | .RetriableCommitFailed | .ShareSessionLimitReached | .ShareSessionNotFound | .ThrottlingQuotaExceeded | .Timeout | .UnjoinedGroup | .UnknownLeaderEpoch | .UnstableOffsetCommit => .Some(.Retriable)
+        .RecordDeserialization | .ShareFetch | .ShareInFlightBatch => .Some(.Serialization)
+        .BufferExhausted => .Some(.Timeout)
+        .NoBatchedFindCoordinators | .NoBatchedOffsetFetchRequest | .UnsupportedProtocolField => .Some(.UnsupportedVersion)
+        .ConcurrentModification | .IllegalArgument | .IllegalState | .Kafka | .NullPointer | .UnsupportedOperation => .None
+    }
+}
+
+/// A row of Java's `Errors`: the name of the code, and the exception and text it stands for.
+pub struct Known { pub name: str, pub kind: Kind, pub message: str }
+
+priv fn known(code: i16) -> Option<Known> {
+    match code {
+        -1 => .Some(Known { name: "UNKNOWN_SERVER_ERROR", kind: .UnknownServer, message: "The server experienced an unexpected error when processing the request." })
+        1 => .Some(Known { name: "OFFSET_OUT_OF_RANGE", kind: .OffsetOutOfRange, message: "The requested offset is not within the range of offsets maintained by the server." })
+        2 => .Some(Known { name: "CORRUPT_MESSAGE", kind: .CorruptRecord, message: "This message has failed its CRC checksum, exceeds the valid size, has a null key for a compacted topic, or is otherwise corrupt." })
+        3 => .Some(Known { name: "UNKNOWN_TOPIC_OR_PARTITION", kind: .UnknownTopicOrPartition, message: "This server does not host this topic-partition." })
+        4 => .Some(Known { name: "INVALID_FETCH_SIZE", kind: .InvalidFetchSize, message: "The requested fetch size is invalid." })
+        5 => .Some(Known { name: "LEADER_NOT_AVAILABLE", kind: .LeaderNotAvailable, message: "There is no leader for this topic-partition as we are in the middle of a leadership election." })
+        6 => .Some(Known { name: "NOT_LEADER_OR_FOLLOWER", kind: .NotLeaderOrFollower, message: "For requests intended only for the leader, this error indicates that the broker is not the current leader. For requests intended for any replica, this error indicates that the broker is not a replica of the topic partition." })
+        7 => .Some(Known { name: "REQUEST_TIMED_OUT", kind: .Timeout, message: "The request timed out." })
+        8 => .Some(Known { name: "BROKER_NOT_AVAILABLE", kind: .BrokerNotAvailable, message: "The broker is not available." })
+        9 => .Some(Known { name: "REPLICA_NOT_AVAILABLE", kind: .ReplicaNotAvailable, message: "The replica is not available for the requested topic-partition. Produce/Fetch requests and other requests intended only for the leader or follower return NOT_LEADER_OR_FOLLOWER if the broker is not a replica of the topic-partition." })
+        10 => .Some(Known { name: "MESSAGE_TOO_LARGE", kind: .RecordTooLarge, message: "The request included a message larger than the max message size the server will accept." })
+        11 => .Some(Known { name: "STALE_CONTROLLER_EPOCH", kind: .ControllerMoved, message: "The controller moved to another broker." })
+        12 => .Some(Known { name: "OFFSET_METADATA_TOO_LARGE", kind: .OffsetMetadataTooLarge, message: "The metadata field of the offset request was too large." })
+        13 => .Some(Known { name: "NETWORK_EXCEPTION", kind: .Network, message: "The server disconnected before a response was received." })
+        14 => .Some(Known { name: "COORDINATOR_LOAD_IN_PROGRESS", kind: .CoordinatorLoadInProgress, message: "The coordinator is loading and hence can't process requests." })
+        15 => .Some(Known { name: "COORDINATOR_NOT_AVAILABLE", kind: .CoordinatorNotAvailable, message: "The coordinator is not available." })
+        16 => .Some(Known { name: "NOT_COORDINATOR", kind: .NotCoordinator, message: "This is not the correct coordinator." })
+        17 => .Some(Known { name: "INVALID_TOPIC_EXCEPTION", kind: .InvalidTopic, message: "The request attempted to perform an operation on an invalid topic." })
+        18 => .Some(Known { name: "RECORD_LIST_TOO_LARGE", kind: .RecordBatchTooLarge, message: "The request included message batch larger than the configured segment size on the server." })
+        19 => .Some(Known { name: "NOT_ENOUGH_REPLICAS", kind: .NotEnoughReplicas, message: "Messages are rejected since there are fewer in-sync replicas than required." })
+        20 => .Some(Known { name: "NOT_ENOUGH_REPLICAS_AFTER_APPEND", kind: .NotEnoughReplicasAfterAppend, message: "Messages are written to the log, but to fewer in-sync replicas than required." })
+        21 => .Some(Known { name: "INVALID_REQUIRED_ACKS", kind: .InvalidRequiredAcks, message: "Produce request specified an invalid value for required acks." })
+        22 => .Some(Known { name: "ILLEGAL_GENERATION", kind: .IllegalGeneration, message: "Specified group generation id is not valid." })
+        23 => .Some(Known { name: "INCONSISTENT_GROUP_PROTOCOL", kind: .InconsistentGroupProtocol, message: "The group member's supported protocols are incompatible with those of existing members or first group member tried to join with empty protocol type or empty protocol list." })
+        24 => .Some(Known { name: "INVALID_GROUP_ID", kind: .InvalidGroupId, message: "The group id is invalid." })
+        25 => .Some(Known { name: "UNKNOWN_MEMBER_ID", kind: .UnknownMemberId, message: "The coordinator is not aware of this member." })
+        26 => .Some(Known { name: "INVALID_SESSION_TIMEOUT", kind: .InvalidSessionTimeout, message: "The session timeout is not within the range allowed by the broker (as configured by group.min.session.timeout.ms and group.max.session.timeout.ms)." })
+        27 => .Some(Known { name: "REBALANCE_IN_PROGRESS", kind: .RebalanceInProgress, message: "The group is rebalancing, so a rejoin is needed." })
+        28 => .Some(Known { name: "INVALID_COMMIT_OFFSET_SIZE", kind: .InvalidCommitOffsetSize, message: "The committing offset data size is not valid." })
+        29 => .Some(Known { name: "TOPIC_AUTHORIZATION_FAILED", kind: .TopicAuthorization, message: "Topic authorization failed." })
+        30 => .Some(Known { name: "GROUP_AUTHORIZATION_FAILED", kind: .GroupAuthorization, message: "Group authorization failed." })
+        31 => .Some(Known { name: "CLUSTER_AUTHORIZATION_FAILED", kind: .ClusterAuthorization, message: "Cluster authorization failed." })
+        32 => .Some(Known { name: "INVALID_TIMESTAMP", kind: .InvalidTimestamp, message: "The timestamp of the message is out of acceptable range." })
+        33 => .Some(Known { name: "UNSUPPORTED_SASL_MECHANISM", kind: .UnsupportedSaslMechanism, message: "The broker does not support the requested SASL mechanism." })
+        34 => .Some(Known { name: "ILLEGAL_SASL_STATE", kind: .IllegalSaslState, message: "Request is not valid given the current SASL state." })
+        35 => .Some(Known { name: "UNSUPPORTED_VERSION", kind: .UnsupportedVersion, message: "The version of API is not supported." })
+        36 => .Some(Known { name: "TOPIC_ALREADY_EXISTS", kind: .TopicExists, message: "Topic with this name already exists." })
+        37 => .Some(Known { name: "INVALID_PARTITIONS", kind: .InvalidPartitions, message: "Number of partitions is below 1." })
+        38 => .Some(Known { name: "INVALID_REPLICATION_FACTOR", kind: .InvalidReplicationFactor, message: "Replication factor is below 1 or larger than the number of available brokers." })
+        39 => .Some(Known { name: "INVALID_REPLICA_ASSIGNMENT", kind: .InvalidReplicaAssignment, message: "Replica assignment is invalid." })
+        40 => .Some(Known { name: "INVALID_CONFIG", kind: .InvalidConfiguration, message: "Configuration is invalid." })
+        41 => .Some(Known { name: "NOT_CONTROLLER", kind: .NotController, message: "This is not the correct controller for this cluster." })
+        42 => .Some(Known { name: "INVALID_REQUEST", kind: .InvalidRequest, message: "This most likely occurs because of a request being malformed by the client library or the message was sent to an incompatible broker. See the broker logs for more details." })
+        43 => .Some(Known { name: "UNSUPPORTED_FOR_MESSAGE_FORMAT", kind: .UnsupportedForMessageFormat, message: "The message format version on the broker does not support the request." })
+        44 => .Some(Known { name: "POLICY_VIOLATION", kind: .PolicyViolation, message: "Request parameters do not satisfy the configured policy." })
+        45 => .Some(Known { name: "OUT_OF_ORDER_SEQUENCE_NUMBER", kind: .OutOfOrderSequence, message: "The broker received an out of order sequence number." })
+        46 => .Some(Known { name: "DUPLICATE_SEQUENCE_NUMBER", kind: .DuplicateSequence, message: "The broker received a duplicate sequence number." })
+        47 => .Some(Known { name: "INVALID_PRODUCER_EPOCH", kind: .InvalidProducerEpoch, message: "Producer attempted to produce with an old epoch." })
+        48 => .Some(Known { name: "INVALID_TXN_STATE", kind: .InvalidTxnState, message: "The producer attempted a transactional operation in an invalid state." })
+        49 => .Some(Known { name: "INVALID_PRODUCER_ID_MAPPING", kind: .InvalidPidMapping, message: "The producer attempted to use a producer id which is not currently assigned to its transactional id." })
+        50 => .Some(Known { name: "INVALID_TRANSACTION_TIMEOUT", kind: .InvalidTxnTimeout, message: "The transaction timeout is larger than the maximum value allowed by the broker (as configured by transaction.max.timeout.ms)." })
+        51 => .Some(Known { name: "CONCURRENT_TRANSACTIONS", kind: .ConcurrentTransactions, message: "The producer attempted to update a transaction while another concurrent operation on the same transaction was ongoing." })
+        52 => .Some(Known { name: "TRANSACTION_COORDINATOR_FENCED", kind: .TransactionCoordinatorFenced, message: "Indicates that the transaction coordinator sending a WriteTxnMarker is no longer the current coordinator for a given producer." })
+        53 => .Some(Known { name: "TRANSACTIONAL_ID_AUTHORIZATION_FAILED", kind: .TransactionalIdAuthorization, message: "Transactional Id authorization failed." })
+        54 => .Some(Known { name: "SECURITY_DISABLED", kind: .SecurityDisabled, message: "Security features are disabled." })
+        55 => .Some(Known { name: "OPERATION_NOT_ATTEMPTED", kind: .OperationNotAttempted, message: "The broker did not attempt to execute this operation. This may happen for batched RPCs where some operations in the batch failed, causing the broker to respond without trying the rest." })
+        56 => .Some(Known { name: "KAFKA_STORAGE_ERROR", kind: .KafkaStorage, message: "Disk error when trying to access log file on the disk." })
+        57 => .Some(Known { name: "LOG_DIR_NOT_FOUND", kind: .LogDirNotFound, message: "The user-specified log directory is not found in the broker config." })
+        58 => .Some(Known { name: "SASL_AUTHENTICATION_FAILED", kind: .SaslAuthentication, message: "SASL Authentication failed." })
+        59 => .Some(Known { name: "UNKNOWN_PRODUCER_ID", kind: .UnknownProducerId, message: "This exception is raised by the broker if it could not locate the producer metadata associated with the producerId in question. This could happen if, for instance, the producer's records were deleted because their retention time had elapsed. Once the last records of the producerId are removed, the producer's metadata is removed from the broker, and future appends by the producer will return this exception." })
+        60 => .Some(Known { name: "REASSIGNMENT_IN_PROGRESS", kind: .ReassignmentInProgress, message: "A partition reassignment is in progress." })
+        61 => .Some(Known { name: "DELEGATION_TOKEN_AUTH_DISABLED", kind: .DelegationTokenDisabled, message: "Delegation Token feature is not enabled." })
+        62 => .Some(Known { name: "DELEGATION_TOKEN_NOT_FOUND", kind: .DelegationTokenNotFound, message: "Delegation Token is not found on server." })
+        63 => .Some(Known { name: "DELEGATION_TOKEN_OWNER_MISMATCH", kind: .DelegationTokenOwnerMismatch, message: "Specified Principal is not valid Owner/Renewer." })
+        64 => .Some(Known { name: "DELEGATION_TOKEN_REQUEST_NOT_ALLOWED", kind: .UnsupportedByAuthentication, message: "Delegation Token requests are not allowed on PLAINTEXT/1-way SSL channels and on delegation token authenticated channels." })
+        65 => .Some(Known { name: "DELEGATION_TOKEN_AUTHORIZATION_FAILED", kind: .DelegationTokenAuthorization, message: "Delegation Token authorization failed." })
+        66 => .Some(Known { name: "DELEGATION_TOKEN_EXPIRED", kind: .DelegationTokenExpired, message: "Delegation Token is expired." })
+        67 => .Some(Known { name: "INVALID_PRINCIPAL_TYPE", kind: .InvalidPrincipalType, message: "Supplied principalType is not supported." })
+        68 => .Some(Known { name: "NON_EMPTY_GROUP", kind: .GroupNotEmpty, message: "The group is not empty." })
+        69 => .Some(Known { name: "GROUP_ID_NOT_FOUND", kind: .GroupIdNotFound, message: "The group id does not exist." })
+        70 => .Some(Known { name: "FETCH_SESSION_ID_NOT_FOUND", kind: .FetchSessionIdNotFound, message: "The fetch session ID was not found." })
+        71 => .Some(Known { name: "INVALID_FETCH_SESSION_EPOCH", kind: .InvalidFetchSessionEpoch, message: "The fetch session epoch is invalid." })
+        72 => .Some(Known { name: "LISTENER_NOT_FOUND", kind: .ListenerNotFound, message: "There is no listener on the leader broker that matches the listener on which metadata request was processed." })
+        73 => .Some(Known { name: "TOPIC_DELETION_DISABLED", kind: .TopicDeletionDisabled, message: "Topic deletion is disabled." })
+        74 => .Some(Known { name: "FENCED_LEADER_EPOCH", kind: .FencedLeaderEpoch, message: "The leader epoch in the request is older than the epoch on the broker." })
+        75 => .Some(Known { name: "UNKNOWN_LEADER_EPOCH", kind: .UnknownLeaderEpoch, message: "The leader epoch in the request is newer than the epoch on the broker." })
+        76 => .Some(Known { name: "UNSUPPORTED_COMPRESSION_TYPE", kind: .UnsupportedCompressionType, message: "The requesting client does not support the compression type of given partition." })
+        77 => .Some(Known { name: "STALE_BROKER_EPOCH", kind: .StaleBrokerEpoch, message: "Broker epoch has changed." })
+        78 => .Some(Known { name: "OFFSET_NOT_AVAILABLE", kind: .OffsetNotAvailable, message: "The leader high watermark has not caught up from a recent leader election so the offsets cannot be guaranteed to be monotonically increasing." })
+        79 => .Some(Known { name: "MEMBER_ID_REQUIRED", kind: .MemberIdRequired, message: "The group member needs to have a valid member id before actually entering a consumer group." })
+        80 => .Some(Known { name: "PREFERRED_LEADER_NOT_AVAILABLE", kind: .PreferredLeaderNotAvailable, message: "The preferred leader was not available." })
+        81 => .Some(Known { name: "GROUP_MAX_SIZE_REACHED", kind: .GroupMaxSizeReached, message: "The group has reached its maximum size." })
+        82 => .Some(Known { name: "FENCED_INSTANCE_ID", kind: .FencedInstanceId, message: "The broker rejected this static consumer since another consumer with the same group.instance.id has registered with a different member.id." })
+        83 => .Some(Known { name: "ELIGIBLE_LEADERS_NOT_AVAILABLE", kind: .EligibleLeadersNotAvailable, message: "Eligible topic partition leaders are not available." })
+        84 => .Some(Known { name: "ELECTION_NOT_NEEDED", kind: .ElectionNotNeeded, message: "Leader election not needed for topic partition." })
+        85 => .Some(Known { name: "NO_REASSIGNMENT_IN_PROGRESS", kind: .NoReassignmentInProgress, message: "No partition reassignment is in progress." })
+        86 => .Some(Known { name: "GROUP_SUBSCRIBED_TO_TOPIC", kind: .GroupSubscribedToTopic, message: "Deleting offsets of a topic is forbidden while the consumer group is actively subscribed to it." })
+        87 => .Some(Known { name: "INVALID_RECORD", kind: .InvalidRecord, message: "This record has failed the validation on broker and hence will be rejected." })
+        88 => .Some(Known { name: "UNSTABLE_OFFSET_COMMIT", kind: .UnstableOffsetCommit, message: "There are unstable offsets that need to be cleared." })
+        89 => .Some(Known { name: "THROTTLING_QUOTA_EXCEEDED", kind: .ThrottlingQuotaExceeded, message: "The throttling quota has been exceeded." })
+        90 => .Some(Known { name: "PRODUCER_FENCED", kind: .ProducerFenced, message: "There is a newer producer with the same transactionalId which fences the current one." })
+        91 => .Some(Known { name: "RESOURCE_NOT_FOUND", kind: .ResourceNotFound, message: "A request illegally referred to a resource that does not exist." })
+        92 => .Some(Known { name: "DUPLICATE_RESOURCE", kind: .DuplicateResource, message: "A request illegally referred to the same resource twice." })
+        93 => .Some(Known { name: "UNACCEPTABLE_CREDENTIAL", kind: .UnacceptableCredential, message: "Requested credential would not meet criteria for acceptability." })
+        94 => .Some(Known { name: "INCONSISTENT_VOTER_SET", kind: .InconsistentVoterSet, message: "Indicates that the either the sender or recipient of a voter-only request is not one of the expected voters." })
+        95 => .Some(Known { name: "INVALID_UPDATE_VERSION", kind: .InvalidUpdateVersion, message: "The given update version was invalid." })
+        96 => .Some(Known { name: "FEATURE_UPDATE_FAILED", kind: .FeatureUpdateFailed, message: "Unable to update finalized features due to an unexpected server error." })
+        97 => .Some(Known { name: "PRINCIPAL_DESERIALIZATION_FAILURE", kind: .PrincipalDeserialization, message: "Request principal deserialization failed during forwarding. This indicates an internal error on the broker cluster security setup." })
+        98 => .Some(Known { name: "SNAPSHOT_NOT_FOUND", kind: .SnapshotNotFound, message: "Requested snapshot was not found." })
+        99 => .Some(Known { name: "POSITION_OUT_OF_RANGE", kind: .PositionOutOfRange, message: "Requested position is not greater than or equal to zero, and less than the size of the snapshot." })
+        100 => .Some(Known { name: "UNKNOWN_TOPIC_ID", kind: .UnknownTopicId, message: "This server does not host this topic ID." })
+        101 => .Some(Known { name: "DUPLICATE_BROKER_REGISTRATION", kind: .DuplicateBrokerRegistration, message: "This broker ID is already in use." })
+        102 => .Some(Known { name: "BROKER_ID_NOT_REGISTERED", kind: .BrokerIdNotRegistered, message: "The given broker ID was not registered." })
+        103 => .Some(Known { name: "INCONSISTENT_TOPIC_ID", kind: .InconsistentTopicId, message: "The log's topic ID did not match the topic ID in the request." })
+        104 => .Some(Known { name: "INCONSISTENT_CLUSTER_ID", kind: .InconsistentClusterId, message: "The clusterId in the request does not match that found on the server." })
+        105 => .Some(Known { name: "TRANSACTIONAL_ID_NOT_FOUND", kind: .TransactionalIdNotFound, message: "The transactionalId could not be found." })
+        106 => .Some(Known { name: "FETCH_SESSION_TOPIC_ID_ERROR", kind: .FetchSessionTopicId, message: "The fetch session encountered inconsistent topic ID usage." })
+        107 => .Some(Known { name: "INELIGIBLE_REPLICA", kind: .IneligibleReplica, message: "The new ISR contains at least one ineligible replica." })
+        108 => .Some(Known { name: "NEW_LEADER_ELECTED", kind: .NewLeaderElected, message: "The AlterPartition request successfully updated the partition state but the leader has changed." })
+        109 => .Some(Known { name: "OFFSET_MOVED_TO_TIERED_STORAGE", kind: .OffsetMovedToTieredStorage, message: "The requested offset is moved to tiered storage." })
+        110 => .Some(Known { name: "FENCED_MEMBER_EPOCH", kind: .FencedMemberEpoch, message: "The member epoch is fenced by the group coordinator. The member must abandon all its partitions and rejoin." })
+        111 => .Some(Known { name: "UNRELEASED_INSTANCE_ID", kind: .UnreleasedInstanceId, message: "The instance ID is still used by another member in the consumer group. That member must leave first." })
+        112 => .Some(Known { name: "UNSUPPORTED_ASSIGNOR", kind: .UnsupportedAssignor, message: "The assignor or its version range is not supported by the consumer group." })
+        113 => .Some(Known { name: "STALE_MEMBER_EPOCH", kind: .StaleMemberEpoch, message: "The member epoch is stale. The member must retry after receiving its updated member epoch via the ConsumerGroupHeartbeat API." })
+        114 => .Some(Known { name: "MISMATCHED_ENDPOINT_TYPE", kind: .MismatchedEndpointType, message: "The request was sent to an endpoint of the wrong type." })
+        115 => .Some(Known { name: "UNSUPPORTED_ENDPOINT_TYPE", kind: .UnsupportedEndpointType, message: "This endpoint type is not supported yet." })
+        116 => .Some(Known { name: "UNKNOWN_CONTROLLER_ID", kind: .UnknownControllerId, message: "This controller ID is not known." })
+        117 => .Some(Known { name: "UNKNOWN_SUBSCRIPTION_ID", kind: .UnknownSubscriptionId, message: "Client sent a push telemetry request with an invalid or outdated subscription ID." })
+        118 => .Some(Known { name: "TELEMETRY_TOO_LARGE", kind: .TelemetryTooLarge, message: "Client sent a push telemetry request larger than the maximum size the broker will accept." })
+        119 => .Some(Known { name: "INVALID_REGISTRATION", kind: .InvalidRegistration, message: "The controller has considered the broker registration to be invalid." })
+        120 => .Some(Known { name: "TRANSACTION_ABORTABLE", kind: .TransactionAbortable, message: "The server encountered an error with the transaction. The client can abort the transaction to continue using this transactional ID." })
+        121 => .Some(Known { name: "INVALID_RECORD_STATE", kind: .InvalidRecordState, message: "The record state is invalid. The acknowledgement of delivery could not be completed." })
+        122 => .Some(Known { name: "SHARE_SESSION_NOT_FOUND", kind: .ShareSessionNotFound, message: "The share session was not found." })
+        123 => .Some(Known { name: "INVALID_SHARE_SESSION_EPOCH", kind: .InvalidShareSessionEpoch, message: "The share session epoch is invalid." })
+        124 => .Some(Known { name: "FENCED_STATE_EPOCH", kind: .FencedStateEpoch, message: "The coordinator rejected the request because the state epoch did not match." })
+        125 => .Some(Known { name: "INVALID_VOTER_KEY", kind: .InvalidVoterKey, message: "The voter key doesn't match the receiving replica's key." })
+        126 => .Some(Known { name: "DUPLICATE_VOTER", kind: .DuplicateVoter, message: "The voter is already part of the set of voters." })
+        127 => .Some(Known { name: "VOTER_NOT_FOUND", kind: .VoterNotFound, message: "The voter is not part of the set of voters." })
+        128 => .Some(Known { name: "INVALID_REGULAR_EXPRESSION", kind: .InvalidRegularExpression, message: "The regular expression is not valid." })
+        129 => .Some(Known { name: "REBOOTSTRAP_REQUIRED", kind: .RebootstrapRequired, message: "Client metadata is stale. The client should rebootstrap to obtain new metadata." })
+        130 => .Some(Known { name: "STREAMS_INVALID_TOPOLOGY", kind: .StreamsInvalidTopology, message: "The supplied topology is invalid." })
+        131 => .Some(Known { name: "STREAMS_INVALID_TOPOLOGY_EPOCH", kind: .StreamsInvalidTopologyEpoch, message: "The supplied topology epoch is invalid." })
+        132 => .Some(Known { name: "STREAMS_TOPOLOGY_FENCED", kind: .StreamsTopologyFenced, message: "The supplied topology epoch is outdated." })
+        133 => .Some(Known { name: "SHARE_SESSION_LIMIT_REACHED", kind: .ShareSessionLimitReached, message: "The limit of share sessions has been reached." })
+        134 => .Some(Known { name: "GROUP_DELETION_FAILED", kind: .GroupDeletionFailed, message: "DeleteGroups could not complete; see the error message on the per-group result for details." })
+        135 => .Some(Known { name: "STREAMS_TOPOLOGY_DESCRIPTION_UPDATE_FAILED", kind: .StreamsTopologyDescriptionUpdateFailed, message: "The broker could not process the topology description update; see the error message for details." })
+        136 => .Some(Known { name: "CONTROLLER_ID_NOT_REGISTERED", kind: .ControllerIdNotRegistered, message: "The given controller ID was not registered." })
+        _ => .None
+    }
+}
+
+/// The code of exactly this kind, without its parents.
+priv fn own_code(k: Kind) -> Option<i16> {
+    match k {
+        .UnknownServer => .Some(-1)
+        .OffsetOutOfRange => .Some(1)
+        .CorruptRecord => .Some(2)
+        .UnknownTopicOrPartition => .Some(3)
+        .InvalidFetchSize => .Some(4)
+        .LeaderNotAvailable => .Some(5)
+        .NotLeaderOrFollower => .Some(6)
+        .Timeout => .Some(7)
+        .BrokerNotAvailable => .Some(8)
+        .ReplicaNotAvailable => .Some(9)
+        .RecordTooLarge => .Some(10)
+        .ControllerMoved => .Some(11)
+        .OffsetMetadataTooLarge => .Some(12)
+        .Network => .Some(13)
+        .CoordinatorLoadInProgress => .Some(14)
+        .CoordinatorNotAvailable => .Some(15)
+        .NotCoordinator => .Some(16)
+        .InvalidTopic => .Some(17)
+        .RecordBatchTooLarge => .Some(18)
+        .NotEnoughReplicas => .Some(19)
+        .NotEnoughReplicasAfterAppend => .Some(20)
+        .InvalidRequiredAcks => .Some(21)
+        .IllegalGeneration => .Some(22)
+        .InconsistentGroupProtocol => .Some(23)
+        .InvalidGroupId => .Some(24)
+        .UnknownMemberId => .Some(25)
+        .InvalidSessionTimeout => .Some(26)
+        .RebalanceInProgress => .Some(27)
+        .InvalidCommitOffsetSize => .Some(28)
+        .TopicAuthorization => .Some(29)
+        .GroupAuthorization => .Some(30)
+        .ClusterAuthorization => .Some(31)
+        .InvalidTimestamp => .Some(32)
+        .UnsupportedSaslMechanism => .Some(33)
+        .IllegalSaslState => .Some(34)
+        .UnsupportedVersion => .Some(35)
+        .TopicExists => .Some(36)
+        .InvalidPartitions => .Some(37)
+        .InvalidReplicationFactor => .Some(38)
+        .InvalidReplicaAssignment => .Some(39)
+        .InvalidConfiguration => .Some(40)
+        .NotController => .Some(41)
+        .InvalidRequest => .Some(42)
+        .UnsupportedForMessageFormat => .Some(43)
+        .PolicyViolation => .Some(44)
+        .OutOfOrderSequence => .Some(45)
+        .DuplicateSequence => .Some(46)
+        .InvalidProducerEpoch => .Some(47)
+        .InvalidTxnState => .Some(48)
+        .InvalidPidMapping => .Some(49)
+        .InvalidTxnTimeout => .Some(50)
+        .ConcurrentTransactions => .Some(51)
+        .TransactionCoordinatorFenced => .Some(52)
+        .TransactionalIdAuthorization => .Some(53)
+        .SecurityDisabled => .Some(54)
+        .OperationNotAttempted => .Some(55)
+        .KafkaStorage => .Some(56)
+        .LogDirNotFound => .Some(57)
+        .SaslAuthentication => .Some(58)
+        .UnknownProducerId => .Some(59)
+        .ReassignmentInProgress => .Some(60)
+        .DelegationTokenDisabled => .Some(61)
+        .DelegationTokenNotFound => .Some(62)
+        .DelegationTokenOwnerMismatch => .Some(63)
+        .UnsupportedByAuthentication => .Some(64)
+        .DelegationTokenAuthorization => .Some(65)
+        .DelegationTokenExpired => .Some(66)
+        .InvalidPrincipalType => .Some(67)
+        .GroupNotEmpty => .Some(68)
+        .GroupIdNotFound => .Some(69)
+        .FetchSessionIdNotFound => .Some(70)
+        .InvalidFetchSessionEpoch => .Some(71)
+        .ListenerNotFound => .Some(72)
+        .TopicDeletionDisabled => .Some(73)
+        .FencedLeaderEpoch => .Some(74)
+        .UnknownLeaderEpoch => .Some(75)
+        .UnsupportedCompressionType => .Some(76)
+        .StaleBrokerEpoch => .Some(77)
+        .OffsetNotAvailable => .Some(78)
+        .MemberIdRequired => .Some(79)
+        .PreferredLeaderNotAvailable => .Some(80)
+        .GroupMaxSizeReached => .Some(81)
+        .FencedInstanceId => .Some(82)
+        .EligibleLeadersNotAvailable => .Some(83)
+        .ElectionNotNeeded => .Some(84)
+        .NoReassignmentInProgress => .Some(85)
+        .GroupSubscribedToTopic => .Some(86)
+        .InvalidRecord => .Some(87)
+        .UnstableOffsetCommit => .Some(88)
+        .ThrottlingQuotaExceeded => .Some(89)
+        .ProducerFenced => .Some(90)
+        .ResourceNotFound => .Some(91)
+        .DuplicateResource => .Some(92)
+        .UnacceptableCredential => .Some(93)
+        .InconsistentVoterSet => .Some(94)
+        .InvalidUpdateVersion => .Some(95)
+        .FeatureUpdateFailed => .Some(96)
+        .PrincipalDeserialization => .Some(97)
+        .SnapshotNotFound => .Some(98)
+        .PositionOutOfRange => .Some(99)
+        .UnknownTopicId => .Some(100)
+        .DuplicateBrokerRegistration => .Some(101)
+        .BrokerIdNotRegistered => .Some(102)
+        .InconsistentTopicId => .Some(103)
+        .InconsistentClusterId => .Some(104)
+        .TransactionalIdNotFound => .Some(105)
+        .FetchSessionTopicId => .Some(106)
+        .IneligibleReplica => .Some(107)
+        .NewLeaderElected => .Some(108)
+        .OffsetMovedToTieredStorage => .Some(109)
+        .FencedMemberEpoch => .Some(110)
+        .UnreleasedInstanceId => .Some(111)
+        .UnsupportedAssignor => .Some(112)
+        .StaleMemberEpoch => .Some(113)
+        .MismatchedEndpointType => .Some(114)
+        .UnsupportedEndpointType => .Some(115)
+        .UnknownControllerId => .Some(116)
+        .UnknownSubscriptionId => .Some(117)
+        .TelemetryTooLarge => .Some(118)
+        .InvalidRegistration => .Some(119)
+        .TransactionAbortable => .Some(120)
+        .InvalidRecordState => .Some(121)
+        .ShareSessionNotFound => .Some(122)
+        .InvalidShareSessionEpoch => .Some(123)
+        .FencedStateEpoch => .Some(124)
+        .InvalidVoterKey => .Some(125)
+        .DuplicateVoter => .Some(126)
+        .VoterNotFound => .Some(127)
+        .InvalidRegularExpression => .Some(128)
+        .RebootstrapRequired => .Some(129)
+        .StreamsInvalidTopology => .Some(130)
+        .StreamsInvalidTopologyEpoch => .Some(131)
+        .StreamsTopologyFenced => .Some(132)
+        .ShareSessionLimitReached => .Some(133)
+        .GroupDeletionFailed => .Some(134)
+        .StreamsTopologyDescriptionUpdateFailed => .Some(135)
+        .ControllerIdNotRegistered => .Some(136)
+        _ => .None
+    }
+}

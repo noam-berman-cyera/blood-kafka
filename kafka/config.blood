@@ -1,0 +1,748 @@
+// Texts and checks derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// The configs of the Java client: the same names, defaults, checks and texts. A client is given its configs as
+/// pairs of text, like the lines of a properties file, and reads them from `Settings`.
+namespace kafka.config
+
+/// Which of the four sets of configs applies. A share consumer has those of the consumer, and refuses some.
+@derive(Copy, Eq, Show)
+pub enum Client { Producer, Consumer, ShareConsumer, Admin }
+
+@derive(Copy, Eq, Show)
+pub enum Type { Boolean, Text, Int, Short, Long, Double, List, Class, Password }
+
+@derive(Copy, Eq, Show)
+pub enum Importance { High, Medium, Low }
+
+/// What a value must be besides having the right type.
+pub enum Rule {
+    Any
+    AtLeast(f64)
+    Between(f64, f64)
+    /// One of these words, which are separated by a comma and a space.
+    OneOf(str)
+    OneOfAnyCase(str)
+    NonEmpty
+    /// A list without empty items.
+    Items
+    /// A list with at least one item, and without empty ones.
+    NonEmptyItems
+    OffsetReset
+    ShareAcknowledgementMode
+    ShareAcquireMode
+    GzipLevel
+}
+
+pub struct Definition {
+    pub name: str
+    pub kind: Type
+    pub default: Option<str> = .None
+    /// Whether it has no default at all, not even an unset one.
+    pub required: bool = false
+    pub rule: Rule = .Any
+    pub importance: Importance
+    pub internal: bool = false
+}
+
+pub enum Value {
+    Unset
+    Bool(bool)
+    Text(str)
+    Secret(std.Redacted<str>)
+    Whole(i64)
+    Double(f64)
+    List(Vec<str>)
+}
+
+/// As the Java client logs it.
+impl Show for Value {
+    fn show(v: Value, mut out: str) {
+        match v {
+            .Unset => out.push("null")
+            .Bool(b) => out.push("$b")
+            .Text(text) => out.push(text)
+            .Secret(_) => out.push("[hidden]")
+            .Whole(n) => out.push("$n")
+            .Double(x) => out.push(show_double(x))
+            .List(items) => out.push("[${std.text.join(items, ", ")}]")
+        }
+    }
+}
+
+/// Java's `Double.toString`.
+priv fn show_double(x: f64) -> str {
+    if x != x { return "NaN" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let size = if x < 0.0 { 0.0 - x } else { x }
+    if size == std.f64.INFINITY { return "${sign}Infinity" }
+    let plain = "$x"
+    if size == 0.0 || (size >= 0.001 && size < 10000000.0) { return plain }
+    // One digit, a point, the other digits, and the power of ten.
+    let digits: str = ""
+    let power: i64 = 0
+    let seen_point = false
+    let text = "$size"
+    let mantissa = text.split("e")
+    if mantissa.len() == 2 { power = std.num.parse_i64(mantissa[1]) ?? 0 }
+    let whole: i64 = 0
+    for b in std.bytes.of_str(mantissa[0]) {
+        if b == '.' { seen_point = true; continue }
+        if digits.is_empty() && b == '0' {
+            if seen_point { whole -= 1 }
+            continue
+        }
+        if !seen_point { whole += 1 }
+        std.text.push_u64(mut digits, (b - '0').to_u64())
+    }
+    while digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let rest = if digits.len() == 1 { "0" } else { digits[1..digits.len()].clone() }
+    "$sign${digits[0..1]}.${rest}E${power + whole - 1}"
+}
+
+priv fn failure(message: str) -> kafka.Error { kafka.Error { kind: .Config, message: message.clone() } }
+
+priv fn invalid(name: str, value: str, why: str) -> kafka.Error { failure("Invalid value $value for configuration $name: $why") }
+
+/// Java's `String.trim`, which also drops control characters.
+priv fn trimmed(s: str) -> str { std.text.trim_bytes(s, { b => b <= ' ' }) }
+
+/// Reads `text` as Java reads a string that is given for this config, without checking its rule.
+pub fn Definition.parse(d: Definition, text: str) -> Value fails { kafka.Error } {
+    let bare = trimmed(text)
+    match d.kind {
+        .Boolean => {
+            if std.text.eq_ignore_ascii_case(bare, "true") { return .Bool(true) }
+            if std.text.eq_ignore_ascii_case(bare, "false") { return .Bool(false) }
+            fail invalid(d.name, text, "Expected value to be either true or false")
+        }
+        .Text => .Text(bare)
+        .Password => .Secret(std.Redacted.new(move bare))
+        .Short => .Whole(parse_whole(bare, 32_767) ?? fail invalid(d.name, text, "Not a number of type SHORT"))
+        .Int => .Whole(parse_whole(bare, 2_147_483_647) ?? fail invalid(d.name, text, "Not a number of type INT"))
+        .Long => .Whole(parse_whole(bare, std.i64.MAX) ?? fail invalid(d.name, text, "Not a number of type LONG"))
+        .Double => .Double(parse_double(bare) ?? fail invalid(d.name, text, "Not a number of type DOUBLE"))
+        .List => {
+            let items: Vec<str> = []
+            if !bare.is_empty() { for item in bare.split(",") { items.push(item.trim()) } }
+            .List(items)
+        }
+        .Class => {
+            if !is_own_class(d.name, bare) {
+                fail invalid(d.name, text, "Class $text could not be found. ${instead_of_class(d.name)}")
+            }
+            .Text(bare)
+        }
+    }
+}
+
+priv fn parse_whole(s: str, max: i64) -> Option<i64> {
+    let n: Option<i64> = try { std.num.parse_i64(s)? }
+    match n { .Some(n) if n <= max && n >= -max - 1 => .Some(n), _ => .None }
+}
+
+/// Java's `Double.parseDouble`, without its hexadecimal form.
+priv fn parse_double(s: str) -> Option<f64> {
+    let size = if s.starts_with("-") || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if size == "NaN" { return .Some(0.0 / 0.0) }
+    if size == "Infinity" { return .Some(if s.starts_with("-") { 0.0 - std.f64.INFINITY } else { std.f64.INFINITY }) }
+    if size.is_empty() || !(std.text.is_ascii_digit(size.byte(0)) || size.byte(0) == '.') { return .None }
+    let last = s.byte(s.len() - 1)
+    let number = if last == 'f' || last == 'F' || last == 'd' || last == 'D' { s[0..s.len() - 1].clone() } else { s.clone() }
+    try { std.num.parse_f64(number)? }
+}
+
+/// The values that are allowed, as Java's documentation shows them.
+pub fn Definition.allowed(d: Definition) -> str {
+    match d.rule {
+        .Any => "-"
+        .AtLeast(min) => "[${d.show_bound(min)},...]"
+        .Between(min, max) => "[${d.show_bound(min)},...,${d.show_bound(max)}]"
+        .OneOf(words) => "[$words]"
+        .OneOfAnyCase(words) => "(case insensitive) [$words]"
+        .NonEmpty => "non-empty string"
+        .Items | .NonEmptyItems => ""
+        .OffsetReset => "[latest, earliest, none, by_duration:PnDTnHnMn.nS]"
+        .ShareAcknowledgementMode => "[implicit, explicit]"
+        .ShareAcquireMode => "[batch_optimized, record_limit]"
+        .GzipLevel => "[1,...,9] or -1"
+    }
+}
+
+/// What takes the place of a Java class that Blood cannot load.
+priv fn instead_of_class(name: str) -> str {
+    let how = match name {
+        "key.serializer" | "value.serializer" => "the serializer follows from the type of the key or value: implement `kafka.Serializer` for it"
+        "key.deserializer" | "value.deserializer" => "the deserializer follows from the type of the key or value: implement `kafka.Deserializer` for it"
+        "partitioner.class" => "choose the partition in a layer around `kafka.Producer` instead"
+        "partition.assignment.strategy" => "provide a layer of `kafka.assign.Assignors` instead"
+        "interceptor.classes" => "put a layer around `kafka.Producer` or `kafka.Consumer` instead"
+        "metric.reporters" => "read `metrics()` of the client instead"
+        "sasl.login.class" | "sasl.login.callback.handler.class" | "sasl.client.callback.handler.class" => "the client logs in by itself, with what `sasl.jaas.config` says"
+        "sasl.oauthbearer.jwt.retriever.class" => "put the token into a file and name `org.apache.kafka.common.security.oauthbearer.FileJwtRetriever`"
+        "sasl.oauthbearer.jwt.validator.class" => "the client can only use the checks that Kafka brings"
+        "ssl.engine.factory.class" => "the TLS of Blood is the only one"
+        _ => "read the values before the client is made"
+    }
+    "Blood cannot load Java classes: $how."
+}
+
+priv fn Definition.show_bound(d: Definition, x: f64) -> str { if d.kind == .Double { show_double(x) } else { "${x.to_i64()}" } }
+
+priv fn Definition.check(d: Definition, value: Value) fails { kafka.Error } {
+    let number = match value { .Whole(n) => n.to_f64(), .Double(x) => x, _ => 0.0 }
+    let text = match value { .Text(text) => text.clone(), _ => "" }
+    match d.rule {
+        .Any => {}
+        .AtLeast(min) => if number < min { fail invalid(d.name, "$value", "Value must be at least ${d.show_bound(min)}") }
+        .Between(min, max) => {
+            if number < min { fail invalid(d.name, "$value", "Value must be at least ${d.show_bound(min)}") }
+            if number > max { fail invalid(d.name, "$value", "Value must be no more than ${d.show_bound(max)}") }
+        }
+        .OneOf(words) => if !words.split(", ").contains(text) { fail invalid(d.name, "$value", "String must be one of: $words") }
+        .OneOfAnyCase(words) => if !words.split(", ").contains(std.text.ascii_upper_str(text)) {
+            fail invalid(d.name, "$value", "String must be one of (case insensitive): $words")
+        }
+        .NonEmpty => if value is .Text(_) && text.is_empty() { fail invalid(d.name, "", "String must be non-empty") }
+        .Items | .NonEmptyItems => {
+            let .List(items) = value else { return }
+            if items.is_empty() && d.rule is .NonEmptyItems { fail failure("Configuration '${d.name}' must not be empty. Valid values include: any non-empty value") }
+            if items.contains("") { fail failure("Configuration '${d.name}' values must not be empty.") }
+        }
+        .OffsetReset => if OffsetReset.parse(text).is_none() {
+            fail invalid(d.name, text, "Invalid value `$text` for configuration ${d.name}. The value must be either 'earliest', 'latest', 'none' or of the format 'by_duration:<PnDTnHnMn.nS.>'.")
+        }
+        .ShareAcknowledgementMode => if text != "implicit" && text != "explicit" {
+            fail invalid(d.name, text, "Invalid value `$text` for configuration ${d.name}. The value must either be 'implicit' or 'explicit'.")
+        }
+        .ShareAcquireMode => if !(std.text.eq_ignore_ascii_case(text, "batch_optimized") || std.text.eq_ignore_ascii_case(text, "record_limit")) {
+            fail invalid(d.name, text, "Invalid value `$text` for configuration ${d.name}. The value must either be 'batch_optimized' or 'record_limit'.")
+        }
+        .GzipLevel => if number != -1.0 && (number < 1.0 || number > 9.0) { fail invalid(d.name, "$value", "Value must be between 1 and 9 or equal to -1") }
+    }
+}
+
+/// Where a consumer without a position starts.
+@derive(Copy, Eq, Show)
+pub enum OffsetReset {
+    Latest
+    Earliest
+    /// It does not start: the poll fails.
+    None
+    /// At the first record that is not older than this.
+    ByDuration { seconds: i64, nanos: i64 }
+}
+
+pub fn OffsetReset.parse(text: str) -> Option<OffsetReset> {
+    match text {
+        "latest" => .Some(OffsetReset.Latest)
+        "earliest" => .Some(OffsetReset.Earliest)
+        "none" => .Some(OffsetReset.None)
+        _ => {
+            if !text.starts_with("by_duration:") { return .None }
+            let length: Option<(i64, i64)> = try { parse_duration(text["by_duration:".len()..text.len()])? }
+            match length { .Some((seconds, nanos)) if seconds >= 0 => .Some(.ByDuration { seconds, nanos }), _ => .None }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NoDuration {}
+
+/// Java's `Duration.parse`: seconds, and the nanoseconds to add to them.
+priv fn parse_duration(text: str) -> (i64, i64) fails { NoDuration, std.Overflow } {
+    let signed = std.text.ascii_upper_str(text)
+    let back = signed.starts_with("-")
+    let s = if back || signed.starts_with("+") { signed[1..signed.len()].clone() } else { signed.clone() }
+    if !s.starts_with("P") { fail NoDuration {} }
+    // Days, and after a T the rest. One of the two may be missing, but not what follows a T.
+    let body = s[1..s.len()].clone()
+    let parts = body.split("T")
+    if parts.len() > 2 || parts[parts.len() - 1].is_empty() { fail NoDuration {} }
+    let seconds: i64 = 0
+    let nanos: i64 = 0
+    add_units(parts[0], "D", mut seconds, mut nanos)?
+    if parts.len() == 2 { add_units(parts[1], "HMS", mut seconds, mut nanos)? }
+    if back {
+        seconds = seconds.checked_neg()?
+        nanos = 0 - nanos
+    }
+    if nanos < 0 { (seconds.checked_sub(1)?, nanos + 1_000_000_000) } else { (seconds, nanos) }
+}
+
+/// Adds numbers that are each followed by one of `units`, in that order and each at most once.
+priv fn add_units(part: str, units: str, mut seconds: i64, mut nanos: i64) fails { NoDuration, std.Overflow } {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < part.len() {
+        let start = at
+        if part.byte(at) == '-' || part.byte(at) == '+' { at += 1 }
+        at = after_digits(part, at)
+        let count = std.num.parse_i64(part[start..at]) catch { std.Malformed { .. } => fail NoDuration {}, std.Overflow {} => fail std.Overflow {} }
+        if at < part.len() && (part.byte(at) == '.' || part.byte(at) == ',') {
+            let end = after_digits(part, at + 1)
+            if end - at > 10 || end >= part.len() || part.byte(end) != 'S' { fail NoDuration {} }
+            let fraction = part[at + 1..end].clone()
+            while fraction.len() < 9 { fraction.push("0") }
+            nanos = std.num.parse_i64(fraction) ?? 0
+            if part.byte(start) == '-' { nanos = 0 - nanos }
+            at = end
+        }
+        if at >= part.len() { fail NoDuration {} }
+        while used < units.len() && units.byte(used) != part.byte(at) { used += 1 }
+        if used == units.len() { fail NoDuration {} }
+        let size: i64 = match units.byte(used) { 'D' => 86_400, 'H' => 3_600, 'M' => 60, _ => 1 }
+        seconds = seconds.checked_add(count.checked_mul(size)?)?
+        used += 1
+        at += 1
+    }
+}
+
+priv fn after_digits(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    at
+}
+
+/// One of the brokers to start with.
+@derive(Eq, Show)
+pub struct Address {
+    /// As it was given.
+    pub url: str
+    pub host: str
+    pub port: u16
+}
+
+/// Reads `host:port`, `[ip6]:port` or `anything://host:port`.
+pub fn Address.parse(url: str) -> Address fails { kafka.Error } {
+    let .Some((host, digits)) = split_address(url) else { fail failure("Invalid url in bootstrap.servers: $url") }
+    let .Some(port) = parse_whole(digits, 65_535) else { fail failure("Invalid port in bootstrap.servers: $url") }
+    Address { url: url.clone(), host, port: port.to_u16() }
+}
+
+priv fn split_address(url: str) -> Option<(str, str)> {
+    let colon: Option<u64> = .None
+    for i in 0..url.len() { if url.byte(i) == ':' { colon = .Some(i) } }
+    let .Some(end) = colon else { return .None }
+    let port = url[end + 1..url.len()]
+    if port.is_empty() { return .None }
+    for i in 0..port.len() { if !std.text.is_ascii_digit(port.byte(i)) { return .None } }
+    let from: u64 = 0
+    let scheme: Option<u64> = try { url.find("://")? }
+    if scheme is .Some(at) && at < end {
+        for i in 0..at { if url.byte(i) == ':' || !is_host_byte(url.byte(i)) { return .None } }
+        from = at + 3
+    }
+    if from < end && url.byte(from) == '[' { from += 1 }
+    let to = if from < end && url.byte(end - 1) == ']' { end - 1 } else { end }
+    for i in from..to { if !is_host_byte(url.byte(i)) { return .None } }
+    .Some((url[from..to].clone(), port.clone()))
+}
+
+priv fn is_host_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '%' || b == '.' || b == '_' || b == ':' }
+
+/// The checked configs of one client. A getter must be used for a config that the client has, and that has its type.
+pub struct Settings {
+    pub client: Client
+    priv values: Map<str, Value>
+    priv given: Map<str, str>
+    priv addresses: Vec<Address>
+    /// What Java logs as a warning when it makes the client.
+    pub warnings: Vec<str>
+    /// Given configs that change nothing in Blood, each with the reason. For the log, too.
+    pub without_effect: Vec<str>
+    /// Given names that no config has, in the order given. Java logs them as unused.
+    pub unknown: Vec<str>
+    /// Whether the client got its id from the number it was made with.
+    pub numbered: bool
+}
+
+pub fn Settings.producer(given: [(str, str)]) -> Settings fails { kafka.Error } { Settings.of(.Producer, given, 1)? }
+pub fn Settings.consumer(given: [(str, str)]) -> Settings fails { kafka.Error } { Settings.of(.Consumer, given, 1)? }
+pub fn Settings.share_consumer(given: [(str, str)]) -> Settings fails { kafka.Error } { Settings.of(.ShareConsumer, given, 1)? }
+pub fn Settings.admin(given: [(str, str)]) -> Settings fails { kafka.Error } { Settings.of(.Admin, given, 1)? }
+
+/// Reads and checks the configs of a client. Java counts the clients of each sort that it has to name itself, and
+/// calls them `producer-1`, `producer-2` and so on: `number` is that count. When a name is given twice, the last wins.
+pub fn Settings.of(client: Client, given: [(str, str)], number: u64) -> Settings fails { kafka.Error } {
+    let s = Settings { client, values: Map.new(), given: Map.new(), addresses: [], warnings: [], without_effect: [], unknown: [], numbered: false }
+    for (name, value) in given { let _ = s.given.insert(name.clone(), value.clone()) }
+    if client == .ShareConsumer { refuse_any(s.given_among(SHARE_REFUSES), "using a share group.")? }
+    s.refuse_providers()?
+    let known = definitions(client)
+    for d in known { s.read(d)? }
+    for name in s.given.keys_view() { if !s.values.contains(name) && !is_property(name) { s.unknown.push(name.clone()) } }
+    s.settle_connections()?
+    match client {
+        .Producer => s.settle_producer(number)?
+        .Consumer | .ShareConsumer => s.settle_consumer(number)?
+        .Admin => s.settle_admin(number)?
+    }
+    s.check_security()?
+    s.note_without_effect()
+    s
+}
+
+/// All configs of a client, in the order in which they are checked.
+pub fn definitions(client: Client) -> Vec<Definition> {
+    match client { .Producer => PRODUCER.to_vec(), .Consumer | .ShareConsumer => CONSUMER.to_vec(), .Admin => ADMIN.to_vec() }
+}
+
+// Reading one.
+
+priv fn Settings.read(mut s: Settings, d: Definition) fails { kafka.Error } {
+    let given = s.given.lookup(d.name)
+    let .Some(text) = (if given.is_some() { given } else { d.default.clone() }) else {
+        // Java needs the classes of the serializers, which follow from the types here.
+        if d.required && d.kind != .Class { fail failure("Missing required configuration \"${d.name}\" which has no default value.") }
+        let _ = s.values.insert(d.name.clone(), .Unset)
+        return
+    }
+    let value = d.parse(text)?
+    if value is .List(items) {
+        let once: Vec<str> = []
+        for item in items { if !once.contains(item) { once.push(item.clone()) } }
+        if once.len() < items.len() {
+            s.warnings.push("Configuration key \"${d.name}\" contains duplicate values. Duplicates will be removed. The original value is: $value, the updated value is: ${Value.List(once.clone())}")
+            value = .List(once)
+        }
+    }
+    d.check(value)?
+    let _ = s.values.insert(d.name.clone(), value)
+}
+
+/// The providers have to have done their work before, in `resolve`: a client does not read files or the environment for its configs.
+priv fn Settings.refuse_providers(s: Settings) fails { kafka.Error } {
+    for alias in (s.given.lookup("config.providers") ?? "").split(",") {
+        let name = "config.providers.$alias.class"
+        if s.given.lookup(name) is .Some(class) {
+            if kind_of(class).is_none() { fail no_provider(name, class) }
+            fail invalid(name, class, "Give the configs to `kafka.config.resolve` first, which fills the values in.")
+        }
+    }
+}
+
+// Java's checks of several configs together, in its order.
+
+const SHARE_REFUSES: [str; 10] = [
+    "auto.offset.reset", "enable.auto.commit", "group.instance.id", "isolation.level", "partition.assignment.strategy",
+    "interceptor.classes", "session.timeout.ms", "heartbeat.interval.ms", "group.protocol", "group.remote.assignor",
+]
+const CLASSIC_REFUSES: [str; 3] = ["group.remote.assignor", "share.acknowledgement.mode", "share.acquire.mode"]
+const CONSUMER_REFUSES: [str; 5] = [
+    "partition.assignment.strategy", "heartbeat.interval.ms", "session.timeout.ms", "share.acknowledgement.mode", "share.acquire.mode",
+]
+
+priv fn Settings.given_among(s: Settings, names: [str]) -> Vec<str> { [name.clone() for name in names if s.was_given(name)] }
+
+priv fn Settings.given_more_than_blank(s: Settings, name: str) -> bool { !trimmed(s.given.lookup(name) ?? "").is_empty() }
+
+priv fn refuse_any(names: Vec<str>, when: str) fails { kafka.Error } {
+    if names.len() > 0 { fail failure("${std.text.join(names, ", ")} cannot be set when $when") }
+}
+
+priv fn Settings.set(mut s: Settings, name: str, move value: Value) { let _ = s.values.insert(name.clone(), value) }
+
+priv fn Settings.warn_if_above(mut s: Settings, low: str, high: str, what: str) {
+    let (a, b) = (s.long(low), s.long(high))
+    if a > b {
+        s.warnings.push("Configuration '$low' with value '$a' is greater than configuration '$high' with value '$b'. A static $what with value '$b' will be applied.")
+    }
+}
+
+priv fn Settings.settle_connections(mut s: Settings) fails { kafka.Error } {
+    if s.uses_sasl() && s.text("sasl.mechanism").is_empty() {
+        fail invalid("sasl.mechanism", "null", "When the security.protocol configuration enables SASL, mechanism must be non-null and non-empty string.")
+    }
+    s.warn_if_above("retry.backoff.ms", "retry.backoff.max.ms", "backoff")
+    s.warn_if_above("socket.connection.setup.timeout.ms", "socket.connection.setup.timeout.max.ms", "connection setup timeout")
+    if s.was_given("reconnect.backoff.ms") && !s.was_given("reconnect.backoff.max.ms") {
+        s.warnings.push("Disabling exponential reconnect backoff because reconnect.backoff.ms is set, but reconnect.backoff.max.ms is not.")
+        s.set("reconnect.backoff.max.ms", .Whole(s.long("reconnect.backoff.ms")))
+    }
+}
+
+priv fn Settings.settle_producer(mut s: Settings, number: u64) fails { kafka.Error } {
+    s.settle_idempotence()?
+    if !s.was_given("client.id") {
+        let of_transactions = s.opt_text("transactional.id")
+        s.numbered = of_transactions.is_none()
+        s.set("client.id", .Text("producer-${of_transactions ?? "$number"}"))
+    }
+    s.check_class_list("metric.reporters")?
+    s.check_class_list("interceptor.classes")?
+    s.settle_delivery_timeout()?
+    s.read_addresses("bootstrap.servers")?
+    if s.bool("partitioner.rack.aware") && s.text("client.rack").is_empty() { fail failure("client.rack must be provided if partitioner.rack.aware is enabled") }
+    s.check_buffer_strategy()?
+}
+
+priv fn Settings.settle_idempotence(mut s: Settings) fails { kafka.Error } {
+    if s.text("acks") == "all" { s.set("acks", .Text("-1")) }
+    let asked = s.was_given("enable.idempotence")
+    if s.bool("enable.idempotence") {
+        let possible = true
+        if s.int("retries") == 0 {
+            if asked { fail failure("Must set retries to non-zero when using the idempotent producer.") }
+            possible = false
+        }
+        if s.text("acks") != "-1" {
+            if asked { fail failure("Must set acks to all in order to use the idempotent producer. Otherwise we cannot guarantee idempotence.") }
+            possible = false
+        }
+        let in_flight = s.int("max.in.flight.requests.per.connection")
+        if in_flight > 5 {
+            fail failure("To use the idempotent producer, max.in.flight.requests.per.connection must be set to at most 5. Current value is $in_flight.")
+        }
+        if !possible { s.set("enable.idempotence", .Bool(false)) }
+    }
+    if !s.bool("enable.idempotence") && s.was_given("transactional.id") { fail failure("Cannot set a transactional.id without also enabling idempotence.") }
+    if s.bool("transaction.two.phase.commit.enable") && s.was_given("transaction.timeout.ms") {
+        fail failure("Cannot set transaction.timeout.ms when transaction.two.phase.commit.enable is set to true. Transactions will not expire with two-phase commit enabled.")
+    }
+}
+
+priv fn Settings.settle_delivery_timeout(mut s: Settings) fails { kafka.Error } {
+    let most = std.i32.MAX.to_i64()
+    let least = std.num.min<i64>(std.num.min<i64>(s.long("linger.ms"), most) + s.long("request.timeout.ms"), most)
+    if s.long("delivery.timeout.ms") >= least { return }
+    if s.was_given("delivery.timeout.ms") { fail failure("delivery.timeout.ms should be equal to or larger than linger.ms + request.timeout.ms") }
+    s.warnings.push("delivery.timeout.ms should be equal to or larger than linger.ms + request.timeout.ms. Setting it to $least.")
+    s.set("delivery.timeout.ms", .Whole(least))
+}
+
+/// The size of the pieces in which the `incremental` strategy takes memory.
+pub const BUFFER_CHUNK: i32 = 16_384
+
+priv fn Settings.check_buffer_strategy(mut s: Settings) fails { kafka.Error } {
+    if s.upper("buffer.memory.allocation.strategy") != "INCREMENTAL" { return }
+    let batch = std.num.max<i32>(1, s.int("batch.size"))
+    if batch < BUFFER_CHUNK {
+        s.warnings.push("Ignoring buffer.memory.allocation.strategy=incremental and falling back to full: batch.size is $batch bytes, below the $BUFFER_CHUNK byte chunk size, so a batch cannot fill a single chunk.")
+    } else if s.text("compression.type") != "none" {
+        fail failure("The incremental buffer.memory.allocation.strategy does not support compression yet. compression.type must be set to none.")
+    }
+}
+
+priv fn Settings.settle_consumer(mut s: Settings, number: u64) fails { kafka.Error } {
+    let group = s.opt_text("group.id")
+    let instance = s.opt_text("group.instance.id")
+    if s.text("client.id").is_empty() {
+        if instance is .Some(id) { check_instance_id(id)? }
+        s.numbered = instance.is_none()
+        s.set("client.id", .Text("consumer-${group ?? "null"}-${instance ?? "$number"}"))
+    }
+    if group.is_none() {
+        if s.was_given("enable.auto.commit") && s.bool("enable.auto.commit") {
+            fail kafka.Error { kind: .InvalidConfiguration, message: "enable.auto.commit cannot be set to true when default group id (null) is used." }
+        }
+        s.set("enable.auto.commit", .Bool(false))
+    }
+    let classic = s.upper("group.protocol") == "CLASSIC"
+    if s.client == .Consumer {
+        let refused = [name.clone() for name in s.given_among(if classic { CLASSIC_REFUSES[..] } else { CONSUMER_REFUSES[..] }) if s.given_more_than_blank(name)]
+        refuse_any(refused, "group.protocol=${s.upper("group.protocol")}")?
+    }
+    let (idle, poll) = (s.long("connections.max.idle.ms"), s.long("max.poll.interval.ms"))
+    if classic && idle >= 0 && idle < poll {
+        s.warnings.push("Configuration 'connections.max.idle.ms' with value '$idle' is lower than configuration 'max.poll.interval.ms' with value '$poll'. This may cause the connection to the group coordinator to be closed during an ongoing rebalance, which can prolong or disrupt group rejoin.")
+    }
+    s.check_class_list("metric.reporters")?
+    s.check_class_list("interceptor.classes")?
+    s.check_group(group, instance, classic)?
+}
+
+/// What the constructors of the three consumers of Java check, each in its own order.
+priv fn Settings.check_group(mut s: Settings, group: Option<str>, instance: Option<str>, classic: bool) fails { kafka.Error } {
+    if s.client == .ShareConsumer {
+        if (group.clone() ?? "").is_empty() { fail kafka.Error { kind: .InvalidGroupId, message: "You must provide a valid group.id in the consumer configuration." } }
+        return s.read_addresses("bootstrap.servers")?
+    }
+    if instance is .Some(id) { check_instance_id(id)? }
+    if !classic { s.read_addresses("bootstrap.servers")? }
+    if group is .Some(id) && id.is_empty() {
+        fail kafka.Error { kind: .InvalidGroupId, message: "The configured group.id should not be an empty string or whitespace." }
+    }
+    if !classic { return }
+    s.read_addresses("bootstrap.servers")?
+    s.check_class_list("partition.assignment.strategy")?
+    if group.is_some() && s.int("heartbeat.interval.ms") >= s.int("session.timeout.ms") {
+        fail kafka.Error { kind: .IllegalArgument, message: "Heartbeat must be set lower than the session timeout" }
+    }
+}
+
+/// An id has the same limits as the name of a topic.
+priv fn check_instance_id(id: str) fails { kafka.Error } {
+    // Java counts UTF-16 units: two for what takes four bytes here.
+    let length: u64 = 0
+    let plain = true
+    for b in std.bytes.of_str(id) {
+        if b & 0xc0 != 0x80 { length += if b >= 0xf0 { 2 } else { 1 } }
+        plain = plain && (std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-')
+    }
+    let why = if id == "." || id == ".." {
+        "'$id' is not allowed"
+    } else if length > 249 {
+        "the length of '$id' is longer than the max allowed length 249"
+    } else if !plain {
+        "'$id' contains one or more characters other than ASCII alphanumerics, '.', '_' and '-'"
+    } else {
+        return
+    }
+    fail kafka.Error { kind: .InvalidConfiguration, message: "Group instance id is invalid: $why" }
+}
+
+priv fn Settings.settle_admin(mut s: Settings, number: u64) fails { kafka.Error } {
+    if s.text("client.id").is_empty() {
+        s.numbered = true
+        s.set("client.id", .Text("adminclient-$number"))
+    }
+    let brokers = s.list("bootstrap.servers").len() > 0
+    let controllers = s.list("bootstrap.controllers").len() > 0
+    if brokers && controllers { fail failure("You cannot set both bootstrap.servers and bootstrap.controllers") }
+    if !brokers && !controllers { fail failure("You must set either bootstrap.servers or bootstrap.controllers") }
+    s.read_addresses(if controllers { "bootstrap.controllers" } else { "bootstrap.servers" })?
+    s.check_class_list("metric.reporters")?
+    let (whole, one) = (s.long("default.api.timeout.ms"), s.long("request.timeout.ms"))
+    if whole >= one { return }
+    if s.was_given("default.api.timeout.ms") { fail failure("The specified value of default.api.timeout.ms must be no smaller than the value of request.timeout.ms.") }
+    s.warnings.push("Overriding the default value for default.api.timeout.ms ($whole) with the explicitly configured request timeout $one")
+    s.set("default.api.timeout.ms", .Whole(one))
+}
+
+priv fn Settings.read_addresses(mut s: Settings, name: str) fails { kafka.Error } {
+    for url in s.list(name) { s.addresses.push(Address.parse(url)?) }
+}
+
+priv fn Settings.check_class_list(s: Settings, name: str) fails { kafka.Error } {
+    for class in s.list(name) {
+        if !is_own_class(name, class) { fail invalid(name, class, "Class $class cannot be found. ${instead_of_class(name)}") }
+    }
+}
+
+// What Blood cannot do. It is refused only where Java would use it.
+
+priv fn cannot(name: str, why: str) -> kafka.Error { failure("Configuration '$name' cannot be honoured: $why.") }
+
+priv fn Settings.check_security(s: Settings) fails { kafka.Error } {
+    if s.uses_sasl() && s.text("sasl.mechanism") == "GSSAPI" { fail cannot("sasl.mechanism", "Blood has no Kerberos, so GSSAPI, which is the default, is not available") }
+    if !s.uses_tls() { return }
+    for name in ["ssl.keystore.location", "ssl.keystore.key", "ssl.keystore.certificate.chain", "ssl.keystore.password", "ssl.key.password"] {
+        if s.given_more_than_blank(name) { fail cannot(name, "the TLS of Blood cannot present a client certificate") }
+    }
+    let check = s.text("ssl.endpoint.identification.algorithm")
+    if check.is_empty() { fail cannot("ssl.endpoint.identification.algorithm", "the TLS of Blood always checks that the certificate names the host") }
+    if !std.text.eq_ignore_ascii_case(check, "https") { fail cannot("ssl.endpoint.identification.algorithm", "the TLS of Blood checks the name of the host only in the way of https") }
+    let version = s.upper("ssl.protocol")
+    if version != "TLS" && version != "TLSV1.3" { fail cannot("ssl.protocol", "the TLS of Blood is only TLSv1.3") }
+    let versions = s.list("ssl.enabled.protocols")
+    if versions.len() > 0 && !versions.contains("TLSv1.3") { fail cannot("ssl.enabled.protocols", "the TLS of Blood is only TLSv1.3") }
+    let ciphers = s.list("ssl.cipher.suites")
+    for suite in ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"] {
+        if ciphers.len() > 0 && !ciphers.contains(suite) { fail cannot("ssl.cipher.suites", "the TLS of Blood always offers $suite") }
+    }
+    if s.upper("ssl.trustmanager.algorithm") != "PKIX" { fail cannot("ssl.trustmanager.algorithm", "the TLS of Blood checks certificates only in the way of PKIX") }
+}
+
+priv fn Settings.note_without_effect(mut s: Settings) {
+    for name in ["send.buffer.bytes", "receive.buffer.bytes"] {
+        // -1 leaves the size to the system, which is what happens.
+        if s.was_given(name) && s.int(name) != -1 { s.without_effect.push("$name has no effect: Blood cannot set the size of a socket's buffer") }
+    }
+    if s.client == .Producer {
+        let codec = s.text("compression.type")
+        let name = "compression.$codec.level"
+        if (codec == "lz4" || codec == "zstd") && s.was_given(name) { s.without_effect.push("$name has no effect: the $codec of Blood has one strength") }
+    }
+    if s.was_given("metric.reporters") && s.list("metric.reporters").len() > 0 { s.without_effect.push("metric.reporters has no effect: JMX exists only in Java") }
+    for name in ["security.providers", "ssl.provider", "ssl.secure.random.implementation", "ssl.keymanager.algorithm"] {
+        if s.was_given(name) { s.without_effect.push("$name has no effect: it names a part of Java's own security library") }
+    }
+}
+
+/// Writes to the log what Java writes about the configs when it makes a client, and which ones do nothing here.
+/// The error of a client that cannot be made. `what` says which, as Java does.
+pub fn not_made(what: str, e: kafka.Error) -> kafka.Error { kafka.Error { kind: .Kafka, message: what.clone(), cause: "$e" } }
+
+/// The checked configs of a client. What is odd about them goes to the log.
+pub fn read(client: Client, given: [(str, str)], what: str) -> Settings needs { std.Log } fails { kafka.Error } {
+    let made = try { Settings.of(client, given, 1)? } catch { e => fail if is_found_late(e) { not_made(what, e) } else { e } }
+    made.report()
+    made
+}
+
+/// Java looks at these when all configs have been read, and then its constructor fails instead of the config.
+pub fn is_found_late(e: kafka.Error) -> bool {
+    e.kind == .InvalidGroupId || e.message.starts_with("Invalid url in bootstrap.servers") || e.kind == .IllegalArgument || e.message.starts_with("Invalid port in bootstrap.servers")
+}
+
+pub fn Settings.report(s: Settings) needs { std.Log } {
+    let who: [std.log.Field; 1] = [.Str("client.id", s.text("client.id"))]
+    for text in s.warnings { std.Log.log(.Warn, "kafka", text, who) }
+    for text in s.without_effect { std.Log.log(.Warn, "kafka", text, who) }
+    if s.unknown.len() > 0 { std.Log.log(.Info, "kafka", "These configurations '[${std.text.join(s.unknown, ", ")}]' were supplied but are not used yet.", who) }
+}
+
+// Reading the values.
+
+pub fn Settings.was_given(s: Settings, name: str) -> bool { s.given.contains(name) }
+
+/// What the security part reads. A program has no system properties as Java has: the ones that the client looks at, such as
+/// `org.apache.kafka.sasl.oauthbearer.allowed.urls`, are given next to the configs under the same names.
+pub fn Settings.for_security(s: Settings) -> kafka.security.Settings {
+    let out = kafka.security.Settings { values: Map.new(), properties: Map.new() }
+    for (name, value) in s.given.entries() {
+        if is_property(name) { let _ = out.properties.insert(name.clone(), value.clone()) } else { let _ = out.values.insert(name.clone(), value.clone()) }
+    }
+    out
+}
+
+priv fn is_property(name: str) -> bool { name.starts_with("org.apache.kafka.") || name.starts_with("java.") }
+
+/// What was given for this config, or for a name that no config has.
+pub fn Settings.given_text(s: Settings, name: str) -> Option<str> { s.given.lookup(name) }
+
+pub fn Settings.value(s: Settings, name: str) -> Value {
+    let known = s.values.contains(name)
+    assert known
+    s.values.lookup(name) ?? Value.Unset
+}
+
+/// The value, which must have this type: asking for another is a mistake in the program.
+priv fn Settings.typed(s: Settings, name: str, kind: Type) -> Value {
+    let value = s.value(name)
+    let held: Option<Type> = match value {
+        .Unset => .None
+        .Bool(_) => .Some(.Boolean)
+        .Text(_) => .Some(.Text)
+        .Secret(_) => .Some(.Password)
+        .Whole(_) => .Some(.Long)
+        .Double(_) => .Some(.Double)
+        .List(_) => .Some(.List)
+    }
+    assert "$name: $held" == "$name: ${Option<Type>.Some(kind)}"
+    value
+}
+
+pub fn Settings.bool(s: Settings, name: str) -> bool { if s.typed(name, .Boolean) is .Bool(b) { b } else { false } }
+pub fn Settings.long(s: Settings, name: str) -> i64 { if s.typed(name, .Long) is .Whole(n) { n } else { 0 } }
+/// A config of the type int or short.
+pub fn Settings.int(s: Settings, name: str) -> i32 { s.long(name).to_i32() }
+pub fn Settings.double(s: Settings, name: str) -> f64 { if s.typed(name, .Double) is .Double(x) { x } else { 0.0 } }
+pub fn Settings.list(s: Settings, name: str) -> Vec<str> { if s.typed(name, .List) is .List(items) { items.clone() } else { [] } }
+
+/// A text, or the name of a class.
+pub fn Settings.text(s: Settings, name: str) -> str { if s.typed(name, .Text) is .Text(text) { text.clone() } else { "" } }
+pub fn Settings.opt_text(s: Settings, name: str) -> Option<str> { if s.value(name) is .Text(text) { .Some(text.clone()) } else { .None } }
+pub fn Settings.opt_int(s: Settings, name: str) -> Option<i32> { if s.value(name) is .Whole(n) { .Some(n.to_i32()) } else { .None } }
+pub fn Settings.password(s: Settings, name: str) -> Option<std.Redacted<str>> { if s.value(name) is .Secret(secret) { .Some(secret.clone()) } else { .None } }
+
+/// A text in upper case, for the configs that Java reads without regard to case.
+pub fn Settings.upper(s: Settings, name: str) -> str { std.text.ascii_upper_str(s.text(name)) }
+
+/// The brokers to start with, or the controllers when an admin client was given those.
+pub fn Settings.bootstrap(s: Settings) -> Vec<Address> { s.addresses.clone() }
+
+pub fn Settings.uses_tls(s: Settings) -> bool { match s.upper("security.protocol") { "SSL" | "SASL_SSL" => true, _ => false } }
+pub fn Settings.uses_sasl(s: Settings) -> bool { match s.upper("security.protocol") { "SASL_PLAINTEXT" | "SASL_SSL" => true, _ => false } }
+
+/// Where a consumer without a position starts.
+pub fn Settings.offset_reset(s: Settings) -> OffsetReset { OffsetReset.parse(s.text("auto.offset.reset")) ?? OffsetReset.None }

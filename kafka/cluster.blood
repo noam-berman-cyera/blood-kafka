@@ -1,0 +1,718 @@
+/// Decides what to do on the connections to the brokers: when to connect, what to send, what a
+/// silence or a break means. It opens no socket and reads no clock, so a test can play any broker.
+namespace kafka.cluster
+
+pub struct Options {
+    pub client_id: str
+    pub reconnect: kafka.Backoff
+    pub setup: kafka.Backoff
+    pub request_timeout_ms: i64
+    pub max_in_flight: u64
+    /// Whether to start again from the configured addresses when no known broker can be reached.
+    pub rebootstrap: bool
+    pub rebootstrap_after_ms: i64
+    pub cluster_check: bool
+    /// How long a connection may be silent before it is closed.
+    pub idle_ms: i64
+    /// Whether the configured addresses are those of controllers. Then the nodes are the controllers.
+    pub controllers: bool = false
+}
+
+/// What the owner of the sockets has to do.
+pub enum Step {
+    Connect { conn: i32, host: str, port: i32 }
+    Write { conn: i32, bytes: Vec<u8> }
+    Close { conn: i32 }
+}
+
+pub enum Outcome {
+    /// The answer, not read yet.
+    Answered { frame: Vec<u8> }
+    /// The request needs no answer and has been sent.
+    Sent
+    Lost { timed_out: bool, refused: Option<kafka.Error> }
+}
+
+/// How a request ended. `tag` is what its sender gave with it.
+pub struct Done<T> {
+    pub tag: T
+    pub conn: i32
+    pub api: kafka.wire.Api
+    pub version: i16
+    pub correlation: i32
+    pub sent_at: i64
+    pub done_at: i64
+    pub outcome: Outcome
+}
+
+/// Something that happened on a connection, for the metrics.
+@derive(Copy)
+pub struct Reading { pub what: kafka.metrics.Network, pub conn: i32, pub value: f64, pub at: i64 }
+
+/// An answer to a request, by the key of its kind.
+@derive(Copy)
+pub struct Took { pub conn: i32, pub api: i16, pub ms: i64, pub at: i64 }
+
+/// A connection with TLS that began or ended.
+pub struct Secured { pub cipher: str, pub has_begun: bool, pub at: i64 }
+
+/// `throttles` has the milliseconds for which brokers held the client back.
+pub struct Readings { pub all: Vec<Reading> = [], pub throttles: Vec<i32> = [], pub ciphers: Vec<Secured> = [], pub answers: Vec<Took> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Connecting, Checking, Ready, Lost, Refused }
+
+priv enum Purpose<T> { Versions, Metadata { asked: Asked }, Own, Caller { tag: T } }
+
+priv struct Flight<T> {
+    purpose: Purpose<T>
+    api: kafka.wire.Api
+    version: i16
+    correlation: i32
+    sent_at: i64
+    timeout_ms: i64
+    wants_answer: bool
+    size: u64
+}
+
+priv struct Peer<T> {
+    conn: i32
+    host: str
+    phase: Phase
+    last_attempt: i64
+    last_used: i64
+    reconnect_ms: i64
+    failures: i64
+    setup_ms: i64
+    failed_setups: i64
+    throttled_until: i64
+    /// Whether the last request has left completely.
+    is_flushed: bool
+    versions: Option<kafka.net.Versions>
+    flights: Vec<Flight<T>>
+    refused: Option<kafka.Error>
+}
+
+pub enum Topics { All, Names { names: Vec<str>, auto_create: bool }, Ids { ids: Vec<kafka.wire.Uuid> } }
+
+pub struct Cluster<T> {
+    pub metadata: Metadata
+    /// The topics to know about.
+    pub topics: Topics
+    /// Those of them that are not known yet and can be asked for alone.
+    pub new_topics: Vec<str>
+    /// A failure that no retry repairs, for the client to report.
+    pub fault: Option<kafka.net.Error>
+    /// The error with which a broker refused the client's credentials, or the client the broker's certificate.
+    pub refused: Option<kafka.Error>
+    /// Why the configured addresses are not those of controllers, if the client needs that.
+    pub wrong_endpoint: Option<kafka.Error>
+    /// What Java writes to its log, for whoever has one.
+    pub news: Vec<(std.log.Level, str)>
+    /// The client can never find its cluster. Every new call fails with this.
+    pub lasting: Option<kafka.Error>
+    /// Whether the client takes the readings, which else would pile up.
+    pub keeps_readings: bool
+    priv readings: Readings
+    priv options: Options
+    priv peers: Vec<Peer<T>>
+    priv steps: Vec<Step>
+    priv done: Vec<Done<T>>
+    /// Ends of the requests that every client makes for itself, as the telemetry does.
+    priv own: Vec<Done<()>>
+    priv dice: kafka.Dice
+    priv correlation: i32
+    pub is_asking: bool
+    /// Since when the client has tried to get metadata without success.
+    priv asking_since: Option<i64>
+}
+
+pub fn Cluster.new<T: std.Storable>(move options: Options, move metadata: Metadata, seed: u64) -> Cluster<T> {
+    Cluster {
+        metadata, topics: .Names { names: [], auto_create: true }, new_topics: [], fault: .None, refused: .None, lasting: .None, wrong_endpoint: .None, news: [], keeps_readings: false, readings: Readings {}, options, peers: [], steps: [], done: [], own: []
+        dice: kafka.Dice.new(seed), correlation: 0, is_asking: false, asking_since: .None
+    }
+}
+
+pub fn Cluster.client_id<T: std.Storable>(c: Cluster<T>) -> str { c.options.client_id.clone() }
+
+pub fn Cluster.has_controllers<T: std.Storable>(c: Cluster<T>) -> bool { c.options.controllers }
+
+/// Forgets the failures that no retry repairs, once the cluster has answered after all.
+pub fn Cluster.forgive<T: std.Storable>(mut c: Cluster<T>) {
+    c.fault = .None
+    c.refused = .None
+    c.wrong_endpoint = .None
+}
+
+priv const API_VERSIONS: i16 = 18
+/// Authentication has these numbers for itself.
+priv const FIRST_RESERVED: i32 = 2147483640
+
+priv fn Cluster.find<T: std.Storable>(c: Cluster<T>, conn: i32) -> Option<u64> { c.peers.find_index({ p => p.conn == conn }) }
+
+pub fn Cluster.phase<T: std.Storable>(c: Cluster<T>, conn: i32) -> Option<Phase> {
+    let .Some(i) = c.find(conn) else { return .None }
+    .Some(c.peers[i].phase)
+}
+
+pub fn Cluster.versions<T: std.Storable>(c: Cluster<T>, conn: i32) -> Option<kafka.net.Versions> {
+    let .Some(i) = c.find(conn) else { return .None }
+    c.peers[i].versions.clone()
+}
+
+/// A feature of the cluster, as the broker with the latest news has it, and how late that news is.
+pub fn Cluster.feature<T: std.Storable>(c: Cluster<T>, name: str) -> (i64, i16) {
+    let out: (i64, i16) = (-1, 0)
+    for p in c.peers {
+        let .Some(v) = p.versions else { continue }
+        if v.features_epoch <= out.0 { continue }
+        out = (v.features_epoch, 0)
+        for one in v.features { if one.0 == name { out = (v.features_epoch, one.1) } }
+    }
+    out
+}
+
+/// The reason why a broker refused the credentials on its last connection.
+pub fn Cluster.refusal<T: std.Storable>(c: Cluster<T>, conn: i32) -> Option<kafka.Error> {
+    let .Some(i) = c.find(conn) else { return .None }
+    c.peers[i].refused.clone()
+}
+
+pub fn Cluster.in_flight<T: std.Storable>(c: Cluster<T>, conn: i32) -> u64 {
+    let .Some(i) = c.find(conn) else { return 0 }
+    c.peers[i].flights.len()
+}
+
+pub fn Cluster.total_in_flight<T: std.Storable>(c: Cluster<T>) -> u64 {
+    let n = 0u64
+    for p in c.peers { n += p.flights.len() }
+    n
+}
+
+/// How many requests of `send_own` have no answer yet.
+pub fn Cluster.own_in_flight<T: std.Storable>(c: Cluster<T>) -> u64 {
+    let n = 0u64
+    for p in c.peers { n += p.flights.count({ f => f.purpose is .Own }) }
+    n
+}
+
+/// Whether the connection has failed and must wait before the next try.
+pub fn Cluster.is_waiting<T: std.Storable>(c: Cluster<T>, conn: i32, now: i64) -> bool {
+    let .Some(i) = c.find(conn) else { return false }
+    is_down(c.peers[i].phase) && now - c.peers[i].last_attempt < c.peers[i].reconnect_ms
+}
+
+pub fn Cluster.open_connections<T: std.Storable>(c: Cluster<T>) -> u64 { c.peers.count({ p => !is_down(p.phase) }) }
+
+pub fn Cluster.note<T: std.Storable>(mut c: Cluster<T>, what: kafka.metrics.Network, conn: i32, value: u64, at: i64) {
+    if c.keeps_readings { c.readings.all.push(Reading { what, conn, value: value.to_f64(), at }) }
+}
+
+pub fn Cluster.note_cipher<T: std.Storable>(mut c: Cluster<T>, cipher: str, has_begun: bool, at: i64) {
+    if c.keeps_readings { c.readings.ciphers.push(Secured { cipher: cipher.clone(), has_begun, at }) }
+}
+
+pub fn Cluster.take_readings<T: std.Storable>(mut c: Cluster<T>) -> Readings { std.mem.replace(mut c.readings, Readings {}) }
+
+priv fn is_down(phase: Phase) -> bool { phase == .Lost || phase == .Refused }
+
+priv fn Cluster.can_connect<T: std.Storable>(c: Cluster<T>, conn: i32, now: i64) -> bool {
+    let .Some(i) = c.find(conn) else { return true }
+    is_down(c.peers[i].phase) && now - c.peers[i].last_attempt >= c.peers[i].reconnect_ms
+}
+
+priv fn Cluster.can_send<T: std.Storable>(c: Cluster<T>, conn: i32, now: i64) -> bool {
+    let .Some(i) = c.find(conn) else { return false }
+    let p = c.peers[i]
+    p.phase == .Ready && p.throttled_until <= now && has_room(p.is_flushed, p.flights.len(), c.options.max_in_flight)
+}
+
+priv fn has_room(is_flushed: bool, flights: u64, most: u64) -> bool { flights == 0 || (is_flushed && flights < most) }
+
+/// Whether a request can go to this node now.
+pub fn Cluster.is_ready<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) -> bool { !c.needs_metadata(now) && c.can_send(conn, now) }
+
+/// The same, and starts to connect if there is no connection.
+pub fn Cluster.ready<T: std.Storable>(mut c: Cluster<T>, node: Node, now: i64) -> bool {
+    if c.is_ready(node.id, now) { return true }
+    if c.can_connect(node.id, now) { c.connect(node, now) }
+    false
+}
+
+/// How long until it makes sense to look at this connection again.
+pub fn Cluster.delay<T: std.Storable>(c: Cluster<T>, conn: i32, now: i64) -> i64 {
+    let .Some(i) = c.find(conn) else { return 0 }
+    let p = c.peers[i]
+    match p.phase {
+        .Checking | .Ready => if p.throttled_until > now { p.throttled_until - now } else { i64.MAX }
+        .Connecting => p.setup_ms
+        .Lost | .Refused => std.num.max<i64>(p.reconnect_ms - (now - p.last_attempt), 0)
+    }
+}
+
+priv fn Cluster.connect<T: std.Storable>(mut c: Cluster<T>, node: Node, now: i64) {
+    let known = c.find(node.id)
+    if known is .Some(i) && c.peers[i].host == node.host {
+        c.peers[i].last_attempt = now
+        c.peers[i].phase = .Connecting
+    } else {
+        let fresh = Peer<T> {
+            conn: node.id, host: node.host.clone(), phase: .Connecting, last_attempt: now, last_used: now
+            reconnect_ms: c.options.reconnect.delay(0, c.dice.fraction()), failures: 0
+            setup_ms: c.options.setup.delay(0, c.dice.fraction()), failed_setups: 0
+            throttled_until: 0, is_flushed: true, versions: .None, flights: [], refused: .None
+        }
+        if known is .Some(i) { c.peers[i] = fresh } else { c.peers.push(fresh) }
+    }
+    c.steps.push(.Connect { conn: node.id, host: node.host.clone(), port: node.port })
+}
+
+/// The newest version of a request that this broker and the caller both have.
+pub fn Cluster.version<T: std.Storable>(c: Cluster<T>, conn: i32, api: kafka.wire.Api, name: str, oldest: i16, latest: i16) -> i16 fails { kafka.net.Error } {
+    let .Some(i) = c.find(conn) else { return latest }
+    let .Some(versions) = c.peers[i].versions else { return latest }
+    versions.newest_within(api, name, oldest, latest)?
+}
+
+pub struct Sending { pub version: i16, pub timeout_ms: i64, pub wants_answer: bool = true }
+
+/// Sends a request to a node that is ready. Its end comes out of `take_done` with the same tag.
+pub fn Cluster.send<T: std.Storable, Q: kafka.wire.Request + kafka.wire.Message>(mut c: Cluster<T>, conn: i32, request: Q, how: Sending, move tag: T, now: i64) fails { kafka.net.Error } {
+    c.write(conn, request, how, move Purpose<T>.Caller { tag }, now)?
+}
+
+/// The same for a request that is no business of the caller. Its end comes out of `take_own`.
+pub fn Cluster.send_own<T: std.Storable, Q: kafka.wire.Request + kafka.wire.Message>(mut c: Cluster<T>, conn: i32, request: Q, name: str, now: i64) fails { kafka.net.Error } {
+    let api = kafka.wire.Request.api(request)
+    let version = c.version(conn, api, name, api.min, api.max)?
+    c.write(conn, request, Sending { version, timeout_ms: c.options.request_timeout_ms }, .Own, now)?
+}
+
+priv fn Cluster.write<T: std.Storable, Q: kafka.wire.Request + kafka.wire.Message>(mut c: Cluster<T>, conn: i32, request: Q, how: Sending, move purpose: Purpose<T>, now: i64) fails { kafka.net.Error } {
+    let .Some(i) = c.find(conn) else { fail .Disconnected { why: "Attempt to send a request to node $conn which is not ready." } }
+    if c.correlation >= FIRST_RESERVED || c.correlation < 0 { c.correlation = 0 }
+    let correlation = c.correlation
+    c.correlation += 1
+    let bytes = kafka.net.encode(request, how.version, correlation, c.options.client_id) catch { e => fail .Protocol { why: "$e" } }
+    c.peers[i].flights.push(Flight {
+        purpose, api: kafka.wire.Request.api(request), version: how.version, correlation, sent_at: now
+        timeout_ms: how.timeout_ms, wants_answer: how.wants_answer, size: bytes.len()
+    })
+    c.peers[i].is_flushed = false
+    c.peers[i].last_used = now
+    c.steps.push(.Write { conn, bytes })
+}
+
+pub struct Choice { pub node: Option<Node>, pub has_ready: bool }
+
+/// The node that would answer soonest: a free one, else the least busy, else one that is
+/// connecting, else the one that was tried longest ago.
+pub fn Cluster.least_loaded<T: std.Storable>(mut c: Cluster<T>, now: i64) -> Choice {
+    let nodes = c.metadata.nodes.clone()
+    if nodes.len() == 0 { return Choice { node: .None, has_ready: false } }
+    let start = c.dice.below(nodes.len())
+    let busy: Option<Node> = .None
+    let least = u64.MAX
+    let connecting: Option<Node> = .None
+    let idle: Option<Node> = .None
+    let idle_since = i64.MAX
+    let has_ready = false
+    for step in 0u64..nodes.len() {
+        let node = nodes[(start + step) % nodes.len()]
+        let known = c.find(node.id)
+        if known is .Some(i) && c.peers[i].phase == .Ready && c.peers[i].throttled_until <= now { has_ready = true }
+        if c.can_send(node.id, now) {
+            let load = c.in_flight(node.id)
+            if load == 0 { return Choice { node: .Some(node.clone()), has_ready: true } }
+            if load < least {
+                least = load
+                busy = .Some(node.clone())
+            }
+        } else if c.phase(node.id) == .Some(.Connecting) || c.phase(node.id) == .Some(.Checking) {
+            connecting = .Some(node.clone())
+        } else if c.can_connect(node.id, now) {
+            let since: i64 = if known is .Some(i) { c.peers[i].last_attempt } else { 0 }
+            if idle.is_none() || idle_since > since {
+                idle = .Some(node.clone())
+                idle_since = since
+            }
+        }
+    }
+    Choice { node: if busy.is_some() { busy } else if connecting.is_some() { connecting } else { idle }, has_ready }
+}
+
+/// Whether the next thing to ask is what the cluster looks like.
+pub fn Cluster.is_due<T: std.Storable>(mut c: Cluster<T>, now: i64) -> bool { c.needs_metadata(now) }
+
+pub fn Cluster.request_timeout_ms<T: std.Storable>(c: Cluster<T>) -> i64 { c.options.request_timeout_ms }
+
+pub fn Cluster.reconnect_ms<T: std.Storable>(c: Cluster<T>) -> i64 { c.options.reconnect.first_ms }
+
+/// A random number from 0 up to 1.
+pub fn Cluster.fraction<T: std.Storable>(mut c: Cluster<T>) -> f64 { c.dice.fraction() }
+
+priv fn Cluster.needs_metadata<T: std.Storable>(mut c: Cluster<T>, now: i64) -> bool {
+    !c.is_asking && c.metadata.wait_ms(now, c.dice.fraction()) == 0
+}
+
+/// Asks for metadata when it is time to. Answers how long the caller may wait for the network.
+pub fn Cluster.start<T: std.Storable>(mut c: Cluster<T>, now: i64) -> i64 {
+    std.num.min<i64>(c.refresh(now), c.next_timeout(now))
+}
+
+priv fn Cluster.refresh<T: std.Storable>(mut c: Cluster<T>, now: i64) -> i64 {
+    let wait = std.num.max<i64>(c.metadata.wait_ms(now, c.dice.fraction()), if c.is_asking { c.options.request_timeout_ms } else { 0 })
+    if wait > 0 { return wait }
+    if c.asking_since.is_none() { c.asking_since = .Some(now) }
+    let choice = c.least_loaded(now)
+    if c.options.rebootstrap && c.metadata.nodes.len() > 0 && choice.node.is_none() && !choice.has_ready {
+        c.rebootstrap(now)
+        choice = c.least_loaded(now)
+    }
+    let .Some(node) = choice.node else { return c.options.reconnect.first_ms }
+    if c.can_send(node.id, now) {
+        c.ask(node.id, now)
+        return c.options.request_timeout_ms
+    }
+    if c.peers.any({ p => p.phase == .Connecting || p.phase == .Checking }) { return c.options.reconnect.first_ms }
+    if c.can_connect(node.id, now) {
+        c.connect(node, now)
+        return c.options.reconnect.first_ms
+    }
+    i64.MAX
+}
+
+priv fn Cluster.ask<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) {
+    if c.options.controllers { return c.ask_controllers(conn, now) }
+    let asked = c.metadata.ask(now, c.new_topics.len() > 0)
+    let api = kafka.messages.MetadataRequest.API
+    let oldest = std.num.max<i16>(api.min, 1)
+    let topics: Option<Vec<kafka.messages.MetadataRequest.MetadataRequestTopic>> = .None
+    let auto_create = true
+    if asked.only_new {
+        topics = .Some(c.new_topics.map({ name => kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some(name.clone()) } }))
+    } else {
+        match c.topics {
+            .All => {}
+            .Names { names, auto_create: wanted } => {
+                topics = .Some(names.map({ name => kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some(name.clone()) } }))
+                auto_create = wanted
+                if !wanted { oldest = 4 }
+            }
+            .Ids { ids } => {
+                topics = .Some(ids.map({ id => kafka.messages.MetadataRequest.MetadataRequestTopic { topic_id: id, name: .None } }))
+                auto_create = false
+                oldest = 12
+            }
+        }
+    }
+    let request = kafka.messages.MetadataRequest { topics, allow_auto_topic_creation: auto_create }
+    c.is_asking = true
+    try {
+        let version = c.version(conn, api, "METADATA", oldest, api.max)?
+        c.write(conn, request, Sending { version, timeout_ms: c.options.request_timeout_ms }, .Metadata { asked }, now)?
+    } catch { e => {
+        c.is_asking = false
+        c.metadata.failed(now)
+        c.fault = .Some(e)
+    } }
+}
+
+priv const CONTROLLER_ENDPOINT: i8 = 2
+
+priv fn Cluster.ask_controllers<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) {
+    let asked = c.metadata.ask(now, false)
+    let api = kafka.messages.DescribeClusterRequest.API
+    c.is_asking = true
+    try {
+        let version = c.version(conn, api, "DESCRIBE_CLUSTER", 1, api.max)?
+        c.write(conn, kafka.messages.DescribeClusterRequest { endpoint_type: CONTROLLER_ENDPOINT }, Sending { version, timeout_ms: c.options.request_timeout_ms }, .Metadata { asked }, now)?
+    } catch { e => {
+        c.is_asking = false
+        c.metadata.failed(now)
+        c.fault = .Some(e)
+    } }
+}
+
+/// Reads the answer to a request for metadata. What controllers say about themselves is read as if it were about brokers.
+priv fn read_nodes<T>(move frame: Vec<u8>, flight: Flight<T>, mut wrong: Option<kafka.Error>) -> kafka.messages.MetadataResponse fails { kafka.net.Error, kafka.wire.Error } {
+    if flight.api.key == kafka.messages.MetadataRequest.API.key {
+        return kafka.net.decode<kafka.messages.MetadataResponse>(move frame, flight.api, flight.version, flight.correlation)?
+    }
+    let answer = kafka.net.decode<kafka.messages.DescribeClusterResponse>(move frame, flight.api, flight.version, flight.correlation)?
+    let error = kafka.error_with(answer.error_code, answer.error_message)
+    if error.is_none() && answer.endpoint_type != CONTROLLER_ENDPOINT {
+        error = .Some(kafka.Error { kind: .MismatchedEndpointType, message: "Expected response from CONTROLLER endpoint, but got response from endpoint type ${answer.endpoint_type}" })
+    }
+    if error is .Some(e) {
+        if !e.kind.is_retriable() { wrong = .Some(e.clone()) }
+        return kafka.messages.MetadataResponse {}
+    }
+    kafka.messages.MetadataResponse {
+        throttle_time_ms: answer.throttle_time_ms, cluster_id: .Some(answer.cluster_id.clone()), controller_id: answer.controller_id, topics: []
+        brokers: answer.brokers.map({ b => kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: b.broker_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() } })
+    }
+}
+
+priv fn Cluster.rebootstrap<T: std.Storable>(mut c: Cluster<T>, now: i64) {
+    c.news.push((.Info, "Rebootstrapping with ${c.metadata.addresses()}"))
+    c.metadata.restart()
+    c.asking_since = .Some(now)
+}
+
+/// The socket is open. What is left before `connected` has no limit of its own in Java: the time for making a connection is over.
+pub fn Cluster.reached<T: std.Storable>(mut c: Cluster<T>, conn: i32) {
+    if c.find(conn) is .Some(i) { c.peers[i].setup_ms = LONG_MS }
+}
+
+priv const LONG_MS: i64 = 1_000_000_000_000
+
+/// The socket is open, and the broker has accepted the client if it asks for credentials.
+pub fn Cluster.connected<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    if c.peers[i].phase != .Connecting { return }
+    c.peers[i].phase = .Checking
+    c.reset_setup(i)
+    c.ask_versions(conn, kafka.messages.ApiVersionsRequest.API.max, now)
+}
+
+/// A coordinator has a connection of its own under the id `i32.MAX - id`. The broker checks the id it is asked by.
+priv fn broker_of(conn: i32) -> i32 { if conn > i32.MAX / 2 { i32.MAX - conn } else { conn } }
+
+priv fn Cluster.ask_versions<T: std.Storable>(mut c: Cluster<T>, conn: i32, version: i16, now: i64) {
+    let request = kafka.messages.ApiVersionsRequest { client_software_name: kafka.net.SOFTWARE, client_software_version: kafka.net.SOFTWARE_VERSION }
+    if c.options.rebootstrap && c.options.cluster_check && conn >= 0 && c.metadata.cluster_id.is_some() {
+        request.cluster_id = c.metadata.cluster_id.clone()
+        request.node_id = broker_of(conn)
+    }
+    c.write(conn, request, Sending { version, timeout_ms: c.options.request_timeout_ms }, .Versions, now) catch { _ => c.drop(conn, now, false) }
+}
+
+/// The last request has left.
+pub fn Cluster.sent<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    c.peers[i].is_flushed = true
+    let n = c.peers[i].flights.len()
+    if n == 0 { return }
+    c.note(.RequestsSent, conn, c.peers[i].flights[n - 1].size, now)
+    if c.peers[i].flights[n - 1].wants_answer { return }
+    let flight = c.peers[i].flights.pop() catch { _ => return }
+    c.finish(conn, move flight, .Sent, now)
+}
+
+priv fn Cluster.finish<T: std.Storable>(mut c: Cluster<T>, conn: i32, move flight: Flight<T>, move outcome: Outcome, now: i64) {
+    let Flight { purpose, api, version, correlation, sent_at, .. } = move flight
+    match move purpose {
+        .Caller { tag } => c.done.push(Done { tag, conn, api, version, correlation, sent_at, done_at: now, outcome })
+        .Metadata { .. } => {
+            c.is_asking = false
+            c.metadata.failed(now)
+        }
+        .Own => c.own.push(Done { tag: (), conn, api, version, correlation, sent_at, done_at: now, outcome })
+        .Versions => {}
+    }
+}
+
+/// An answer has arrived. Brokers answer in the order of the requests.
+pub fn Cluster.received<T: std.Storable>(mut c: Cluster<T>, conn: i32, move frame: Vec<u8>, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    c.peers[i].last_used = now
+    c.note(.ResponsesReceived, conn, frame.len() + kafka.net.PREFIX, now)
+    if c.peers[i].flights.len() == 0 { return c.drop(conn, now, false) }
+    let flight = c.peers[i].flights.remove(0) catch { _ => return }
+    if c.keeps_readings { c.readings.answers.push(Took { conn, api: flight.api.key, ms: now - flight.sent_at, at: now }) }
+    match flight.purpose {
+        .Caller { .. } | .Own => {
+            let wait_ms = throttle_of(flight.api.key, flight.version, flight.version >= flight.api.flexible, frame)
+            if wait_ms > 0 { c.throttle(conn, wait_ms, now) }
+            c.finish(conn, move flight, .Answered { frame }, now)
+        }
+        .Metadata { asked } => {
+            c.is_asking = false
+            let answer = read_nodes(move frame, flight, mut c.wrong_endpoint) catch { _ => {
+                c.metadata.failed(now)
+                return c.drop(conn, now, false)
+            } }
+            if answer.throttle_time_ms > 0 && (flight.version >= 6 || c.options.controllers) { c.throttle(conn, answer.throttle_time_ms, now) }
+            c.learn(answer, flight.version, asked, now)
+        }
+        .Versions => {
+            let answer = read_versions(move frame, flight) catch { _ => return c.drop(conn, now, false) }
+            c.check(conn, answer, flight.version, now)
+        }
+    }
+}
+
+/// A broker that does not know the version of this request answers in version 0.
+priv fn read_versions<T>(move frame: Vec<u8>, flight: Flight<T>) -> kafka.messages.ApiVersionsResponse fails { kafka.net.Error, kafka.wire.Error } {
+    let is_old = frame.len() >= 6 && frame[4] == 0 && frame[5] == 35
+    kafka.net.decode<kafka.messages.ApiVersionsResponse>(move frame, flight.api, if is_old { 0 } else { flight.version }, flight.correlation)?
+}
+
+priv const REBOOTSTRAP_REQUIRED: i16 = 129
+priv const UNSUPPORTED_VERSION: i16 = 35
+
+priv fn Cluster.check<T: std.Storable>(mut c: Cluster<T>, conn: i32, answer: kafka.messages.ApiVersionsResponse, version: i16, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    if answer.throttle_time_ms > 0 && version >= 2 { c.throttle(conn, answer.throttle_time_ms, now) }
+    if answer.error_code == 0 {
+        c.peers[i].versions = .Some(kafka.net.Versions.of(answer))
+        c.peers[i].phase = .Ready
+        c.peers[i].refused = .None
+        c.peers[i].failures = 0
+        c.peers[i].reconnect_ms = c.options.reconnect.delay(0, c.dice.fraction())
+        return c.reset_setup(i)
+    }
+    if answer.error_code == REBOOTSTRAP_REQUIRED && c.options.rebootstrap {
+        for node in c.metadata.nodes.clone() { c.close(node.id, now) }
+        return c.rebootstrap(now)
+    }
+    if version == 0 || answer.error_code != UNSUPPORTED_VERSION {
+        c.news.push((.Warn, "Received error ${kafka.code_name(answer.error_code)} from node $conn when making an ApiVersionsRequest. Disconnecting."))
+        return c.drop(conn, now, false)
+    }
+    let best: i16 = 0
+    for one in answer.api_keys { if one.api_key == API_VERSIONS { best = one.max_version } }
+    c.ask_versions(conn, best, now)
+}
+
+priv fn Cluster.learn<T: std.Storable>(mut c: Cluster<T>, answer: kafka.messages.MetadataResponse, version: i16, asked: Asked, now: i64) {
+    if answer.error_code == REBOOTSTRAP_REQUIRED && c.options.rebootstrap {
+        c.asking_since = .Some(0)
+        return
+    }
+    if answer.brokers.len() == 0 { return c.metadata.failed(now) }
+    let troubled: Vec<str> = []
+    for t in answer.topics { if t.error_code != 0 { troubled.push("${t.name.clone() ?? ""}=${kafka.code_name(t.error_code)}") } }
+    if troubled.len() > 0 { c.news.push((.Warn, "The metadata response from the cluster reported a recoverable issue: {${std.text.join(troubled, ", ")}}")) }
+    if answer.cluster_id != c.metadata.cluster_id { c.news.push((.Info, "Cluster ID: ${answer.cluster_id.clone() ?? "null"}")) }
+    let topics = c.topics.clone()
+    c.metadata.update(answer, version, asked, now, { name, _, _ =>
+        match topics {
+            .Names { names, .. } => names.any({ one => one == name })
+            _ => true
+        }
+    })
+    c.asking_since = .None
+}
+
+/// Holds back requests to a broker that said so.
+pub fn Cluster.throttle<T: std.Storable>(mut c: Cluster<T>, conn: i32, wait_ms: i32, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    if c.keeps_readings { c.readings.throttles.push(wait_ms) }
+    c.peers[i].throttled_until = std.num.max<i64>(c.peers[i].throttled_until, now + wait_ms.to_i64())
+    c.news.push((.Warn, "Connection to node $conn (${c.peers[i].host}) is throttled for $wait_ms ms"))
+}
+
+/// The connection broke, or could not be made. `refused` is the reason if the credentials were not accepted.
+pub fn Cluster.lost<T: std.Storable>(mut c: Cluster<T>, conn: i32, refused: Option<kafka.Error>, now: i64) { c.end(conn, now, false, refused) }
+
+/// Closes a connection that is in use. Its requests end as lost.
+pub fn Cluster.close<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64) {
+    let .Some(i) = c.find(conn) else { return }
+    if !is_down(c.peers[i].phase) { c.drop(conn, now, false) }
+}
+
+priv fn Cluster.drop<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64, timed_out: bool) {
+    c.steps.push(.Close { conn })
+    c.end(conn, now, timed_out, .None)
+}
+
+priv fn Cluster.end<T: std.Storable>(mut c: Cluster<T>, conn: i32, now: i64, timed_out: bool, refused: Option<kafka.Error>) {
+    let .Some(i) = c.find(conn) else { return }
+    if is_down(c.peers[i].phase) { return }
+    c.tell_loss(i, timed_out, refused)
+    c.back_off(i, now)
+    if c.peers[i].phase == .Connecting {
+        c.peers[i].failed_setups += 1
+        c.peers[i].setup_ms = c.options.setup.delay(c.peers[i].failed_setups, c.dice.fraction())
+    } else { c.reset_setup(i) }
+    c.peers[i].phase = .Lost
+    c.peers[i].versions = .None
+    c.peers[i].is_flushed = true
+    if refused is .Some(why) {
+        c.back_off(i, now)
+        c.peers[i].phase = .Refused
+        c.peers[i].refused = .Some(why.clone())
+        c.refused = .Some(why.clone())
+    }
+    let flights = std.mem.replace(mut c.peers[i].flights, [])
+    flights.drain_with({ move flight => c.finish(conn, move flight, .Lost { timed_out, refused: refused.clone() }, now) })
+    if c.needs_metadata(now) { c.metadata.failed(now) }
+    c.metadata.want(false)
+}
+
+priv fn Cluster.tell_loss<T: std.Storable>(mut c: Cluster<T>, i: u64, timed_out: bool, refused: Option<kafka.Error>) {
+    let conn = c.peers[i].conn
+    let where = "Connection to node $conn (${c.peers[i].host})"
+    if refused is .Some(why) { c.news.push((.Error, "$where failed authentication due to: ${why.message}")) } else if c.peers[i].phase == .Connecting && !timed_out {
+        c.news.push((.Warn, if c.peers[i].setup_ms == LONG_MS {
+            "$where terminated during authentication. This may happen due to any of the following reasons: (1) Firewall blocking Kafka TLS traffic (eg it may only allow HTTPS traffic), (2) Transient network issue."
+        } else { "$where could not be established. Node may not be available." }))
+    }
+    if conn < 0 && c.metadata.node(conn) is .Some(node) { c.news.push((.Warn, "Bootstrap broker ${node.host}:${node.port} (id: $conn) disconnected")) }
+}
+
+priv fn Cluster.back_off<T: std.Storable>(mut c: Cluster<T>, i: u64, now: i64) {
+    c.peers[i].last_attempt = now
+    c.peers[i].reconnect_ms = c.options.reconnect.delay(c.peers[i].failures, c.dice.fraction())
+    c.peers[i].failures += 1
+}
+
+priv fn Cluster.reset_setup<T: std.Storable>(mut c: Cluster<T>, i: u64) {
+    c.peers[i].failed_setups = 0
+    c.peers[i].setup_ms = c.options.setup.delay(0, c.dice.fraction())
+}
+
+/// Gives up on what has taken too long.
+pub fn Cluster.expire<T: std.Storable>(mut c: Cluster<T>, now: i64) {
+    let late: Vec<i32> = []
+    for p in c.peers { if p.phase == .Connecting && now - p.last_attempt > p.setup_ms {
+        late.push(p.conn)
+        c.news.push((.Info, "Disconnecting from node ${p.conn} due to socket connection setup timeout. The timeout value is ${p.setup_ms} ms."))
+    } }
+    for p in c.peers { if p.flights.any({ f => now - f.sent_at > f.timeout_ms }) {
+        late.push(p.conn)
+        c.news.push((.Info, "Disconnecting from node ${p.conn} due to request timeout."))
+    } }
+    for conn in late { c.drop(conn, now, true) }
+    if c.options.idle_ms >= 0 {
+        let idle: Option<u64> = .None
+        for i in 0u64..c.peers.len() {
+            if is_down(c.peers[i].phase) || now - c.peers[i].last_used <= c.options.idle_ms { continue }
+            if idle is .Some(j) && c.peers[j].last_used <= c.peers[i].last_used { continue }
+            idle = .Some(i)
+        }
+        if idle is .Some(i) { c.drop(c.peers[i].conn, now, false) }
+    }
+    if c.options.rebootstrap && c.asking_since is .Some(since) && now - since > c.options.rebootstrap_after_ms {
+        for node in c.metadata.nodes.clone() { c.close(node.id, now) }
+        c.rebootstrap(now)
+    }
+}
+
+priv fn Cluster.next_timeout<T: std.Storable>(c: Cluster<T>, now: i64) -> i64 {
+    let next = i64.MAX
+    for p in c.peers {
+        if p.phase == .Connecting { next = std.num.min<i64>(next, p.last_attempt + p.setup_ms + 1 - now) }
+        for f in p.flights { next = std.num.min<i64>(next, f.sent_at + f.timeout_ms + 1 - now) }
+    }
+    std.num.max<i64>(next, 0)
+}
+
+pub fn Cluster.take_steps<T: std.Storable>(mut c: Cluster<T>) -> Vec<Step> { std.mem.replace(mut c.steps, []) }
+
+/// Steps that the network cannot take yet. They come first the next time.
+pub fn Cluster.put_back<T: std.Storable>(mut c: Cluster<T>, move steps: Vec<Step>) {
+    steps.append_move(std.mem.replace(mut c.steps, []))
+    c.steps = steps
+}
+
+pub fn Cluster.has_steps<T: std.Storable>(c: Cluster<T>) -> bool { c.steps.len() > 0 }
+
+pub fn Cluster.has_done<T: std.Storable>(c: Cluster<T>) -> bool { c.done.len() > 0 || c.own.len() > 0 }
+
+pub fn Cluster.take_done<T: std.Storable>(mut c: Cluster<T>) -> Vec<Done<T>> { std.mem.replace(mut c.done, []) }
+
+pub fn Cluster.take_own<T: std.Storable>(mut c: Cluster<T>) -> Vec<Done<()>> { std.mem.replace(mut c.own, []) }

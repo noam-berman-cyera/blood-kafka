@@ -1,0 +1,357 @@
+/// The admin client: `provide { kafka.admin.Admin.Live([("bootstrap.servers", "localhost:9092")]) } { kafka.admin.create_topics(...) }`.
+/// The functions of this namespace are the operations. They run where they are called and may run
+/// in parallel; the connections belong to one background thread, which ends with the block.
+namespace kafka.admin
+
+/// The settings of the client, with the defaults that they have in Java.
+pub struct Options {
+    /// The addresses of some brokers: `bootstrap.servers`.
+    pub servers: Vec<(str, i32)> = []
+    /// Or those of some controllers: `bootstrap.controllers`. Only some operations work with these.
+    pub controllers: Vec<(str, i32)> = []
+    pub client_id: str = "adminclient-1"
+    pub request_timeout_ms: i32 = 30_000
+    /// How long an operation may take when its call does not say. Not less than `request_timeout_ms`.
+    pub default_api_timeout_ms: Option<i32> = .None
+    pub retries: i32 = 2147483647
+    pub retry_backoff_ms: i64 = 100
+    pub retry_backoff_max_ms: i64 = 1000
+    pub reconnect_backoff_ms: i64 = 50
+    pub reconnect_backoff_max_ms: i64 = 1000
+    pub connection_setup_timeout_ms: i64 = 10_000
+    pub connection_setup_timeout_max_ms: i64 = 30_000
+    pub connections_max_idle_ms: i64 = 300_000
+    pub metadata_max_age_ms: i64 = 300_000
+    pub rebootstrap: bool = true
+    pub rebootstrap_after_ms: i64 = 300_000
+    pub cluster_check: bool = true
+}
+
+/// What the operations need to know of the settings.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub default_timeout_ms: i32
+    pub request_timeout_ms: i32
+    pub retries: i64
+    pub backoff: kafka.Backoff
+    pub has_controllers: bool
+}
+
+/// The options of a client with these configs.
+pub fn Options.of(s: kafka.config.Settings) -> Options {
+    let addresses = s.bootstrap().map({ a => (a.host.clone(), a.port.to_i32()) })
+    let has_controllers = s.list("bootstrap.controllers").len() > 0
+    Options {
+        servers: if has_controllers { [] } else { addresses.clone() }, controllers: if has_controllers { addresses } else { [] }
+        client_id: s.text("client.id"), request_timeout_ms: s.int("request.timeout.ms"), default_api_timeout_ms: .Some(s.int("default.api.timeout.ms")), retries: s.int("retries")
+        retry_backoff_ms: s.long("retry.backoff.ms"), retry_backoff_max_ms: s.long("retry.backoff.max.ms")
+        reconnect_backoff_ms: s.long("reconnect.backoff.ms"), reconnect_backoff_max_ms: s.long("reconnect.backoff.max.ms")
+        connection_setup_timeout_ms: s.long("socket.connection.setup.timeout.ms"), connection_setup_timeout_max_ms: s.long("socket.connection.setup.timeout.max.ms")
+        connections_max_idle_ms: s.long("connections.max.idle.ms"), metadata_max_age_ms: s.long("metadata.max.age.ms")
+        rebootstrap: s.upper("metadata.recovery.strategy") == "REBOOTSTRAP", rebootstrap_after_ms: s.long("metadata.recovery.rebootstrap.trigger.ms")
+        cluster_check: s.bool("metadata.cluster.check.enable")
+    }
+}
+
+pub fn Options.limits(o: Options) -> Limits fails { kafka.Error } {
+    if o.servers.len() == 0 && o.controllers.len() == 0 { fail bad_config("You must set either bootstrap.servers or bootstrap.controllers") }
+    if o.servers.len() > 0 && o.controllers.len() > 0 { fail bad_config("You cannot set both bootstrap.servers and bootstrap.controllers") }
+    if o.default_api_timeout_ms is .Some(ms) && ms < o.request_timeout_ms {
+        fail bad_config("The specified value of default.api.timeout.ms must be no smaller than the value of request.timeout.ms.")
+    }
+    Limits {
+        default_timeout_ms: o.default_api_timeout_ms ?? std.num.max<i32>(60_000, o.request_timeout_ms)
+        request_timeout_ms: o.request_timeout_ms
+        retries: o.retries.to_i64()
+        backoff: kafka.Backoff { first_ms: o.retry_backoff_ms, most_ms: o.retry_backoff_max_ms }
+        has_controllers: o.controllers.len() > 0
+    }
+}
+
+priv fn bad_config(message: str) -> kafka.Error { kafka.Error { kind: .Config, message: message.clone() } }
+
+/// The cluster as the client knows it before it has asked anyone.
+pub fn Options.cluster(o: Options, seed: u64) -> kafka.cluster.Cluster<CallId> {
+    // Java's admin client waits the same time between two requests for metadata, however many there were.
+    let metadata = kafka.cluster.Metadata.new(kafka.Backoff { first_ms: o.retry_backoff_ms, most_ms: o.retry_backoff_ms }, o.metadata_max_age_ms)
+    metadata.start(if o.controllers.len() > 0 { o.controllers.clone() } else { o.servers.clone() })
+    let cluster = kafka.cluster.Cluster.new<CallId>(kafka.cluster.Options {
+        client_id: o.client_id.clone()
+        reconnect: kafka.Backoff { first_ms: o.reconnect_backoff_ms, most_ms: o.reconnect_backoff_max_ms }
+        setup: kafka.Backoff { first_ms: o.connection_setup_timeout_ms, most_ms: o.connection_setup_timeout_max_ms }
+        request_timeout_ms: o.request_timeout_ms.to_i64()
+        max_in_flight: 1
+        rebootstrap: o.rebootstrap, rebootstrap_after_ms: o.rebootstrap_after_ms, cluster_check: o.cluster_check
+        idle_ms: o.connections_max_idle_ms
+        controllers: o.controllers.len() > 0
+    }, move metadata, seed)
+    cluster.keeps_readings = true
+    cluster
+}
+
+/// The connections of an admin client, for the functions of this namespace. An application has no
+/// use for its operations.
+pub shareable service Admin {
+    fn limits() -> Limits
+    fn now() -> i64
+    /// A random number from 0 up to 1.
+    fn dice() -> f64
+    /// Sends the events of a new caller to `events`. Answers its number.
+    fn join(move events: std.sync.Sink<Event>) -> u64
+    fn leave(caller: u64)
+    fn post(move command: Command)
+    /// The next event. Nothing if the background thread is gone.
+    fn next(events: std.sync.Channel<Event>) -> Option<Event>
+    /// The last known leader of a partition.
+    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32>
+    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>)
+    /// Has to be released with `release_meters`.
+    fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>>
+}
+
+/// What the callers share.
+pub struct Common {
+    priv dice: kafka.Dice
+    priv callers: u64
+    priv leaders: std.Map<kafka.cluster.TopicPartition, i32>
+}
+
+pub fn Common.new(seed: u64) -> Common { Common { dice: kafka.Dice.new(seed), callers: 0, leaders: std.Map.new() } }
+
+pub fn Common.roll(mut c: Common) -> f64 { c.dice.fraction() }
+
+pub fn Common.enter(mut c: Common) -> u64 {
+    c.callers += 1
+    c.callers
+}
+
+pub fn Common.leader(c: Common, tp: kafka.cluster.TopicPartition) -> Option<i32> { c.leaders.get_cloned(tp) }
+
+pub fn Common.learn(mut c: Common, tp: kafka.cluster.TopicPartition, leader: Option<i32>) {
+    if leader is .Some(id) { let _ = c.leaders.insert(tp.clone(), id) } else { let _ = c.leaders.remove(tp) }
+}
+
+priv fn new_common() -> std.sync.Mutex<Common> { std.sync.Mutex.new(Common.new(std.sync.wait_clock_ns())) }
+
+priv linear enum Ask {
+    Join { caller: u64, events: std.sync.Sink<Event> }
+    Leave { caller: u64 }
+    Do { command: Command }
+}
+
+priv linear struct Work {
+    asks: std.sync.Receiver<Ask>
+    net: kafka.net.Network<CallId>
+    calls: Calls
+    meters: std.sync.Shared<std.sync.Mutex<Meters>>
+}
+
+pub layer Admin.Live(settings: Vec<(str, str)>): Admin needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let made: kafka.config.Settings = checked(settings)?
+    let known: Limits = limits_of(made)?
+    let common: std.sync.Mutex<Common> = new_common()
+    let shared: std.sync.Shared<std.sync.Mutex<Meters>> = new_meters(made)
+    defer release_meters(move shared)
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    defer discard(move asks)
+    // One for the callers and one for the end.
+    let wakers: std.sync.Channel<std.sync.InboxSignal> = std.sync.Channel.new(2)
+    defer hang_up(move wakers)
+    let worker: std.sync.Mutex<std.sys.Thread<()>> = start(made, asks, wakers, shared)?
+    defer stop(asks, wakers, move worker)
+    let waker: std.sync.InboxSignal = take_waker(wakers)?
+    defer std.sync.InboxSignal.release(move waker)
+    fn limits() -> Limits { known }
+    fn now() -> i64 { kafka.net.now_ms() }
+    fn dice() -> f64 { common.with({ mut c => c.roll() }) }
+    fn join(move events: std.sync.Sink<Event>) -> u64 {
+        let caller = common.with({ mut c => c.enter() })
+        tell(asks, waker, .Join { caller, events: move events })
+        caller
+    }
+    fn leave(caller: u64) { tell(asks, waker, .Leave(caller)) }
+    fn post(move command: Command) { tell(asks, waker, .Do(move command)) }
+    fn next(events: std.sync.Channel<Event>) -> Option<Event> { (try events.recv()).ok() }
+    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
+    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
+    fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>> { shared.share() }
+}
+
+priv fn new_meters(made: kafka.config.Settings) -> std.sync.Shared<std.sync.Mutex<Meters>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex<Meters>(Meters.of(made, std.sys.Clock.wall().ns / 1_000_000, kafka.net.now_ms()))
+}
+
+/// The same client over a cluster in memory, for tests of programs that manage topics.
+pub layer Admin.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>): Admin needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let made: kafka.config.Settings = memory_settings(settings)?
+    let known: Limits = limits_of(made)?
+    let common: std.sync.Mutex<Common> = new_common()
+    let shared: std.sync.Shared<std.sync.Mutex<Meters>> = new_meters(made)
+    defer release_meters(move shared)
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    defer discard(move asks)
+    // One for the callers and one for the end.
+    let wakers: std.sync.Channel<std.sync.InboxSignal> = std.sync.Channel.new(2)
+    defer hang_up(move wakers)
+    let worker: std.sync.Mutex<std.sys.Thread<()>> = start_in_memory(made, asks, wakers, broker, shared)?
+    defer stop(asks, wakers, move worker)
+    let waker: std.sync.InboxSignal = take_waker(wakers)?
+    defer std.sync.InboxSignal.release(move waker)
+    fn limits() -> Limits { known }
+    fn now() -> i64 { kafka.net.now_ms() }
+    fn dice() -> f64 { common.with({ mut c => c.roll() }) }
+    fn join(move events: std.sync.Sink<Event>) -> u64 {
+        let caller = common.with({ mut c => c.enter() })
+        tell(asks, waker, .Join { caller, events: move events })
+        caller
+    }
+    fn leave(caller: u64) { tell(asks, waker, .Leave(caller)) }
+    fn post(move command: Command) { tell(asks, waker, .Do(move command)) }
+    fn next(events: std.sync.Channel<Event>) -> Option<Event> { (try events.recv()).ok() }
+    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
+    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
+    fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>> { shared.share() }
+}
+
+priv const NOT_MADE: str = "Failed to create new KafkaAdminClient"
+
+priv fn checked(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
+    kafka.config.read(.Admin, given, NOT_MADE)?
+}
+
+priv fn memory_settings(given: Vec<(str, str)>) -> kafka.config.Settings fails { kafka.Error } {
+    let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
+    for one in given { all.push(one.clone()) }
+    kafka.config.Settings.admin(all)?
+}
+
+priv fn limits_of(made: kafka.config.Settings) -> Limits fails { kafka.Error } { Options.of(made).limits()? }
+
+priv fn not_started() -> kafka.Error { kafka.Error { kind: .Kafka, message: NOT_MADE } }
+
+priv fn start(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let options = Options.of(made)
+    launch(options, kafka.net.Network.open(options.cluster(std.sync.wait_clock_ns()), made, NOT_MADE)?, asks, wakers, meters)?
+}
+
+priv fn start_in_memory(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    let options = Options.of(made)
+    launch(options, kafka.net.Network.in_memory(options.cluster(std.sync.wait_clock_ns()), broker.share()), asks, wakers, meters)?
+}
+
+priv fn launch(options: Options, move net: kafka.net.Network<CallId>, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+    for _ in 0u64..2 { if net.waker() is .Some(waker) { if wakers.try_send(move waker) is .Err(e) { lose(move e) } } }
+    let work = Work { asks: asks.with_receiver({ r => r.share() }), net: move net, calls: Calls.new(options.request_timeout_ms.to_i64(), options.retry_backoff_ms), meters: meters.share() }
+    match std.sys.Thread.spawn(move work, { move w => serve(move w) }) {
+        .Ok(worker) => std.sync.Mutex.new(move worker)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            end(move arg)
+            fail not_started()
+        }
+    }
+}
+
+priv fn lose(move e: std.sync.SendError<std.sync.InboxSignal>) {
+    match move e { .Full(waker) => waker.release(), .Closed(waker) => waker.release() }
+}
+
+priv fn take_waker(wakers: std.sync.Channel<std.sync.InboxSignal>) -> std.sync.InboxSignal fails { kafka.Error } {
+    match move wakers.try_recv() { .Ok(waker) => move waker, .Err(_) => fail not_started() }
+}
+
+priv fn hang_up(move wakers: std.sync.Channel<std.sync.InboxSignal>) { std.sync.Channel.close_drain(move wakers) { move waker => waker.release() } }
+
+priv fn end(move work: Work) needs { kafka.Host, std.sys.Threads } {
+    let Work { asks, net, meters, .. } = move work
+    asks.release()
+    release_meters(move meters)
+    kafka.net.Network.close(move net)
+}
+
+priv fn tell(asks: std.sync.Channel<Ask>, waker: std.sync.InboxSignal, move ask: Ask) {
+    if move asks.try_send(move ask) is .Err(refused) {
+        match move refused {
+            .Full(item) => drop_ask(move item)
+            .Closed(item) => drop_ask(move item)
+        }
+    }
+    let _ = waker.signal()
+}
+
+priv fn drop_ask(move ask: Ask) {
+    match move ask {
+        .Join { events, .. } => events.release()
+        .Leave(_) => {}
+        .Do(_) => {}
+    }
+}
+
+priv fn discard(move asks: std.sync.Channel<Ask>) { std.sync.Channel.close_drain(move asks) { move ask => drop_ask(move ask) } }
+
+priv fn stop(asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, move worker: std.sync.Mutex<std.sys.Thread<()>>) {
+    asks.close()
+    if wakers.try_recv() is .Ok(waker) {
+        let _ = waker.signal()
+        waker.release()
+    }
+    std.sys.Thread.join(std.sync.Mutex.into_inner(move worker))
+}
+
+priv linear struct Caller { number: u64, events: std.sync.Sink<Event> }
+
+priv fn serve(move work: Work) needs { kafka.Host, std.sys.Threads } {
+    let Work { asks, net, calls, meters } = move work
+    let callers: Vec<Caller> = []
+    while true {
+        let is_open = true
+        while true {
+            match move asks.try_recv() {
+                .Ok(ask) => match move ask {
+                    .Join { caller, events } => callers.push(Caller { number: caller, events: move events })
+                    .Leave(caller) => {
+                        calls.leave(caller)
+                        dismiss(mut callers, caller)
+                    }
+                    .Do(command) => calls.take(move command, mut net.cluster, kafka.net.now_ms())
+                }
+                .Err(e) => {
+                    is_open = !(e is .Closed)
+                    break
+                }
+            }
+        }
+        if !is_open { break }
+        let wait = calls.work(mut net.cluster, kafka.net.now_ms())
+        for one in move calls.take_events() {
+            let (caller, event) = move one
+            deliver(callers, caller, move event)
+        }
+        let now = kafka.net.now_ms()
+        let quiet = std.sync.Shared.with_mutex(meters, { mut m => m.step(mut net.cluster, now, std.sys.Clock.wall().ns / 1_000_000) })
+        net.turn(std.num.min<i64>(wait, quiet))
+        std.sync.Shared.with_mutex(meters, { mut m => m.hear(mut net.cluster, kafka.net.now_ms()) })
+    }
+    callers.drain_with({ move c => {
+        let Caller { events, .. } = move c
+        events.release()
+    } })
+    asks.release()
+    release_meters(move meters)
+    kafka.net.Network.close(move net)
+}
+
+priv fn dismiss(mut callers: Vec<Caller>, number: u64) {
+    let .Some(i) = callers.find_index({ c => c.number == number }) else { return }
+    if (try callers.swap_remove(i)) is .Ok(gone) {
+        let Caller { events, .. } = move gone
+        events.release()
+    }
+}
+
+/// A caller that no longer listens has left, or is about to.
+priv fn deliver(callers: Vec<Caller>, number: u64, move event: Event) {
+    for c in callers { if c.number == number { let _ = c.events.try_send(move event)
+        return
+    } }
+}

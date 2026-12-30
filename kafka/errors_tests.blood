@@ -1,0 +1,62 @@
+namespace kafka
+
+priv fn flag(b: bool) -> str { if b { "1" } else { "0" } }
+
+test "every exception has the parents, families and code that it has in Java" {
+    provide { std.sys.SystemFs } {
+        let rows: Vec<Vec<str>> = []
+        let names: Map<str, Kind> = Map.new()
+        for line in std.sys.Fs.read_text("kafka/testdata/errors.txt")?.lines() {
+            let parts = line.split("\t")
+            if parts[0] != "class" { continue }
+            let _ = names.insert(parts[1].clone(), KINDS[rows.len()])
+            rows.push(move parts)
+        }
+        assert rows.len() == KINDS.len()
+        assert rows.len() == 186
+        for i in 0..rows.len() {
+            let k = KINDS[i]
+            let row = rows[i]
+            assert row[1].ends_with(".${k.name()}") || row[1].ends_with("$$${k.name()}")
+            let parent: Option<Kind> = if row[2] == "-" { .None } else { names.lookup(row[2]) }
+            assert parent.is_some() == (row[2] != "-")
+            assert k.parent() == parent
+            // Java cannot make an abstract one, so it has no code there.
+            if row[3] == "false" { assert "$k ${Error { kind: k, message: "" }.code()}" == "$k ${row[4]}" }
+            let families = "${flag(k.is_api())}${flag(k.is_retriable())}${flag(k.is_refresh_retriable())}${flag(k.is_invalid_metadata())}${flag(k.is_application_recoverable())}${flag(k.is_authorization())}${flag(k.is_authentication())}"
+            assert "$k $families" == "$k ${row[5]}"
+        }
+    }
+}
+
+test "every code stands for the same exception and text as in Java, unknown ones too" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("kafka/testdata/errors.txt")?.lines() {
+            let row = line.split("\t")
+            if row[0] != "code" { continue }
+            let code = std.num.parse_i64(row[1])?.to_i16()
+            checked += 1
+            assert "$code ${code_name(code)}" == "$code ${row[2]}"
+            match error_of(code) {
+                .None => {
+                    assert code == 0
+                    assert row[3] == "-"
+                }
+                .Some(e) => {
+                    assert row[3].ends_with(".${e.kind.name()}")
+                    assert e.message == row[4]
+                }
+            }
+        }
+        assert checked == 206
+    }
+}
+
+test "the text of the broker replaces the usual one" {
+    let .Some(e) = error_with(29, .Some("no access to orders")) else { assert false; return }
+    assert "$e" == "TopicAuthorizationException: no access to orders"
+    assert e.code() == 29
+    assert error_with(0, .Some("ignored")).is_none()
+    assert "${Error { kind: .Wakeup, message: "" }}" == "WakeupException"
+}

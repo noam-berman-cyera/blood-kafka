@@ -1,0 +1,42 @@
+namespace kafka_compare
+
+/// The same steps as `java/Traffic.java`, to compare what both clients send.
+pub fn traffic(port: u16, prefix: str) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error } {
+    let common = [("bootstrap.servers", "localhost:$port"), ("linger.ms", "50")].to_vec()
+    provide { kafka.Producer.Live(with(common, [("client.id", "plain")])) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(with(common, [("client.id", "one"), ("acks", "1"), ("enable.idempotence", "false"), ("compression.type", "gzip")])) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(with(common, [("client.id", "none"), ("acks", "0"), ("enable.idempotence", "false")])) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(with(common, [("client.id", "new")])) } {
+        let _ = kafka.Producer.partitions_for("${prefix}made")?
+        let _ = kafka.Producer.send(kafka.record("${prefix}made", (), "x")?)?.get()?
+    }
+    provide { kafka.Producer.Live(with(common, [("client.id", "txn"), ("transactional.id", "${prefix}t")])) } {
+        kafka.Producer.init_transactions()?
+        kafka.Producer.begin_transaction()?
+        kafka.Producer.send(to("${prefix}a", 0, "one"))?.forget()
+        kafka.Producer.send(to("${prefix}b", 0, "two"))?.forget()
+        kafka.Producer.send_offsets([(kafka.cluster.TopicPartition { topic: "${prefix}b", partition: 0 }, kafka.consumer.OffsetAndMetadata { offset: 3, metadata: "note" })], kafka.consumer.GroupMetadata { group_id: "${prefix}g" })?
+        kafka.Producer.commit_transaction()?
+        kafka.Producer.begin_transaction()?
+        let _ = kafka.Producer.send(to("${prefix}a", 1, "three"))?.get()?
+        kafka.Producer.abort_transaction()?
+        kafka.Producer.begin_transaction()?
+        kafka.Producer.commit_transaction()?
+    }
+}
+
+priv fn with(common: Vec<(str, str)>, more: [(str, str)]) -> Vec<(str, str)> {
+    let all = common.clone()
+    for one in more { all.push(one.clone()) }
+    all
+}
+
+priv fn to(topic: str, partition: i32, value: str) -> kafka.Record {
+    kafka.Record { topic: topic.clone(), partition: .Some(partition), value: .Some(std.bytes.of_str(value)) }
+}
+
+priv fn five(topic: str) needs { kafka.Producer } fails { kafka.Error } {
+    for i in 0i32..5 { kafka.Producer.send(kafka.record(topic, "key$i", "value$i")?)?.forget() }
+    kafka.Producer.flush()
+    let _ = kafka.Producer.send(to(topic, 2, "last"))?.get()?
+}

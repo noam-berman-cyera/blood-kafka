@@ -1,0 +1,194 @@
+/// Requests that wait for their connection, and what comes back for them.
+namespace kafka.consumer
+
+/// What a request was for, and what its answer needs to be understood.
+pub enum Tag {
+    Fetch { node: i32, offsets: Map<kafka.cluster.TopicPartition, i64> }
+    EndSession { node: i32 }
+    Reset { asked: Vec<(kafka.cluster.TopicPartition, Reset)> }
+    Check { asked: Vec<(kafka.cluster.TopicPartition, Position)> }
+    Search { id: u64, asked: Vec<kafka.cluster.TopicPartition> }
+    Topics { id: u64 }
+    Coordinator
+    Join { was: Generation }
+    Sync { was: Generation }
+    Beat { was: Generation }
+    Leave
+    Commit { id: u64, was: Generation }
+    Committed { id: u64, epoch: i32 }
+    /// `is_ignored` is set when the member does not wait for the answer.
+    GroupBeat { is_ignored: bool }
+}
+
+pub enum Request {
+    Fetch { body: kafka.messages.FetchRequest, latest: i16 }
+    ListOffsets { body: kafka.messages.ListOffsetsRequest }
+    Epochs { body: kafka.messages.OffsetForLeaderEpochRequest }
+    Topics { body: kafka.messages.MetadataRequest }
+    Coordinator { group: str }
+    Join { body: kafka.messages.JoinGroupRequest }
+    Sync { body: kafka.messages.SyncGroupRequest }
+    Beat { body: kafka.messages.HeartbeatRequest }
+    Leave { group: str, member: str, reason: str }
+    Commit { body: kafka.messages.OffsetCommitRequest, latest: i16 }
+    Committed { body: kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup, latest: i16 }
+    GroupBeat { body: kafka.messages.ConsumerGroupHeartbeatRequest }
+}
+
+/// One for `anyone` waits until some broker can take it. `node` says only which one was looked at last.
+pub struct Outgoing { pub node: kafka.cluster.Node, pub what: Request, pub tag: Tag, pub since: i64, pub timeout_ms: i64, pub anyone: bool = false }
+
+pub enum Outcome {
+    Answered { frame: Vec<u8>, api: kafka.wire.Api, version: i16, correlation: i32 }
+    Failed { error: kafka.Error }
+}
+
+pub struct Incoming { pub tag: Tag, pub node: i32, pub sent_at: i64, pub at: i64, pub outcome: Outcome }
+
+pub struct Post {
+    priv waiting: Vec<Outgoing> = []
+    priv failed: Vec<Incoming> = []
+    /// How long each request waited that has left since the last look.
+    waits: Vec<i64> = []
+}
+
+pub fn Post.push(mut p: Post, move out: Outgoing) { p.waiting.push(move out) }
+
+/// Whether something ended without the network.
+pub fn Post.has_failed(p: Post) -> bool { p.failed.len() > 0 }
+
+pub fn Post.is_empty(p: Post) -> bool { p.waiting.len() == 0 }
+
+fn Post.size(p: Post) -> u64 { p.waiting.len() }
+
+/// Sends what can go now. A request for a broker that cannot be reached fails at once, as in Java.
+pub fn Post.send(mut p: Post, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    let left: Vec<Outgoing> = []
+    for given in std.mem.replace(mut p.waiting, []) {
+        let out = given.clone()
+        let has_node = true
+        if out.anyone {
+            if c.least_loaded(now).node is .Some(node) { out.node = node.clone() } else { has_node = false }
+        }
+        if has_node && c.ready(out.node, now) {
+            let sent = try { out.what.send(mut c, out, now)? }
+            if sent is .Err(e) { p.fail(out, e, now) } else { p.waits.push(now - out.since) }
+            continue
+        }
+        let phase = c.phase(out.node.id)
+        if !out.anyone && phase is .Some(.Refused) {
+            p.fail(out, c.refusal(out.node.id) ?? problem(.Disconnect, ""), now)
+        } else if !out.anyone && phase is .Some(.Lost) {
+            p.fail(out, problem(.Disconnect, ""), now)
+        } else if now - out.since >= out.timeout_ms {
+            p.fail(out, problem(.Timeout, "Failed to send request after ${out.timeout_ms} ms."), now)
+        } else {
+            left.push(out.clone())
+        }
+    }
+    p.waiting = left
+}
+
+/// What waits for any broker fails when the client closes.
+pub fn Post.end(mut p: Post, now: i64) {
+    let all = std.mem.replace(mut p.waiting, [])
+    for out in all { if out.anyone { p.fail(out, problem(.Disconnect, ""), now) } else { p.waiting.push(out.clone()) } }
+}
+
+priv fn Post.fail(mut p: Post, out: Outgoing, error: kafka.Error, now: i64) {
+    p.waits.push(now - out.since)
+    p.failed.push(Incoming { tag: out.tag.clone(), node: out.node.id, sent_at: now, at: now, outcome: .Failed { error: error.clone() } })
+}
+
+priv fn Request.send(r: Request, mut c: kafka.cluster.Cluster<Tag>, out: Outgoing, now: i64) fails { kafka.Error } {
+    match r {
+        .Fetch { body, latest } => put(mut c, out, body, kafka.messages.FetchRequest.API, "FETCH", kafka.messages.FetchRequest.API.min, latest, now)?
+        .ListOffsets { body } => put(mut c, out, body, kafka.messages.ListOffsetsRequest.API, "LIST_OFFSETS", kafka.messages.ListOffsetsRequest.API.min, kafka.messages.ListOffsetsRequest.API.max, now)?
+        .Epochs { body } => put(mut c, out, body, kafka.messages.OffsetForLeaderEpochRequest.API, "OFFSET_FOR_LEADER_EPOCH", 3, kafka.messages.OffsetForLeaderEpochRequest.API.max, now)?
+        .Topics { body } => put(mut c, out, body, kafka.messages.MetadataRequest.API, "METADATA", kafka.messages.MetadataRequest.API.min, kafka.messages.MetadataRequest.API.max, now)?
+        .Coordinator { group } => {
+            let api = kafka.messages.FindCoordinatorRequest.API
+            // The newer versions ask for several at once.
+            let body = if newest(c, out, api, "FIND_COORDINATOR", api.max)? >= 4 {
+                kafka.messages.FindCoordinatorRequest { coordinator_keys: [group.clone()] }
+            } else {
+                kafka.messages.FindCoordinatorRequest { key: group.clone() }
+            }
+            put(mut c, out, body, api, "FIND_COORDINATOR", api.min, api.max, now)?
+        }
+        .Join { body } => put(mut c, out, body, kafka.messages.JoinGroupRequest.API, "JOIN_GROUP", kafka.messages.JoinGroupRequest.API.min, kafka.messages.JoinGroupRequest.API.max, now)?
+        .Sync { body } => put(mut c, out, body, kafka.messages.SyncGroupRequest.API, "SYNC_GROUP", kafka.messages.SyncGroupRequest.API.min, kafka.messages.SyncGroupRequest.API.max, now)?
+        .Beat { body } => put(mut c, out, body, kafka.messages.HeartbeatRequest.API, "HEARTBEAT", kafka.messages.HeartbeatRequest.API.min, kafka.messages.HeartbeatRequest.API.max, now)?
+        .Leave { group, member, reason } => {
+            let api = kafka.messages.LeaveGroupRequest.API
+            let at = newest(c, out, api, "LEAVE_GROUP", api.max)?
+            let body = if at >= 3 {
+                kafka.messages.LeaveGroupRequest { group_id: group.clone(), members: [kafka.messages.LeaveGroupRequest.MemberIdentity { member_id: member.clone(), reason: .Some(reason.clone()) }] }
+            } else {
+                kafka.messages.LeaveGroupRequest { group_id: group.clone(), member_id: member.clone() }
+            }
+            put(mut c, out, body, api, "LEAVE_GROUP", api.min, api.max, now)?
+        }
+        .GroupBeat { body } => {
+            let api = kafka.messages.ConsumerGroupHeartbeatRequest.API
+            let at = newest(c, out, api, "CONSUMER_GROUP_HEARTBEAT", api.max)?
+            if at < 1 && body.subscribed_topic_regex is .Some(_) { fail problem(.UnsupportedVersion, "The cluster does not support resolution of SubscriptionPattern on version $at. It must be upgraded to version >= 1 to allow to subscribe to a SubscriptionPattern.") }
+            put(mut c, out, body, api, "CONSUMER_GROUP_HEARTBEAT", api.min, api.max, now)?
+        }
+        .Commit { body, latest } => put(mut c, out, body, kafka.messages.OffsetCommitRequest.API, "OFFSET_COMMIT", kafka.messages.OffsetCommitRequest.API.min, latest, now)?
+        .Committed { body, latest } => {
+            let api = kafka.messages.OffsetFetchRequest.API
+            let at = newest(c, out, api, "OFFSET_FETCH", latest)?
+            let request = if at >= 8 { kafka.messages.OffsetFetchRequest { groups: [body.clone()], require_stable: true } } else {
+                let topics: Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopic> = []
+                for t in body.topics ?? [] { topics.push(kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopic { name: t.name.clone(), partition_indexes: t.partition_indexes.clone() }) }
+                kafka.messages.OffsetFetchRequest { group_id: body.group_id.clone(), topics: .Some(topics), require_stable: at >= 7 }
+            }
+            put(mut c, out, request, api, "OFFSET_FETCH", api.min, latest, now)?
+        }
+    }
+}
+
+/// The version in which a request to this broker will go.
+priv fn newest(c: kafka.cluster.Cluster<Tag>, out: Outgoing, api: kafka.wire.Api, name: str, latest: i16) -> i16 fails { kafka.Error } {
+    c.version(out.node.id, api, name, api.min, latest) catch { e => fail lost_as(e) }
+}
+
+priv fn put<Q: kafka.wire.Request + kafka.wire.Message>(mut c: kafka.cluster.Cluster<Tag>, out: Outgoing, body: Q, api: kafka.wire.Api, name: str, oldest: i16, latest: i16, now: i64) fails { kafka.Error } {
+    let at = c.version(out.node.id, api, name, oldest, latest) catch { e => fail lost_as(e) }
+    c.send(out.node.id, body, kafka.cluster.Sending { version: at, timeout_ms: out.timeout_ms }, out.tag.clone(), now) catch { e => fail lost_as(e) }
+}
+
+priv fn lost_as(e: kafka.net.Error) -> kafka.Error {
+    match e {
+        .UnsupportedVersion { why } => problem(.UnsupportedVersion, why)
+        .Disconnected { .. } => problem(.Disconnect, "")
+        .TimedOut { waited_ms } => problem(.Timeout, "No answer in $waited_ms ms.")
+        .Protocol { why } => problem(.Schema, why)
+    }
+}
+
+/// Everything that ended since the last call.
+pub fn Post.take(mut p: Post, mut c: kafka.cluster.Cluster<Tag>) -> Vec<Incoming> {
+    let all = std.mem.replace(mut p.failed, [])
+    let ended = c.take_done()
+    ended.reverse()
+    while ended.len() > 0 {
+        let kafka.cluster.Done { tag, conn, api, version, correlation, sent_at, done_at, outcome } = ended.pop() catch { _ => break }
+        let result: Outcome = match move outcome {
+            .Answered { frame } => .Answered { frame: move frame, api, version, correlation }
+            .Sent => continue
+            .Lost { refused, .. } => .Failed { error: refused ?? problem(.Disconnect, "") }
+        }
+        all.push(Incoming { tag, node: conn, sent_at, at: done_at, outcome: result })
+    }
+    all
+}
+
+/// The answer as a message.
+pub fn read<R: kafka.wire.Message>(move outcome: Outcome) -> R fails { kafka.Error } {
+    match move outcome {
+        .Answered { frame, api, version, correlation } => kafka.net.decode<R>(move frame, api, version, correlation) catch { _ => fail problem(.Schema, "The answer cannot be read") }
+        .Failed { error } => fail error
+    }
+}

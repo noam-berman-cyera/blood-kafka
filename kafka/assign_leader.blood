@@ -1,0 +1,169 @@
+/// What a member does around an assignor: what it sends when it joins, how the leader checks the
+/// assignment, and when a change of the metadata calls for a new one.
+/// Derived from ConsumerCoordinator.java of Apache Kafka 4.4.0 (Apache License 2.0).
+namespace kafka.assign
+
+/// The protocols of a `JoinGroupRequest`: each assignor's name and this member's subscription for it.
+pub fn join_protocols(mine: Subscription) -> Vec<(str, Vec<u8>)> needs { Assignors } fails { kafka.Error } {
+    let protocols: Vec<(str, Vec<u8>)> = []
+    for offer in Assignors.offers() {
+        let user_data = Assignors.user_data(offer.name, mine.topics)?
+        let bytes = Subscription { user_data, ..mine.clone() }.encode(NEWEST_VERSION)?
+        protocols.push((offer.name.clone(), bytes))
+    }
+    protocols
+}
+
+/// The members of a `JoinGroupResponse` as the leader reads them.
+pub fn members_of(joined: [kafka.messages.JoinGroupResponse.JoinGroupResponseMember]) -> Vec<Member> fails { kafka.Error } {
+    let members: Vec<Member> = []
+    for one in joined {
+        let subscription = Subscription.decode(one.metadata)?
+        members.push(Member { id: one.member_id.clone(), subscription: Subscription { instance: one.group_instance_id.clone(), ..subscription } })
+    }
+    members
+}
+
+/// Every topic that some member wants, sorted. The leader needs the metadata of all of them.
+pub fn topics_of(members: [Member]) -> Vec<str> {
+    let topics: std.Set<str> = std.Set.new()
+    for m in members { for topic in m.subscription.topics { let _ = topics.insert(topic.clone()) } }
+    sorted(topics)
+}
+
+priv fn sorted(names: std.Set<str>) -> Vec<str> {
+    let all = names.items_view().to_vec()
+    all.sort_by { a, b => compare(a, b) }
+    all
+}
+
+/// What the leader sends in its `SyncGroupRequest`, in Java's order.
+pub struct Led {
+    pub assignments: Vec<(str, Vec<u8>)>
+    /// Topics that nobody wanted and a user's assignor gave out anyway. The leader has to watch
+    /// their metadata too, or their first appearance in it would start another rebalance.
+    pub added: Vec<str> = []
+    /// Topics that were wanted and that a user's assignor gave to nobody; Java warns about them.
+    pub unassigned: Vec<str> = []
+}
+
+/// Runs the assignor `name`, which the coordinator picked, and checks what it returns.
+/// `protocol` is the `common_protocol` of this member's assignors.
+pub fn lead(name: str, protocol: Option<Protocol>, topics: [kafka.partition.Topic], members: [Member]) -> Led needs { Assignors } fails { kafka.Error } {
+    let assigned = Assignors.assign(name, topics, members)?
+    // `cooperative-sticky` looks at the generations of the owned partitions itself.
+    if protocol == .Some(Protocol.Cooperative) && name != Strategy.CooperativeSticky.name() { check_cooperative(members, assigned)? }
+    let order = walk<u64>()
+    for i in 0..assigned.len() { order.put(i, hash_of(assigned[i].member)) }
+    let led = Led { assignments: [] }
+    for i in order.order_by({ a, b => compare(assigned[a].member, assigned[b].member) == .Less }) {
+        led.assignments.push((assigned[i].member.clone(), assigned[i].assignment.encode(NEWEST_VERSION)?))
+    }
+    if Strategy.named(name) is .Some(_) { return led }
+    let given: std.Set<str> = std.Set.new()
+    for one in assigned { for tp in one.assignment.partitions { let _ = given.insert(tp.topic.clone()) } }
+    let wanted = topics_of(members)
+    led.unassigned = wanted.filter { topic => !given.contains(topic) }
+    led.added = sorted(given).filter { topic => !wanted.contains(topic) }
+    led
+}
+
+/// With the cooperative protocol a partition may not go to a new member while another one still has it.
+pub fn check_cooperative(members: [Member], assigned: [Assigned]) fails { kafka.Error } {
+    let added: std.Set<TopicPartition> = std.Set.new()
+    let revoked: std.Set<TopicPartition> = std.Set.new()
+    for one in assigned {
+        let owner = members.find_index { m => m.id == one.member }
+        let .Some(i) = owner else { fail missing("The assignor gave partitions to ${one.member}, which is not in the group") }
+        let change = changes(members[i].subscription.owned, one.assignment.partitions)
+        for tp in change.added { let _ = added.insert(tp.clone()) }
+        for tp in change.revoked { let _ = revoked.insert(tp.clone()) }
+    }
+    for tp in added.items_view() {
+        if revoked.contains(tp) { fail illegal_state("Assignor supporting the COOPERATIVE protocol violates its requirements") }
+    }
+}
+
+/// What a new assignment changes for a member, sorted.
+@derive(Eq, Show)
+pub struct Changes { pub added: Vec<TopicPartition>, pub revoked: Vec<TopicPartition> }
+
+pub fn changes(owned: [TopicPartition], assigned: [TopicPartition]) -> Changes {
+    Changes { added: without(assigned, owned), revoked: without(owned, assigned) }
+}
+
+priv fn without(all: [TopicPartition], others: [TopicPartition]) -> Vec<TopicPartition> {
+    let gone: std.Set<TopicPartition> = std.Set.new()
+    for tp in others { let _ = gone.insert(tp.clone()) }
+    let left: Vec<TopicPartition> = []
+    for tp in all { if gone.insert(tp.clone()) { left.push(tp.clone()) } }
+    left.sort()
+    left
+}
+
+/// Reads what the coordinator answers to a `SyncGroupRequest`.
+pub fn received(bytes: Vec<u8>) -> Assignment fails { kafka.Error } {
+    if bytes.len() < 2 {
+        fail illegal_state("There are insufficient bytes available to read assignment from the sync-group response (actual byte size ${bytes.len()}) , this is not expected; it is possible that the leader's assign function is buggy and did not return any assignment for this member, or because static member is configured and the protocol is buggy hence did not get the assignment for this member")
+    }
+    Assignment.decode(bytes)?
+}
+
+/// Whether a member still wants all it got. If not, its subscription changed since it joined, and
+/// it has to join again. `wants` is the member's list of topics or its pattern.
+pub fn is_wanted(a: Assignment, wants: str -> bool) -> bool {
+    for tp in a.partitions { if !wants(tp.topic) { return false } }
+    true
+}
+
+/// What the leader remembers of the metadata it assigned with.
+pub struct Snapshot { priv version: i32, priv topics: std.Map<str, Vec<Racks>> }
+
+priv struct Racks {
+    /// The rack of each replica that is online and has one, with the broker's id.
+    online: Vec<(i32, str)>
+    offline: Vec<i32>
+}
+
+/// `watched` are the topics of the group, or of the member itself before it knows them.
+/// Racks count only if this client has one.
+pub fn Snapshot.of(version: i32, client_rack: Option<str>, watched: [str], topics: [kafka.partition.Topic]) -> Snapshot {
+    let found: std.Map<str, Vec<Racks>> = std.Map.new()
+    for name in watched {
+        let at = topics.find_index { t => t.name == name }
+        let partitions: Vec<Racks> = []
+        if at is .Some(i) {
+            for p in topics[i].partitions {
+                let racks = Racks { online: [], offline: [] }
+                if client_rack is .Some(_) {
+                    for node in p.replicas {
+                        if !node.online { racks.offline.push(node.id) } else if node.rack is .Some(rack) { racks.online.push((node.id, rack.clone())) }
+                    }
+                }
+                partitions.push(move racks)
+            }
+        }
+        found.insert(name.clone(), move partitions)
+    }
+    Snapshot { version, topics: found }
+}
+
+/// Whether an assignment made with `s` still fits `now`. A broker that is only offline changes
+/// nothing: a rack may be missing on one side if its broker is offline there.
+pub fn Snapshot.matches(s: Snapshot, now: Snapshot) -> bool {
+    if s.version == now.version { return true }
+    if s.topics.len() != now.topics.len() { return false }
+    for name in s.topics.keys_view() {
+        let (.Some(a), .Some(b)) = (s.topics.get_view(name), now.topics.get_view(name)) else { return false }
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !accounted(a[i], b[i]) || !accounted(b[i], a[i]) { return false } }
+    }
+    true
+}
+
+priv fn accounted(racks: Racks, other: Racks) -> bool {
+    for (id, rack) in racks.online {
+        if !(other.online.find_index({ o => o.1 == rack }) is .Some(_)) && !other.offline.contains(id) { return false }
+    }
+    true
+}

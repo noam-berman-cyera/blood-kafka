@@ -1,0 +1,204 @@
+/// What the answers to transactional requests mean.
+namespace kafka.producer
+
+const COORDINATOR_NOT_AVAILABLE: i16 = 15
+const NOT_COORDINATOR: i16 = 16
+const TRANSACTIONAL_ID_AUTHORIZATION: i16 = 53
+const GROUP_AUTHORIZATION: i16 = 30
+const INVALID_PRODUCER_EPOCH: i16 = 47
+const INVALID_TXN_STATE: i16 = 48
+const INVALID_PRODUCER_ID_MAPPING: i16 = 49
+const CONCURRENT_TRANSACTIONS: i16 = 51
+const OPERATION_NOT_ATTEMPTED: i16 = 55
+const PRODUCER_FENCED: i16 = 90
+const TRANSACTION_ABORTABLE: i16 = 120
+const FENCED_INSTANCE_ID: i16 = 82
+const UNKNOWN_MEMBER_ID: i16 = 25
+const ILLEGAL_GENERATION: i16 = 22
+const GROUP_ID_NOT_FOUND: i16 = 69
+const STALE_MEMBER_EPOCH: i16 = 113
+const UNSUPPORTED_FOR_MESSAGE_FORMAT: i16 = 43
+
+fn error_for(code: i16) -> kafka.Error { kafka.error_of(code) ?? failure(.Kafka, "") }
+
+fn Producer.handle_transaction<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, done: kafka.cluster.Done<Tag>, now: i64) {
+    let taken = std.mem.replace(mut p.asked, .None)
+    let .Some(request) = move taken else { return }
+    let .Answered { frame } = done.outcome else {
+        if p.coordinator_of(request) is .Some((kind, key)) { p.find_coordinator(kind, key) }
+        return p.again(move request)
+    }
+    try {
+        match request.ask.clone() {
+            .Find { kind, key } => p.found(request, kind, key, kafka.net.decode<kafka.messages.FindCoordinatorResponse>(frame.clone(), done.api, done.version, done.correlation)?, done.version)
+            .Init { is_bump, .. } => p.initialized(request, is_bump, kafka.net.decode<kafka.messages.InitProducerIdResponse>(frame.clone(), done.api, done.version, done.correlation)?)
+            .AddPartitions { .. } => p.partitions_added(request, kafka.net.decode<kafka.messages.AddPartitionsToTxnResponse>(frame.clone(), done.api, done.version, done.correlation)?)
+            .AddOffsets { offsets, group, identity } => {
+                let r = kafka.net.decode<kafka.messages.AddOffsetsToTxnResponse>(frame.clone(), done.api, done.version, done.correlation)?
+                if r.error_code == 0 {
+                    p.txn.enqueue(.CommitOffsets { identity, offsets, group }, request.ticket)
+                    p.txn.has_started = true
+                } else if r.error_code == GROUP_AUTHORIZATION { p.abortable(request, no_access_to_group(group.group_id)) } else {
+                    p.judge(request, r.error_code, "AddOffsetsToTxnResponse: ", "Unexpected error in ")
+                }
+            }
+            .CommitOffsets { offsets, group, identity } => p.offsets_committed(request, identity, offsets, group, kafka.net.decode<kafka.messages.TxnOffsetCommitResponse>(frame.clone(), done.api, done.version, done.correlation)?, done.version)
+            .End { commit, .. } => p.transaction_ended(request, commit, kafka.net.decode<kafka.messages.EndTxnResponse>(frame.clone(), done.api, done.version, done.correlation)?)
+        }
+    } catch { _ => {
+        cluster.close(done.conn, now)
+        p.again(request.clone())
+    } }
+}
+
+fn listed(names: [str]) -> str {
+    let out = ""
+    for name in names { out = if out == "" { name.clone() } else { "$out, $name" } }
+    out
+}
+
+fn no_access_to_group(group: str) -> kafka.Error { failure(.GroupAuthorization, "Not authorized to access group: $group") }
+
+/// The errors that mean the same for most requests to the coordinator of a transaction.
+fn Producer.judge<W: std.Storable>(mut p: Producer<W>, request: Pending, code: i16, what: str, unexpected: str) {
+    let error = error_for(code)
+    if code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR {
+        p.find_coordinator(FOR_TRANSACTION, p.options.transactional_id.clone() ?? "")
+        return p.again(request.clone())
+    }
+    if error.kind.is_retriable() { return p.again(request.clone()) }
+    if code == INVALID_PRODUCER_EPOCH || code == PRODUCER_FENCED { return p.fatal(request, error_for(PRODUCER_FENCED)) }
+    if code == TRANSACTIONAL_ID_AUTHORIZATION || code == INVALID_TXN_STATE || code == INVALID_PRODUCER_ID_MAPPING { return p.fatal(request, error) }
+    if code == UNKNOWN_PRODUCER_ID { return p.abortable_if_possible(request, error) }
+    if code == TRANSACTION_ABORTABLE { return p.abortable(request, error) }
+    p.fatal(request, failure(.Kafka, "$unexpected$what${error.message}"))
+}
+
+fn Producer.initialized<W: std.Storable>(mut p: Producer<W>, request: Pending, is_bump: bool, r: kafka.messages.InitProducerIdResponse) {
+    match r.error_code {
+        0 => {
+            p.txn.identity = Identity { id: r.producer_id, epoch: r.producer_epoch }
+            p.move_to(.Ready)
+            if is_bump { for lane in 0u64..p.lanes.len() { p.forget_numbers(lane) } }
+            p.txn.settle(request.ticket, .None)
+        }
+        TRANSACTIONAL_ID_AUTHORIZATION | CLUSTER_AUTHORIZATION => p.abortable(request, error_for(r.error_code))
+        INVALID_TXN_STATE | INVALID_PRODUCER_ID_MAPPING | UNKNOWN_PRODUCER_ID => p.fatal(request, failure(.Kafka, "Unexpected error in InitProducerIdResponse; ${error_for(r.error_code).message}"))
+        _ => p.judge(request, r.error_code, "InitProducerIdResponse; ", "Unexpected error in ")
+    }
+}
+
+/// How long to wait when the last transaction is still being written, at the start of a new one.
+const NEXT_TRANSACTION_WAIT_MS: i64 = 20
+
+fn Producer.partitions_added<W: std.Storable>(mut p: Producer<W>, request: Pending, r: kafka.messages.AddPartitionsToTxnResponse) {
+    let denied: Vec<str> = []
+    let has_other = false
+    let all: Vec<kafka.cluster.TopicPartition> = []
+    let shown: Vec<str> = []
+    for topic in r.results_by_topic_v3_and_below {
+        for one in topic.results_by_partition {
+            let code = one.partition_error_code
+            all.push(kafka.cluster.TopicPartition { topic: topic.name.clone(), partition: one.partition_index })
+            shown.push("${topic.name}-${one.partition_index}=${kafka.code_name(code)}")
+            if code == 0 { continue }
+            if code == CONCURRENT_TRANSACTIONS {
+                let next = request.clone()
+                next.wait_ms = if p.txn.partitions.len() == 0 { std.num.min<i64>(NEXT_TRANSACTION_WAIT_MS, p.options.retry.first_ms) } else { p.options.retry.first_ms }
+                return p.repeat(move next)
+            }
+            if code == TOPIC_AUTHORIZATION { if !denied.contains(topic.name) { denied.push(topic.name.clone()) } }
+            else if code == OPERATION_NOT_ATTEMPTED { has_other = true }
+            else if is_judged(code) { return p.judge(request, code, "", "") }
+            else { has_other = true }
+        }
+    }
+    p.txn.asked_partitions.retain({ tp => !all.contains(tp) })
+    if denied.len() > 0 { return p.abortable(request, failure(.TopicAuthorization, "Not authorized to access topics: [${listed(denied)}]")) }
+    if has_other { return p.abortable(request, failure(.Kafka, "Could not add partitions to transaction due to errors: {${listed(shown)}}")) }
+    for tp in all { if !p.txn.partitions.contains(tp) { p.txn.partitions.push(tp.clone()) } }
+    p.txn.has_started = true
+    p.txn.settle(request.ticket, .None)
+}
+
+/// Whether `judge` has an answer of its own for this code.
+fn is_judged(code: i16) -> bool {
+    match code {
+        INVALID_PRODUCER_EPOCH | PRODUCER_FENCED | TRANSACTIONAL_ID_AUTHORIZATION | INVALID_TXN_STATE | INVALID_PRODUCER_ID_MAPPING | UNKNOWN_PRODUCER_ID | TRANSACTION_ABORTABLE => true
+        _ => error_for(code).kind.is_retriable()
+    }
+}
+
+fn Producer.found<W: std.Storable>(mut p: Producer<W>, request: Pending, kind: i8, key: str, r: kafka.messages.FindCoordinatorResponse, version: i16) {
+    let one = if version >= 4 {
+        if r.coordinators.len() != 1 { return p.fatal(request, failure(.IllegalState, "Group coordinator lookup failed: Invalid response containing more than a single coordinator")) }
+        r.coordinators[0].clone()
+    } else {
+        kafka.messages.FindCoordinatorResponse.Coordinator { key: key.clone(), node_id: r.node_id, host: r.host.clone(), port: r.port, error_code: r.error_code, error_message: r.error_message.clone() }
+    }
+    if one.error_code == 0 {
+        let node = kafka.cluster.Node { id: one.node_id, host: one.host.clone(), port: one.port }
+        if kind == FOR_GROUP { p.txn.group_coordinator = .Some(node) } else { p.txn.coordinator = .Some(node) }
+        return
+    }
+    let error = error_for(one.error_code)
+    if error.kind.is_retriable() { return p.again(request.clone()) }
+    match one.error_code {
+        TRANSACTIONAL_ID_AUTHORIZATION => p.fatal(request, error)
+        GROUP_AUTHORIZATION => p.abortable(request, no_access_to_group(key))
+        TRANSACTION_ABORTABLE => p.abortable(request, error)
+        _ => p.fatal(request, failure(.Kafka, "Could not find a coordinator with type ${if kind == FOR_GROUP { "GROUP" } else { "TRANSACTION" }} with key $key due to unexpected error: ${one.error_message ?? "null"}"))
+    }
+}
+
+fn Producer.transaction_ended<W: std.Storable>(mut p: Producer<W>, request: Pending, commit: bool, r: kafka.messages.EndTxnResponse) {
+    if r.error_code == 0 {
+        if r.producer_id != -1 {
+            p.txn.identity = Identity { id: r.producer_id, epoch: r.producer_epoch }
+            for lane in 0u64..p.lanes.len() { p.forget_numbers(lane) }
+        }
+        p.clear_transaction()
+        return p.txn.settle(request.ticket, .None)
+    }
+    if !commit && r.error_code == TRANSACTION_ABORTABLE {
+        return p.fatal(request, kafka.Error { kind: .Kafka, message: "Failed to abort transaction", cause: "${error_for(r.error_code)}" })
+    }
+    p.judge(request, r.error_code, "EndTxnResponse: ", "Unhandled error in ")
+}
+
+fn Producer.offsets_committed<W: std.Storable>(mut p: Producer<W>, request: Pending, identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata, r: kafka.messages.TxnOffsetCommitResponse, version: i16) {
+    let left = offsets.clone()
+    let looks_again = false
+    for topic in r.topics {
+        for one in topic.partitions {
+            let code = one.error_code
+            let error = error_for(code)
+            if code == 0 {
+                left.retain({ o => {
+                    let is_topic = if version >= 6 { p.known.topic(o.0.topic) is .Some(t) && t.id == topic.topic_id } else { o.0.topic == topic.name }
+                    !(is_topic && o.0.partition == one.partition_index)
+                } })
+                continue
+            }
+            if code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR || code == REQUEST_TIMED_OUT {
+                if !looks_again { p.find_coordinator(FOR_GROUP, group.group_id) }
+                looks_again = true
+                continue
+            }
+            if error.kind.is_retriable() { continue }
+            return match code {
+                GROUP_AUTHORIZATION => p.abortable(request, no_access_to_group(group.group_id))
+                FENCED_INSTANCE_ID | TRANSACTION_ABORTABLE => p.abortable(request, error)
+                UNKNOWN_MEMBER_ID | ILLEGAL_GENERATION | GROUP_ID_NOT_FOUND | STALE_MEMBER_EPOCH =>
+                    p.abortable(request, failure(.CommitFailed, "Transaction offset Commit failed due to consumer group metadata mismatch: ${error.message}"))
+                INVALID_PRODUCER_EPOCH | PRODUCER_FENCED => p.fatal(request, error_for(PRODUCER_FENCED))
+                TRANSACTIONAL_ID_AUTHORIZATION | UNSUPPORTED_FOR_MESSAGE_FORMAT => p.fatal(request, error)
+                _ => p.fatal(request, failure(.Kafka, "Unexpected error in TxnOffsetCommitResponse: ${error.message}"))
+            }
+        }
+    }
+    if left.len() == 0 { return p.txn.settle(request.ticket, .None) }
+    let next = request.clone()
+    next.ask = .CommitOffsets { identity, offsets: offsets.clone(), group: group.clone() }
+    p.again(move next)
+}

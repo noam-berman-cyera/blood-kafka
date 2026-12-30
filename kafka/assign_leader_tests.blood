@@ -1,0 +1,183 @@
+namespace kafka.assign
+
+priv fn tp(topic: str, partition: i32) -> TopicPartition { TopicPartition { topic: topic.clone(), partition } }
+
+priv fn failure<T>(result: Result<T, kafka.Error>) -> Option<kafka.Kind> {
+    match result { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+}
+
+priv fn some_replicas(mut d: kafka.javarandom.Dice) -> Vec<Vec<u64>> {
+    let made: Vec<Vec<u64>> = []
+    for _ in 0..d.below(4) {
+        let brokers: Vec<u64> = []
+        for _ in 0..1 + d.below(3) { brokers.push(d.below(9)) }
+        made.push(brokers)
+    }
+    made
+}
+
+/// Brokers 0 to 5 are on racks 0 to 2, 6 has none, 7 and 8 are offline 1 and 2.
+priv fn broker(b: u64) -> kafka.partition.Node {
+    if b > 6 { return kafka.partition.Node { id: b.to_i32() - 6, online: false } }
+    kafka.partition.Node { id: b.to_i32(), rack: if b == 6 { .None } else { .Some("r${b % 3}") } }
+}
+
+priv fn snapshot(rack: Option<str>, watched: Vec<str>, shape: Vec<Vec<Vec<u64>>>, version: u64) -> Snapshot {
+    let topics: Vec<kafka.partition.Topic> = []
+    for t in 0..shape.len() {
+        let partitions: Vec<kafka.partition.Partition> = []
+        for p in 0..shape[t].len() {
+            partitions.push(kafka.partition.Partition { id: p.to_i32(), replicas: [broker(b) for b in shape[t][p]] })
+        }
+        topics.push(kafka.partition.Topic { name: "t$t", partitions })
+    }
+    Snapshot.of(version.to_i32(), rack, watched, topics)
+}
+
+/// One cooperative assignment, right or wrong, and the result of the check.
+priv fn checked(mut d: kafka.javarandom.Dice) -> str {
+    let count = 1 + d.below(4)
+    let owned: Vec<Vec<TopicPartition>> = Vec.filled(count, [])
+    for p in 0i32..6 { if d.one(2) { owned[d.below(count)].push(tp("t", p)) } }
+    let names: Vec<str> = []
+    for m in 0..count { if !d.one(9) { names.push("m$m") } }
+    if d.one(20) { names.push("stranger") }
+    let given: Vec<Vec<TopicPartition>> = Vec.filled(names.len(), [])
+    if !names.is_empty() {
+        for p in 0i32..6 {
+            let owner = owned.find_index({ held => held.contains(tp("t", p)) })
+            let to: Option<str> = if owner is .Some(m) && !d.one(8) {
+                .Some("m$m")
+            } else if owner is .Some(_) && !d.one(3) {
+                .None
+            } else {
+                .Some(names[d.below(names.len())].clone())
+            }
+            if to is .Some(name) && names.find_index({ n => n == name }) is .Some(at) { given[at].push(tp("t", p)) }
+        }
+    }
+    let members = [Member { id: "m$m", subscription: Subscription { topics: ["t"], owned: owned[m].clone() } } for m in 0..count]
+    let assigned = [Assigned { member: names[i].clone(), assignment: Assignment { partitions: given[i].clone() } } for i in 0..names.len()]
+    check_cooperative(members, assigned) catch { e => return "c ${e.kind.name()}" }
+    "c ok"
+}
+
+/// The metadata before and after a change, and whether each fits the other.
+priv fn compared(mut d: kafka.javarandom.Dice) -> str {
+    let rack: Option<str> = if d.one(4) { .None } else { .Some("r0") }
+    let shape: Vec<Vec<Vec<u64>>> = []
+    for _ in 0..1 + d.below(3) { shape.push(some_replicas(mut d)) }
+    let topics = ["t$t" for t in 0..shape.len()]
+    let before = snapshot(rack, topics, shape, d.below(3))
+    match d.below(4) {
+        0 => {
+            let t = d.below(shape.len())
+            shape[t] = some_replicas(mut d)
+        }
+        1 => if topics.len() > 1 {
+            let gone = "t${d.below(topics.len())}"
+            topics.retain { t => t != gone }
+        }
+        _ => {
+            let t = d.below(shape.len())
+            if !shape[t].is_empty() {
+                let p = d.below(shape[t].len())
+                let r = d.below(shape[t][p].len())
+                shape[t][p][r] = d.below(9)
+            }
+        }
+    }
+    let after = snapshot(rack, topics, shape, d.below(3))
+    "m ${before.matches(after)} ${after.matches(before)}"
+}
+
+test "1,000 cooperative assignments are checked and 1,000 changes of metadata compared as in Java" {
+    provide { std.sys.SystemFs } {
+        let rows = std.sys.Fs.read_text("kafka/testdata/assign_checks.txt")?.lines()
+        assert rows.len() == 2000
+        let d = kafka.javarandom.Dice.new(5)
+        for i in 0u64..1000 { assert "$i ${checked(mut d)}" == "$i ${rows[i]}" }
+        for i in 1000u64..2000 { assert "$i ${compared(mut d)}" == "$i ${rows[i]}" }
+    }
+}
+
+test "partition.assignment.strategy takes Kafka's class names" {
+    let names = ["RangeAssignor", "RoundRobinAssignor", "StickyAssignor", "CooperativeStickyAssignor"]
+    let found = strategies(["org.apache.kafka.clients.consumer.$name" for name in names])?
+    assert [s.name() for s in found] == ["range", "roundrobin", "sticky", "cooperative-sticky"]
+    assert failure(try { strategies(["com.example.Mine"])? }) == .Some(kafka.Kind.Config)
+    let one = Strategy.Range.class_name()
+    assert failure(try { strategies([one.clone(), one])? }) == .Some(kafka.Kind.Kafka)
+}
+
+test "a consumer uses the most advanced protocol that all its assignors support" {
+    let both = Strategy.CooperativeSticky.offer()
+    let eager = Strategy.Range.offer()
+    assert common_protocol([])? == .None
+    assert common_protocol([both.clone()])? == .Some(Protocol.Cooperative)
+    assert common_protocol([both, eager.clone()])? == .Some(Protocol.Eager)
+    let only = Offer { name: "only", protocols: [.Cooperative], version: 0 }
+    assert failure(try { common_protocol([eager, only])? }) == .Some(kafka.Kind.IllegalArgument)
+}
+
+/// Gives everything to the first member, and a partition of a topic that nobody asked for.
+priv layer Greedy: Assignors needs { Assignors } {
+    fn offers() -> Vec<Offer> {
+        let all = Assignors.offers()
+        all.push(Offer { name: "greedy", protocols: [.Eager], version: 0 })
+        all
+    }
+    fn user_data(name: str, topics: [str]) -> Option<Vec<u8>> fails { kafka.Error } {
+        if name == "greedy" { return .Some([7]) }
+        Assignors.user_data(name, topics)?
+    }
+    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
+        if name != "greedy" { return Assignors.assign(name, topics, members)? }
+        let all = [Assigned { member: m.id.clone(), assignment: Assignment { partitions: [] } } for m in members]
+        for p in topics[0].partitions { all[0].assignment.partitions.push(TopicPartition { topic: topics[0].name.clone(), partition: p.id }) }
+        all[0].assignment.partitions.push(tp("extra", 0))
+        all
+    }
+    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error } {
+        if name != "greedy" { Assignors.on_assignment(name, assignment, generation)? }
+    }
+}
+
+priv fn topic(name: str, count: i32) -> kafka.partition.Topic {
+    kafka.partition.Topic { name: name.clone(), partitions: [kafka.partition.Partition { id: p } for p in 0..count] }
+}
+
+test "a user's assignor works beside the built-in ones" {
+    provide { Assignors.Of([.Range]), Greedy } {
+        let joined = join_protocols(Subscription { topics: ["a", "b"] })?
+        assert [name.clone() for (name, _) in joined] == ["range", "greedy"]
+        assert Subscription.decode(joined[0].1)?.user_data == .None
+        assert Subscription.decode(joined[1].1)?.user_data == .Some([7])
+
+        let members = [Member { id: id.clone(), subscription: Subscription { topics: ["a", "b"] } } for id in ["one", "two"]]
+        let topics = [topic("a", 2), topic("b", 1)]
+        let led = lead("greedy", common_protocol(Assignors.offers())?, topics, members)?
+        assert led.added == ["extra"] && led.unassigned == ["b"]
+        for (id, bytes) in led.assignments {
+            let want: Vec<TopicPartition> = if id == "one" { [tp("a", 0), tp("a", 1), tp("extra", 0)] } else { [] }
+            assert received(bytes)?.partitions == want
+        }
+
+        led = lead("range", .Some(Protocol.Eager), topics, members)?
+        assert led.added.is_empty() && led.unassigned.is_empty()
+        for (id, bytes) in led.assignments {
+            let want: Vec<TopicPartition> = if id == "one" { [tp("a", 0), tp("b", 0)] } else { [tp("a", 1)] }
+            assert received(bytes)?.partitions == want
+        }
+        assert failure(try { lead("nobody", .None, topics, members)? }) == .Some(kafka.Kind.IllegalState)
+    }
+}
+
+test "a member sees what changed, what it no longer wants, and an answer without an assignment" {
+    let change = changes([tp("a", 0), tp("b", 1)], [tp("b", 1), tp("c", 2), tp("a", 3)])
+    assert change == Changes { added: [tp("a", 3), tp("c", 2)], revoked: [tp("a", 0)] }
+    let a = Assignment { partitions: [tp("a", 0), tp("b", 0)] }
+    assert is_wanted(a, { _ => true })
+    assert !is_wanted(a, { topic => topic == "a" })
+    assert failure(try { received([])? }) == .Some(kafka.Kind.IllegalState)
+}

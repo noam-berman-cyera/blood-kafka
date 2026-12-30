@@ -1,0 +1,22 @@
+namespace kafka.security
+
+priv fn opened(cipher: BlockCipher, sealed: str) -> str {
+    let bytes = std.enc.hex_decode_vec(sealed) ?? []
+    let block = match cipher { .Aes(a) => a.open_block(bytes, 0), .Rc2(c) => c.open_block(bytes, 0) }
+    std.enc.hex_str([b.to_u8() for b in block])
+}
+
+test "AES opens the examples of FIPS 197" {
+    for (size, sealed) in [(16u64, "69c4e0d86a7b0430d8cdb78070b4c55a"), (24u64, "dda97ca4864cdfe06eaf70a0ec0d7191"), (32u64, "8ea2b7ca516745bfeafc49904b496089")] {
+        let key: Vec<u8> = [i.to_u8() for i in 0..size]
+        assert opened(.Aes { a: Aes.of(key) }, sealed) == "00112233445566778899aabbccddeeff"
+    }
+}
+
+test "RC2 opens an example of RFC 2268" {
+    let table = std.enc.hex_decode_vec(RC2_TABLE)?
+    table.sort()
+    assert table == [i.to_u8() for i in 0..256]
+    let key = std.enc.hex_decode_vec("88bca90e90875a7f0f79c384627bafb2")?
+    assert opened(.Rc2 { c: Rc2.of(key) }, "2269552ab0f85ca6") == "0000000000000000"
+}

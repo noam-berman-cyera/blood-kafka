@@ -1,0 +1,93 @@
+/// The bytes in which members tell the leader what they want, and the leader tells them what they
+/// get: a version, then `ConsumerProtocolSubscription` or `ConsumerProtocolAssignment`.
+///
+/// A newer version than this client knows is read as the newest known one, since later versions
+/// only add fields at the end.
+/// The error texts are from ConsumerProtocol.java of Apache Kafka 4.4.0 (Apache License 2.0).
+namespace kafka.assign
+
+pub const PROTOCOL_TYPE: str = "consumer"
+pub const NEWEST_VERSION: i16 = 3
+
+priv fn schema(message: str) -> kafka.Error { kafka.Error { kind: .Schema, message: message.clone() } }
+
+priv fn usable(version: i16, what: str) -> i16 fails { kafka.Error } {
+    if version < 0 { fail schema("Unsupported $what version: $version") }
+    std.num.min<i16>(version, NEWEST_VERSION)
+}
+
+priv fn prefixed<M: kafka.wire.Message>(m: M, version: i16) -> Vec<u8> fails { kafka.Error } {
+    let out = kafka.wire.Writer.new()
+    out.int16(version)
+    kafka.wire.Message.put(m, version, mut out) catch { e => fail schema("$e") }
+    kafka.wire.Writer.into_vec(move out)
+}
+
+pub fn Subscription.encode(s: Subscription, version: i16) -> Vec<u8> fails { kafka.Error } {
+    let used = usable(version, "subscription")?
+    let topics = s.topics.clone()
+    topics.sort_by { a, b => compare(a, b) }
+    let owned = s.owned.clone()
+    owned.sort()
+    let grouped: Vec<kafka.messages.ConsumerProtocolSubscription.TopicPartition> = []
+    for tp in owned {
+        let last = grouped.len()
+        if last > 0 && grouped[last - 1].topic == tp.topic {
+            grouped[last - 1].partitions.push(tp.partition)
+        } else {
+            grouped.push(kafka.messages.ConsumerProtocolSubscription.TopicPartition { topic: tp.topic.clone(), partitions: [tp.partition] })
+        }
+    }
+    prefixed(kafka.messages.ConsumerProtocolSubscription {
+        topics
+        user_data: s.user_data.clone()
+        owned_partitions: grouped
+        generation_id: std.num.max<i32>(s.generation ?? -1, -1)
+        rack_id: s.rack.clone()
+    }, used)?
+}
+
+/// Splits the version off and reads the rest in the version that this client uses for it.
+priv fn read_prefixed<M: kafka.wire.Message>(bytes: Vec<u8>, what: str) -> M fails { kafka.Error } {
+    let data = kafka.wire.Reader.of(bytes.clone())
+    let version = data.int16() catch { _ => fail schema("Buffer underflow while parsing consumer protocol's header") }
+    let used = usable(version, what)?
+    kafka.wire.Message.take<M>(mut data, used) catch { _ => fail schema("Malformed consumer protocol $what") }
+}
+
+/// The instance id is not among these bytes; the coordinator sends it beside them.
+pub fn Subscription.decode(bytes: Vec<u8>) -> Subscription fails { kafka.Error } {
+    let m = read_prefixed<kafka.messages.ConsumerProtocolSubscription>(bytes, "subscription")?
+    let owned: Vec<TopicPartition> = []
+    for one in m.owned_partitions {
+        for partition in one.partitions { owned.push(TopicPartition { topic: one.topic.clone(), partition }) }
+    }
+    Subscription {
+        topics: m.topics
+        user_data: m.user_data
+        owned
+        generation: if m.generation_id < 0 { .None } else { .Some(m.generation_id) }
+        rack: if (m.rack_id ?? "").is_empty() { .None } else { m.rack_id }
+    }
+}
+
+pub fn Assignment.encode(a: Assignment, version: i16) -> Vec<u8> fails { kafka.Error } {
+    let used = usable(version, "assignment")?
+    let by_topic: std.Map<str, Vec<i32>> = std.Map.new()
+    for tp in a.partitions { by_topic.push_entry(tp.topic.clone(), tp.partition) }
+    prefixed(kafka.messages.ConsumerProtocolAssignment {
+        assigned_partitions: [
+            kafka.messages.ConsumerProtocolAssignment.TopicPartition { topic, partitions } for (topic, partitions) in move by_topic.into_entries()
+        ]
+        user_data: a.user_data.clone()
+    }, used)?
+}
+
+pub fn Assignment.decode(bytes: Vec<u8>) -> Assignment fails { kafka.Error } {
+    let m = read_prefixed<kafka.messages.ConsumerProtocolAssignment>(bytes, "assignment")?
+    let partitions: Vec<TopicPartition> = []
+    for one in m.assigned_partitions {
+        for partition in one.partitions { partitions.push(TopicPartition { topic: one.topic.clone(), partition }) }
+    }
+    Assignment { partitions, user_data: m.user_data }
+}

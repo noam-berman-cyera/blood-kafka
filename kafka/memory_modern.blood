@@ -1,0 +1,257 @@
+/// Consumer groups of the cluster in memory with the new protocol (`group.protocol=consumer`): the brokers share the partitions out.
+/// A group is of one protocol at a time: members of both cannot be in it together, as they can in a real cluster.
+namespace kafka.memory
+
+struct ModernGroup {
+    id: str
+    epoch: i32 = 0
+    members: Vec<ModernMember> = []
+    /// The topics and their partitions when they were last shared out.
+    shape: Vec<(kafka.wire.Uuid, u64)> = []
+}
+
+@derive(Copy, Eq)
+enum Step {
+    Stable
+    /// It has to give partitions up first.
+    Revoking
+    /// Partitions that it will get are still with others.
+    Waiting
+}
+
+struct ModernMember {
+    id: str
+    instance: Option<str>
+    epoch: i32 = 0
+    previous: i32 = 0
+    topics: Vec<str> = []
+    pattern: str = ""
+    assignor: str = ""
+    step: Step = .Stable
+    held: Vec<(kafka.wire.Uuid, i32)> = []
+    revoking: Vec<(kafka.wire.Uuid, i32)> = []
+    target: Vec<(kafka.wire.Uuid, i32)> = []
+    rebalance_ms: i32 = 45_000
+    seen_at: i64
+    revokes_until: i64 = 0
+}
+
+const GONE_FOR_NOW: i32 = -2
+const UNRELEASED_INSTANCE: i16 = 111
+const UNKNOWN_ASSIGNOR: i16 = 112
+const BAD_PATTERN: i16 = 128
+
+fn Broker.member_heartbeat(mut b: Broker, call: Call, q: kafka.messages.ConsumerGroupHeartbeatRequest) -> kafka.messages.ConsumerGroupHeartbeatResponse {
+    if call.code != 0 { return kafka.messages.ConsumerGroupHeartbeatResponse { error_code: call.code } }
+    if b.groups.classic.any({ g => g.id == q.group_id && g.members.len() > 0 }) { return kafka.messages.ConsumerGroupHeartbeatResponse { error_code: NO_GROUP } }
+    let g = if b.groups.modern.find_index({ g => g.id == q.group_id }) is .Some(i) { i } else {
+        b.groups.modern.push(ModernGroup { id: q.group_id.clone() })
+        b.groups.modern.len() - 1
+    }
+    let session_ms = b.groups.session_ms
+    let before = b.groups.modern[g].members.len()
+    b.groups.modern[g].members.retain({ m => m.seen_at + session_ms > call.now && (m.step != .Revoking || m.revokes_until > call.now) })
+    if b.groups.modern[g].members.len() != before { b.share_out(g) }
+    let answer = if q.member_epoch < 0 { b.member_leaves(g, q, call.now) } else { b.member_stays(g, q, call.now) }
+    match move answer {
+        .Ok(out) => out
+        .Err(code) => kafka.messages.ConsumerGroupHeartbeatResponse { error_code: code }
+    }
+}
+
+fn Broker.member_leaves(mut b: Broker, g: u64, q: kafka.messages.ConsumerGroupHeartbeatRequest, now: i64) -> Result<kafka.messages.ConsumerGroupHeartbeatResponse, i16> {
+    let i = match b.groups.modern[g].place(q) { .Ok(i) => i, .Err(code) => return .Err(code) }
+    if q.member_epoch == GONE_FOR_NOW && q.instance_id.is_some() {
+        b.groups.modern[g].members[i].epoch = GONE_FOR_NOW
+        b.groups.modern[g].members[i].seen_at = now
+    } else {
+        let _ = b.groups.modern[g].members.remove(i) catch { _ => return .Err(UNKNOWN_MEMBER) }
+        b.share_out(g)
+    }
+    .Ok(kafka.messages.ConsumerGroupHeartbeatResponse { member_id: .Some(q.member_id.clone()), member_epoch: q.member_epoch })
+}
+
+fn ModernGroup.place(g: ModernGroup, q: kafka.messages.ConsumerGroupHeartbeatRequest) -> Result<u64, i16> {
+    if q.instance_id.is_some() {
+        let .Some(i) = g.members.find_index({ m => m.instance == q.instance_id }) else { return .Err(UNKNOWN_MEMBER) }
+        return if g.members[i].id == q.member_id { .Ok(i) } else { .Err(FENCED_INSTANCE) }
+    }
+    if g.members.find_index({ m => m.id == q.member_id }) is .Some(i) { .Ok(i) } else { .Err(UNKNOWN_MEMBER) }
+}
+
+fn Broker.member_stays(mut b: Broker, g: u64, q: kafka.messages.ConsumerGroupHeartbeatRequest, now: i64) -> Result<kafka.messages.ConsumerGroupHeartbeatResponse, i16> {
+    if q.server_assignor is .Some(name) { if name != "uniform" && name != "range" { return .Err(UNKNOWN_ASSIGNOR) } }
+    if q.subscribed_topic_regex is .Some(text) { if !text.is_empty() { let _ = regex.compile_pcre(text) catch { _ => return .Err(BAD_PATTERN) } } }
+    let is_new = false
+    let i = match b.groups.modern[g].place(q) {
+        .Ok(i) => i
+        .Err(code) => {
+            if q.member_epoch != 0 { return .Err(code) }
+            let old = b.groups.modern[g].members.find_index({ m => m.instance.is_some() && m.instance == q.instance_id })
+            if old is .Some(i) {
+                // Its next run takes over what a static member had, but only once that one has left.
+                if b.groups.modern[g].members[i].epoch != GONE_FOR_NOW { return .Err(UNRELEASED_INSTANCE) }
+                b.groups.modern[g].members[i].id = q.member_id.clone()
+                b.groups.modern[g].members[i].epoch = 0
+                b.groups.modern[g].members[i].previous = 0
+                i
+            } else {
+                is_new = true
+                b.groups.modern[g].members.push(ModernMember { id: q.member_id.clone(), instance: q.instance_id.clone(), seen_at: now })
+                b.groups.modern[g].members.len() - 1
+            }
+        }
+    }
+    let m = b.groups.modern[g].members[i].clone()
+    let reported: Option<Vec<(kafka.wire.Uuid, i32)>> = .None
+    if q.topic_partitions is .Some(have) {
+        let all: Vec<(kafka.wire.Uuid, i32)> = []
+        for t in have { for p in t.partitions { all.push((t.topic_id, p)) } }
+        reported = .Some(all)
+    }
+    if q.member_epoch != 0 && q.member_epoch != m.epoch {
+        // The answer with the newer epoch may have been lost.
+        let was_lost = q.member_epoch == m.previous && reported is .Some(all) && all.all({ p => m.held.contains(p) })
+        if !was_lost { return .Err(FENCED_MEMBER) }
+    }
+    m.seen_at = now
+    if q.rebalance_timeout_ms >= 0 { m.rebalance_ms = q.rebalance_timeout_ms }
+    let is_changed = is_new
+    if q.subscribed_topic_names is .Some(topics) { if topics != m.topics {
+        m.topics = topics.clone()
+        is_changed = true
+    } }
+    if q.subscribed_topic_regex is .Some(text) { if text != m.pattern {
+        m.pattern = text.clone()
+        is_changed = true
+    } }
+    if q.server_assignor is .Some(name) { if name != m.assignor {
+        m.assignor = name.clone()
+        is_changed = true
+    } }
+    b.groups.modern[g].members[i] = m
+    if is_changed || b.shape_of(g) != b.groups.modern[g].shape { b.share_out(g) }
+    let had = b.groups.modern[g].members[i].held.clone()
+    b.reconcile(g, i, reported, now)
+    let after = b.groups.modern[g].members[i].clone()
+    let is_full = q.member_epoch == 0 || (q.rebalance_timeout_ms != -1 && (q.subscribed_topic_names.is_some() || q.subscribed_topic_regex.is_some()) && q.topic_partitions.is_some())
+    .Ok(kafka.messages.ConsumerGroupHeartbeatResponse {
+        member_id: .Some(q.member_id.clone()), member_epoch: after.epoch, heartbeat_interval_ms: b.groups.heartbeat_ms
+        assignment: if is_full || had != after.held { .Some(kafka.messages.ConsumerGroupHeartbeatResponse.Assignment { topic_partitions: by_topic(after.held) }) } else { .None }
+    })
+}
+
+fn by_topic(held: [(kafka.wire.Uuid, i32)]) -> Vec<kafka.messages.ConsumerGroupHeartbeatResponse.TopicPartitions> {
+    let out: Vec<kafka.messages.ConsumerGroupHeartbeatResponse.TopicPartitions> = []
+    for (topic, partition) in held {
+        if out.find_index({ t => t.topic_id == topic }) is .Some(i) { out[i].partitions.push(partition) } else {
+            out.push(kafka.messages.ConsumerGroupHeartbeatResponse.TopicPartitions { topic_id: topic, partitions: [partition] })
+        }
+    }
+    out
+}
+
+/// A member that does not say what it has still has everything.
+fn still_has(reported: Option<Vec<(kafka.wire.Uuid, i32)>>, gone: Vec<(kafka.wire.Uuid, i32)>) -> bool {
+    if reported is .Some(all) { all.any({ p => gone.contains(p) }) } else { true }
+}
+
+/// Moves a member one step towards what it should have. A partition is free once nobody has it or still gives it up.
+fn Broker.reconcile(mut b: Broker, g: u64, i: u64, reported: Option<Vec<(kafka.wire.Uuid, i32)>>, now: i64) {
+    let m = b.groups.modern[g].members[i].clone()
+    if m.step == .Stable && m.epoch == b.groups.modern[g].epoch { return }
+    if m.step == .Revoking && still_has(reported, m.revoking) { return }
+    let stays = m.held.filter({ p => m.target.contains(p) })
+    let goes = m.held.filter({ p => !m.target.contains(p) })
+    if goes.len() > 0 && still_has(reported, goes) {
+        m.step = .Revoking
+        m.held = stays
+        m.revoking = goes
+        m.revokes_until = now + m.rebalance_ms.to_i64()
+    } else {
+        let others = b.groups.modern[g].members.filter({ o => o.id != m.id })
+        let comes = m.target.filter({ p => !stays.contains(p) && !others.any({ o => o.held.contains(p) || o.revoking.contains(p) }) })
+        m.step = if stays.len() + comes.len() == m.target.len() { .Stable } else { .Waiting }
+        m.held = stays
+        for p in comes { m.held.push(p) }
+        m.revoking = []
+        if m.epoch != b.groups.modern[g].epoch {
+            m.previous = m.epoch
+            m.epoch = b.groups.modern[g].epoch
+        }
+    }
+    b.groups.modern[g].members[i] = m
+}
+
+fn Broker.reads(b: Broker, m: ModernMember) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let matcher: Option<regex.PcreMatcher> = .None
+    if !m.pattern.is_empty() { matcher = .Some(regex.compile_pcre("\\A(?:${m.pattern})\\z") catch { _ => return out }) }
+    for i in 0..b.topics.len() {
+        let name = b.topics[i].name.clone()
+        if name.is_empty() { continue }
+        let fits = if matcher is .Some(p) { p.is_match(std.bytes.of_str(name)) } else { false }
+        if fits || m.topics.contains(name) { out.push(i) }
+    }
+    out
+}
+
+fn Broker.shape_of(b: Broker, g: u64) -> Vec<(kafka.wire.Uuid, u64)> {
+    let read: Vec<u64> = []
+    for m in b.groups.modern[g].members { for t in b.reads(m) { if !read.contains(t) { read.push(t) } } }
+    read.sort()
+    read.map({ t => (b.topics[t].id, b.topics[t].logs.len()) })
+}
+
+/// Decides anew who should have which partition.
+fn Broker.share_out(mut b: Broker, g: u64) {
+    b.groups.modern[g].epoch += 1
+    b.groups.modern[g].shape = b.shape_of(g)
+    let members = b.groups.modern[g].members.clone()
+    let reads = members.map({ m => b.reads(m) })
+    let named = members.filter({ m => !m.assignor.is_empty() })
+    let for_range = named.filter({ m => m.assignor == "range" }).len()
+    let targets: Vec<Vec<(kafka.wire.Uuid, i32)>> = members.map({ _ => [] })
+    if for_range * 2 > named.len() {
+        let order: Vec<u64> = []
+        for i in 0..members.len() { order.push(i) }
+        order.sort_by({ x, y => members[x].id.cmp(members[y].id) })
+        for t in 0..b.topics.len() {
+            let readers = order.filter({ i => reads[i].contains(t) })
+            if readers.len() == 0 { continue }
+            let all = b.topics[t].logs.len()
+            let next = 0u64
+            for k in 0..readers.len() {
+                let share = all / readers.len() + if k < all % readers.len() { 1 } else { 0 }
+                for p in next..next + share { targets[readers[k]].push((b.topics[t].id, p.to_i32())) }
+                next += share
+            }
+        }
+    } else {
+        // Everybody keeps what is still there, what is free goes to whoever has least, and then the differences are levelled out.
+        for t in 0..b.topics.len() { for p in 0..b.topics[t].logs.len() {
+            let place = (b.topics[t].id, p.to_i32())
+            let readers: Vec<u64> = []
+            for i in 0..members.len() { if reads[i].contains(t) { readers.push(i) } }
+            if readers.len() == 0 { continue }
+            let to = readers[0]
+            for i in readers { if targets[i].len() < targets[to].len() { to = i } }
+            if readers.find({ i => members[i].target.contains(place) }) is .Some(i) { to = i }
+            targets[to].push(place)
+        } }
+        while level(mut targets, reads, b.topics.map({ t => t.id })) {}
+    }
+    for i in 0..members.len() { b.groups.modern[g].members[i].target = targets[i].clone() }
+}
+
+/// Moves one partition to a member that has at least two less. Answers whether there was one.
+fn level(mut targets: Vec<Vec<(kafka.wire.Uuid, i32)>>, reads: Vec<Vec<u64>>, topics: Vec<kafka.wire.Uuid>) -> bool {
+    for from in 0..targets.len() { for to in 0..targets.len() {
+        if targets[from].len() < targets[to].len() + 2 { continue }
+        let .Some(at) = targets[from].find_index({ p => reads[to].any({ t => topics[t] == p.0 }) }) else { continue }
+        let place = targets[from].remove(at) catch { _ => continue }
+        targets[to].push(place)
+        return true
+    } }
+    false
+}

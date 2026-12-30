@@ -1,0 +1,234 @@
+/// The cluster: its nodes, features, quorum and voters.
+namespace kafka.admin
+
+pub struct DescribeClusterOptions {
+    pub timeout_ms: Option<i32> = .None
+    pub include_authorized_operations: bool = false
+    pub include_fenced_brokers: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ClusterDescription {
+    pub id: Option<str>
+    pub nodes: Vec<kafka.cluster.Node>
+    /// Those of the nodes that take no part in the cluster now.
+    pub fenced: Vec<i32>
+    pub controller: Option<kafka.cluster.Node>
+    pub authorized_operations: Option<Vec<AclOperation>>
+}
+
+pub fn describe_cluster(options: DescribeClusterOptions = DescribeClusterOptions {}) -> ClusterDescription needs { Admin } fails { kafka.Error } {
+    let work = job("listNodes", options.timeout_ms)
+    work.on_controllers = true
+    let has_controllers = Admin.limits().has_controllers
+    run_one(work, .AnyOrController, { peer => try {
+        if has_controllers && options.include_fenced_brokers { fail kafka.Error { kind: .IllegalArgument, message: "Cannot request fenced brokers from controller endpoint" } }
+        let rpc = Rpc.of(kafka.messages.DescribeClusterRequest.API, "DESCRIBE_CLUSTER")
+        if !has_controllers && !options.include_fenced_brokers && (try peer.version(rpc)).is_err() {
+            return .Ok(peer.ask(all_topics(), { _ => .Ok(kafka.messages.MetadataRequest { include_cluster_authorized_operations: options.include_authorized_operations }) })?)
+        }
+        peer.ask(rpc, { _ => .Ok(kafka.messages.DescribeClusterRequest {
+            include_cluster_authorized_operations: options.include_authorized_operations, endpoint_type: if has_controllers { 2 } else { 1 }
+            include_fenced_brokers: options.include_fenced_brokers
+        }) })?
+    } }, { answer => try {
+        if answer.api.key == kafka.messages.MetadataRequest.API.key {
+            let got = answer.read<kafka.messages.MetadataResponse>()?
+            let nodes = got.brokers.map({ b => node_of_broker(b) })
+            return .Ok(ClusterDescription { id: got.cluster_id, controller: known_node(got.controller_id, nodes), nodes, fenced: [], authorized_operations: operations_of(got.cluster_authorized_operations) })
+        }
+        let got = answer.read<kafka.messages.DescribeClusterResponse>()?
+        check(got.error_code, got.error_message)?
+        let nodes = got.brokers.map({ b => kafka.cluster.Node { id: b.broker_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() } })
+        let fenced: Vec<i32> = []
+        for b in got.brokers { if b.is_fenced { fenced.push(b.broker_id) } }
+        ClusterDescription { id: .Some(got.cluster_id), controller: known_node(got.controller_id, nodes), nodes, fenced, authorized_operations: operations_of(got.cluster_authorized_operations) }
+    } })?
+}
+
+@derive(Eq, Show)
+pub struct Features {
+    /// What the whole cluster has agreed to use: name, lowest and highest level.
+    pub finalized: Vec<(str, i16, i16)>
+    pub finalized_epoch: Option<i64>
+    /// What the node that answered could use.
+    pub supported: Vec<(str, i16, i16)>
+}
+
+/// The features of the cluster, as one node or any sees them.
+pub fn describe_features(node: Option<i32>, timeout_ms: Option<i32> = .None) -> Features needs { Admin } fails { kafka.Error } {
+    let work = job("describeFeatures", timeout_ms)
+    work.on_controllers = true
+    run_one(work, if node is .Some(id) { .Broker(id) } else { .AnyOrController }, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.ApiVersionsRequest.API, "API_VERSIONS"), { _ => .Ok(kafka.messages.ApiVersionsRequest { client_software_name: kafka.net.SOFTWARE, client_software_version: kafka.net.SOFTWARE_VERSION }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.ApiVersionsResponse>()?
+        check(got.error_code, .None)?
+        Features {
+            finalized: got.finalized_features.map({ f => (f.name.clone(), f.min_version_level, f.max_version_level) })
+            finalized_epoch: if got.finalized_features_epoch < 0 { .None } else { .Some(got.finalized_features_epoch) }
+            supported: got.supported_features.map({ f => (f.name.clone(), f.min_version, f.max_version) })
+        }
+    } })?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Upgrade { Upgrade, SafeDowngrade, UnsafeDowngrade }
+
+/// A new level of a feature; 0 takes the feature out of use.
+@derive(Copy, Eq, Show)
+pub struct FeatureUpdate { pub max_level: i16, pub kind: Upgrade = .Upgrade }
+
+pub fn update_features(updates: std.OrderedMap<str, FeatureUpdate>, validate_only: bool, timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+    if updates.is_empty() { fail bad_argument("Feature updates can not be null or empty.") }
+    for (name, update) in updates.entries() {
+        if update.max_level == 0 && update.kind == .Upgrade { fail bad_argument("The upgradeType flag should be set to SAFE_DOWNGRADE or UNSAFE_DOWNGRADE when the provided maxVersionLevel:0 is < 1.") }
+        if update.max_level < 0 { fail bad_argument("Cannot specify a negative version level.") }
+        if name.trim().is_empty() { fail bad_argument("Provided feature can not be empty.") }
+    }
+    let work = job("updateFeatures", timeout_ms)
+    work.on_controllers = true
+    run(work, updates.keys(), { _ => .At(.Controller) }, { peer, names => try {
+        peer.ask(Rpc.of(kafka.messages.UpdateFeaturesRequest.API, "UPDATE_FEATURES"), { _ => .Ok(kafka.messages.UpdateFeaturesRequest {
+            timeout_ms: peer.timeout_ms, validate_only
+            feature_updates: names.to_vec().map({ name =>
+                let update = updates.get_cloned(name) ?? FeatureUpdate { max_level: 0 }
+                kafka.messages.UpdateFeaturesRequest.FeatureUpdateKey { feature: name.clone(), max_version_level: update.max_level, upgrade_type: match update.kind { .Upgrade => 1, .SafeDowngrade => 2, .UnsafeDowngrade => 3 } }
+            })
+        }) })?
+    } }, { answer, names, mut out => try {
+        let got = answer.read<kafka.messages.UpdateFeaturesResponse>()?
+        answer.check_controller(got.error_code)?
+        // New versions say only that all went well, or what went wrong with the whole request.
+        if got.error_code != 0 || got.results.len() == 0 {
+            for name in names { out.settle(name, got.error_code, got.error_message, false, ()) }
+            return .Ok(())
+        }
+        for r in got.results { out.settle(r.feature, r.error_code, r.error_message, false, ()) }
+        out.fail_rest(names, { name => "The controller response did not contain a result for feature $name" })
+    } })
+}
+
+priv fn bad_argument(message: str) -> kafka.Error { kafka.Error { kind: .IllegalArgument, message: message.clone() } }
+
+@derive(Copy, Eq, Show)
+pub struct QuorumReplica {
+    pub id: i32
+    pub directory: kafka.wire.Uuid
+    pub log_end_offset: i64
+    pub last_fetch_ms: Option<i64>
+    pub last_caught_up_ms: Option<i64>
+}
+
+@derive(Eq, Show, Hash)
+pub struct RaftEndpoint { pub listener: str, pub host: str, pub port: u16 }
+
+@derive(Eq, Show)
+pub struct Quorum {
+    pub leader: i32
+    pub leader_epoch: i32
+    pub high_watermark: i64
+    pub voters: Vec<QuorumReplica>
+    pub observers: Vec<QuorumReplica>
+    pub nodes: Vec<(i32, Vec<RaftEndpoint>)>
+}
+
+priv const METADATA_TOPIC: str = "__cluster_metadata"
+
+/// The controllers and how far each of them has read the metadata.
+pub fn describe_metadata_quorum(timeout_ms: Option<i32> = .None) -> Quorum needs { Admin } fails { kafka.Error } {
+    let work = job("describeMetadataQuorum", timeout_ms)
+    work.on_controllers = true
+    work.retries_errors = true
+    run_one(work, .AnyOrController, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.DescribeQuorumRequest.API, "DESCRIBE_QUORUM"), { _ => .Ok(kafka.messages.DescribeQuorumRequest {
+            topics: [kafka.messages.DescribeQuorumRequest.TopicData { topic_name: METADATA_TOPIC, partitions: [kafka.messages.DescribeQuorumRequest.PartitionData { partition_index: 0 }] }]
+        }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.DescribeQuorumResponse>()?
+        check(got.error_code, got.error_message)?
+        if got.topics.len() != 1 { fail bad_quorum("${got.topics.len()} topics when 1 was expected") }
+        let topic = got.topics[0]
+        if topic.topic_name != METADATA_TOPIC { fail bad_quorum("a topic with name ${topic.topic_name} when $METADATA_TOPIC was expected") }
+        if topic.partitions.len() != 1 { fail bad_quorum("a topic ${topic.topic_name} with ${topic.partitions.len()} partitions when 1 was expected") }
+        let p = topic.partitions[0]
+        if p.partition_index != 0 { fail bad_quorum("a single partition with index ${p.partition_index} when 0 was expected") }
+        check(p.error_code, p.error_message)?
+        Quorum {
+            leader: p.leader_id, leader_epoch: p.leader_epoch, high_watermark: p.high_watermark
+            voters: p.current_voters.map({ r => quorum_replica(r) }), observers: p.observers.map({ r => quorum_replica(r) })
+            nodes: got.nodes.map({ n => (n.node_id, n.listeners.map({ l => RaftEndpoint { listener: l.name.clone(), host: l.host.clone(), port: l.port } })) })
+        }
+    } })?
+}
+
+priv fn bad_quorum(what: str) -> kafka.Error { kafka.Error { kind: .UnknownServer, message: "DescribeMetadataQuorum received $what" } }
+
+priv fn quorum_replica(r: kafka.messages.DescribeQuorumResponse.ReplicaState) -> QuorumReplica {
+    QuorumReplica {
+        id: r.replica_id, directory: r.replica_directory_id, log_end_offset: r.log_end_offset
+        last_fetch_ms: if r.last_fetch_timestamp == -1 { .None } else { .Some(r.last_fetch_timestamp) }
+        last_caught_up_ms: if r.last_caught_up_timestamp == -1 { .None } else { .Some(r.last_caught_up_timestamp) }
+    }
+}
+
+/// Forgets a broker that is gone for good.
+pub fn unregister_broker(id: i32, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+    unregister("unregisterBroker", timeout_ms, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.UnregisterBrokerRequest.API, "UNREGISTER_BROKER"), { _ => .Ok(kafka.messages.UnregisterBrokerRequest { broker_id: id }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.UnregisterBrokerResponse>()?
+        (got.error_code, got.error_message.clone())
+    } })?
+}
+
+/// Forgets a controller that is gone for good.
+pub fn unregister_controller(id: i32, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+    unregister("unregisterController", timeout_ms, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.UnregisterControllerRequest.API, "UNREGISTER_CONTROLLER"), { _ => .Ok(kafka.messages.UnregisterControllerRequest { controller_id: id }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.UnregisterControllerResponse>()?
+        (got.error_code, got.error_message.clone())
+    } })?
+}
+
+priv fn unregister(name: str, timeout_ms: Option<i32>, ask: Peer -> Result<Body, kafka.Error>, code: Answer -> Result<(i16, Option<str>), kafka.Error>) needs { Admin } fails { kafka.Error } {
+    let work = job(name, timeout_ms)
+    work.on_controllers = true
+    work.retries_errors = true
+    let done = run_one<Result<(), kafka.Error>>(work, .AnyOrController, ask, { answer => try {
+        let (code, message) = code(answer)?
+        // Only this error is worth another try.
+        if code == REQUEST_TIMED_OUT { check(code, message)? }
+        match kafka.error_with(code, message) { .Some(e) => .Err(e), .None => .Ok(()) }
+    } })?
+    done?
+}
+
+priv const REQUEST_TIMED_OUT: i16 = 7
+
+/// Makes a controller a voter. The controllers refuse if they do not have this cluster id.
+pub fn add_raft_voter(id: i32, directory: kafka.wire.Uuid, endpoints: [RaftEndpoint], cluster_id: Option<str>, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+    let work = job("addRaftVoter", timeout_ms)
+    work.on_controllers = true
+    run_one<()>(work, .AnyOrController, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.AddRaftVoterRequest.API, "ADD_RAFT_VOTER"), { _ => .Ok(kafka.messages.AddRaftVoterRequest {
+            cluster_id: cluster_id.clone(), timeout_ms: peer.timeout_ms, voter_id: id, voter_directory_id: directory
+            listeners: endpoints.to_vec().map({ e => kafka.messages.AddRaftVoterRequest.Listener { name: e.listener.clone(), host: e.host.clone(), port: e.port } })
+        }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.AddRaftVoterResponse>()?
+        check(got.error_code, got.error_message)?
+    } })?
+}
+
+pub fn remove_raft_voter(id: i32, directory: kafka.wire.Uuid, cluster_id: Option<str>, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+    let work = job("removeRaftVoter", timeout_ms)
+    work.on_controllers = true
+    run_one<()>(work, .AnyOrController, { peer => try {
+        peer.ask(Rpc.of(kafka.messages.RemoveRaftVoterRequest.API, "REMOVE_RAFT_VOTER"), { _ => .Ok(kafka.messages.RemoveRaftVoterRequest { cluster_id: cluster_id.clone(), voter_id: id, voter_directory_id: directory }) })?
+    } }, { answer => try {
+        let got = answer.read<kafka.messages.RemoveRaftVoterResponse>()?
+        check(got.error_code, got.error_message)?
+    } })?
+}

@@ -1,0 +1,214 @@
+namespace kafka.config
+
+test "every config has the type, default, check and importance that it has in Java" {
+    provide { std.sys.SystemFs } {
+        let at: Map<str, u64> = Map.new()
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("kafka/testdata/configs.txt")?.lines() {
+            let row = line.split("\t")
+            if row[0] == "class" {
+                assert is_own_class(row[1], row[2])
+                continue
+            }
+            if row.len() < 8 { continue }
+            let i = at.lookup(row[0]) ?? 0
+            let _ = at.insert(row[0].clone(), i + 1)
+            let all = definitions(match row[0] { "producer" => .Producer, "consumer" => .Consumer, _ => .Admin })
+            let d = all[i]
+            let kind = match d.kind { .Text => "STRING", _ => std.text.ascii_upper_str("${d.kind}").replace("TYPE.", "") }
+            let default = if d.required { "required" } else if d.default is .Some(text) { "'$text'" } else { "null" }
+            let importance = std.text.ascii_upper_str("${d.importance}").replace("IMPORTANCE.", "")
+            let empty = match d.rule { .Items => "true", .NonEmptyItems => "false", _ => "-" }
+            assert "${d.name}\t$kind\t$default\t$importance\t${d.internal}\t$empty\t${d.allowed()}" == std.text.join(row.slice(1, 8), "\t")
+            checked += 1
+        }
+        assert checked == 335
+        assert at.lookup("producer") == .Some(PRODUCER.len())
+        assert at.lookup("consumer") == .Some(CONSUMER.len())
+        assert at.lookup("admin") == .Some(ADMIN.len())
+    }
+}
+
+priv fn encoded(s: str) -> str {
+    let out = s.replace("%", "%25").replace("&", "%26").replace("=", "%3D")
+    for (raw, code) in [("\t", "%09"), ("\n", "%0A"), ("\r", "%0D")] { out = out.replace(raw, code) }
+    out
+}
+
+priv fn decoded(s: str) -> str fails { std.Malformed } {
+    let out: str = ""
+    std.url.decode_segment(s, mut out)?
+    out
+}
+
+priv fn pairs(text: str) -> Vec<(str, str)> fails { std.Malformed } {
+    let all: Vec<(str, str)> = []
+    if text.is_empty() { return all }
+    for one in text.split("&") {
+        let sides = one.split("=")
+        all.push((decoded(sides[0])?, decoded(sides[1])?))
+    }
+    all
+}
+
+/// The same text as `java/Configs.java` prints for a value.
+priv fn shown(s: Settings, d: Definition) -> str {
+    if s.password(d.name) is .Some(secret) { secret.expose().to_owned() } else { "${s.value(d.name)}" }
+}
+
+priv fn is_serializer(name: str) -> bool { name.ends_with("serializer") }
+
+/// What `java/Configs.java` prints for a set of configs after them: the outcome, the unknown names and the warnings.
+priv fn outcome(client: str, given: Vec<(str, str)>, usual: Map<str, str>) -> str {
+    let which: Client = match client { "producer" => .Producer, "consumer" => .Consumer, "share" => .ShareConsumer, _ => .Admin }
+    match try { Settings.of(which, given, 1)? } {
+        .Err(e) => "${e.kind} ${encoded(e.message)}\t\t"
+        .Ok(s) => {
+            let changed: Vec<str> = []
+            for d in definitions(which) {
+                if is_serializer(d.name) && !s.was_given(d.name) { continue }
+                let value = shown(s, d)
+                if usual.lookup(d.name) != .Some(value.clone()) { changed.push("${d.name}=${encoded(value)}") }
+            }
+            let unknown = [encoded(name) for name in s.unknown]
+            unknown.sort()
+            let warnings = [encoded(text) for text in s.warnings]
+            "ok ${std.text.join(changed, "&")}\t${std.text.join(unknown, "&")}\t${std.text.join(warnings, "&")}"
+        }
+    }
+}
+
+test "sets of configs give the same values, errors and warnings as in Java" {
+    provide { std.sys.SystemFs } {
+        // `client stage given`, what Blood makes of it instead, and why.
+        let different: Map<str, str> = Map.new()
+        for line in std.sys.Fs.read_text("kafka/testdata/config_differences.txt")?.lines() {
+            let row = line.split("\t")
+            if row.len() == 7 { let _ = different.insert(std.text.join(row.slice(0, 3), "\t"), std.text.join(row.slice(3, 6), "\t")) }
+        }
+        let usual: Map<str, Map<str, str>> = Map.new()
+        let same: u64 = 0
+        let other: u64 = 0
+        let wrong: u64 = 0
+        for line in std.sys.Fs.read_text("kafka/testdata/config_cases.txt")?.lines() {
+            let row = line.split("\t")
+            if !usual.contains(row[0]) {
+                let values: Map<str, str> = Map.new()
+                for (name, value) in pairs(row[3][3..row[3].len()])? { let _ = values.insert(name.clone(), value.clone()) }
+                let _ = usual.insert(row[0].clone(), move values)
+                let nothing: Map<str, str> = Map.new()
+                assert outcome(row[0], pairs(row[2])?, nothing) == std.text.join(row.slice(3, 6), "\t")
+                same += 1
+                continue
+            }
+            let which = std.text.join(row.slice(0, 3), "\t")
+            let java = std.text.join(row.slice(3, 6), "\t")
+            let blood = outcome(row[0], pairs(row[2])?, usual.get(row[0])?)
+            if different.lookup(which) is .Some(expected) {
+                assert "$which\t$blood" == "$which\t$expected"
+                assert blood != java
+                other += 1
+            } else if blood == java {
+                same += 1
+            } else {
+                wrong += 1
+                dbg("$which\n  Blood: $blood\n  Java:  $java")
+            }
+        }
+        assert wrong == 0
+        assert other == different.len()
+    }
+}
+
+test "durations, addresses and numbers are read and shown as in Java" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("kafka/testdata/configs.txt")?.lines() {
+            let row = line.split("\t")
+            match row[0] {
+                "duration" => {
+                    let (seconds, nanos) = parse_duration(row[1])?
+                    assert "${row[1]} $seconds $nanos" == "${row[1]} ${row[2]} ${row[3]}"
+                }
+                "address" => {
+                    let address = Address.parse(row[1])?
+                    assert "${address.host} ${address.port}" == "${row[2]} ${row[3]}"
+                }
+                "double" => {
+                    let .Some(x) = parse_double(row[1]) else { assert false; return }
+                    assert "${Value.Double(x)}" == row[1]
+                }
+                _ => continue
+            }
+            checked += 1
+        }
+        assert checked == 47
+    }
+}
+
+/// The failure of a producer with these configs, or nothing.
+priv fn why_not(given: str) -> str fails { std.Malformed } {
+    let all = pairs("bootstrap.servers=broker:9092&$given")?
+    match try { Settings.producer(all)? } { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+test "what the TLS of Blood cannot do is refused, but only where TLS is used" {
+    let asked = [
+        "ssl.keystore.location=/k", "ssl.keystore.key=k", "ssl.keystore.certificate.chain=c", "ssl.keystore.password=p", "ssl.key.password=p",
+        "ssl.endpoint.identification.algorithm=", "ssl.endpoint.identification.algorithm=ldaps", "ssl.protocol=TLSv1.2", "ssl.enabled.protocols=TLSv1.2",
+        "ssl.cipher.suites=TLS_AES_256_GCM_SHA384", "ssl.trustmanager.algorithm=SunX509",
+    ]
+    for config in asked {
+        let start = "ConfigException: Configuration '${config.split("=")[0]}' cannot be honoured: "
+        assert why_not("security.protocol=SSL&$config")?.starts_with(start)
+        assert why_not("security.protocol=sasl_ssl&sasl.mechanism=PLAIN&$config")?.starts_with(start)
+        assert why_not("security.protocol=SASL_PLAINTEXT&sasl.mechanism=PLAIN&$config")? == ""
+        assert why_not(config)? == ""
+    }
+    let fine = [
+        "ssl.keystore.location= ", "ssl.endpoint.identification.algorithm=HTTPS", "ssl.protocol=TLS", "ssl.enabled.protocols=TLSv1.3", "ssl.enabled.protocols=",
+        "ssl.cipher.suites=TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256", "ssl.engine.factory.class=org.apache.kafka.common.security.ssl.DefaultSslEngineFactory",
+    ]
+    for config in fine { assert "$config ${why_not("security.protocol=SSL&$config")?}" == "$config " }
+}
+
+test "a password is in no text that is made of the settings" {
+    let s = Settings.producer([("bootstrap.servers", "broker:9092"), ("sasl.jaas.config", "do-not-show")])?
+    assert "${s.value("sasl.jaas.config")}" == "[hidden]"
+    let .Some(secret) = s.password("sasl.jaas.config") else { assert false; return }
+    assert secret.expose() == "do-not-show"
+    assert !why_not("security.protocol=SSL&ssl.key.password=do-not-show")?.contains("do-not-show")
+}
+
+test "configs that change nothing are told with the reason" {
+    let s = Settings.producer([
+        ("bootstrap.servers", "broker:9092"), ("send.buffer.bytes", "1000"), ("receive.buffer.bytes", "-1"), ("compression.type", "zstd"), ("compression.zstd.level", "5"),
+        ("compression.lz4.level", "5"), ("metric.reporters", "org.apache.kafka.common.metrics.JmxReporter"), ("ssl.provider", "x"),
+    ])?
+    assert std.text.join([text.split(" ")[0].clone() for text in s.without_effect], " ") == "send.buffer.bytes compression.zstd.level metric.reporters ssl.provider"
+    assert Settings.admin([("bootstrap.servers", "broker:9092")])?.without_effect.len() == 0
+}
+
+test "the count of clients is used only for an id that Java would make with it" {
+    let servers = "bootstrap.servers=a:1,[::1]:2"
+    let first = Settings.of(.Producer, pairs(servers)?, 7)?
+    assert first.text("client.id") == "producer-7"
+    assert first.numbered
+    let second = Settings.of(.Producer, pairs("$servers&transactional.id=tx")?, 7)?
+    assert second.text("client.id") == "producer-tx"
+    assert !second.numbered
+    let third = Settings.of(.Consumer, pairs("$servers&group.id=g&auto.offset.reset=by_duration:PT1.5S")?, 8)?
+    assert third.text("client.id") == "consumer-g-8"
+    assert third.offset_reset() == .ByDuration { seconds: 1, nanos: 500_000_000 }
+    assert third.bool("enable.auto.commit")
+    assert std.text.join([a.host.clone() for a in third.bootstrap()], " ") == "a ::1"
+    assert Settings.of(.Admin, pairs(servers)?, 9)?.text("client.id") == "adminclient-9"
+}
+
+test "a name that is given twice has its last value" {
+    let s = Settings.producer([("bootstrap.servers", "broker:9092"), ("linger.ms", "x"), ("linger.ms", "9")])?
+    assert s.long("linger.ms") == 9
+    assert s.was_given("linger.ms")
+    assert !s.was_given("acks")
+    assert s.opt_int("sasl.login.read.timeout.ms").is_none()
+}

@@ -1,0 +1,137 @@
+/// The metrics of a share consumer that works on a cluster in memory.
+namespace kafka.share_metrics_tests
+
+const VALUES: i64 = 3
+
+fn memory(names: [str]) -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> {
+    let b = kafka.memory.Broker.new(1)
+    b.shares.from_earliest = true
+    b.create_topic("t", 1)
+    if names.len() > 0 {
+        b.telemetry = .Some(kafka.messages.GetTelemetrySubscriptionsResponse { subscription_id: 5, accepted_compression_types: [4, 1], push_interval_ms: 40, delta_temporality: true, requested_metrics: names.to_vec() })
+    }
+    std.sync.Shared.new_mutex(b)
+}
+
+/// Three records in one batch.
+fn write(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    provide { kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("enable.metrics.push", "false")]) } {
+        for i in 0..VALUES { kafka.Producer.send(kafka.Record { topic: "t", value: .Some(std.bytes.of_str("value$i")), timestamp: .Some(1000) })?.forget() }
+        kafka.Producer.flush()
+    }
+}
+
+fn of(all: [(kafka.metrics.Name, kafka.metrics.Value)], group: str, name: str) -> f64 {
+    for one in all { if one.0.name == name && one.0.group == "consumer-share-$group" { return if one.1 is .Number(n) { n } else { -2.0 } } }
+    -3.0
+}
+
+fn some_records() -> i64 needs { kafka.ShareConsumer } fails { kafka.Error, kafka.share.Unreadable } {
+    for _ in 0i32..50 {
+        let got = kafka.ShareConsumer.poll<Option<str>, str>(200)?
+        if got.len() > 0 { return got.len().to_i64() }
+    }
+    0
+}
+
+fn failure_of_id(wait_ms: i64) -> str needs { kafka.ShareConsumer } {
+    let _ = kafka.ShareConsumer.client_instance_id(wait_ms) catch { e => return "${e.kind.name()}: ${e.message}" }
+    "nothing"
+}
+
+test "a share consumer counts records, acknowledgements, heartbeats and polls" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = memory([])
+        defer std.sync.Shared.release_mutex(move broker)
+        write(broker)?
+        provide { kafka.ShareConsumer.Memory(broker, [("group.id", "g"), ("client.id", "s"), ("max.poll.records", "2")]) } {
+            let m = kafka.ShareConsumer.metrics()
+            assert of(m, "metrics", "last-poll-seconds-ago") == -1.0 && of(m, "coordinator-metrics", "last-heartbeat-seconds-ago") == -1.0
+            kafka.ShareConsumer.subscribe(["t"])?
+            assert some_records()? == VALUES
+            let before = kafka.ShareConsumer.metrics()
+            // The answer counts when the next poll finds nothing more in it.
+            assert of(before, "fetch-manager-metrics", "records-consumed-total") == 0.0
+            assert of(before, "coordinator-metrics", "rebalance-total") == 1.0
+            let _ = kafka.ShareConsumer.poll<Option<str>, str>(0)?
+            let said = kafka.ShareConsumer.poll<Option<str>, str>(300)?
+            assert said.len() == 0
+            m = kafka.ShareConsumer.metrics()
+            assert of(m, "fetch-manager-metrics", "records-consumed-total") == 3.0 && of(m, "fetch-manager-metrics", "records-per-request-max") == 3.0
+            // 13 bytes each: 1 for the length of the rest, 6 for the value, and 6 for the other fields, which take 1 each.
+            assert of(m, "fetch-manager-metrics", "bytes-consumed-total") == 39.0
+            assert of(m, "fetch-manager-metrics", "acknowledgements-send-total") == 3.0 && of(m, "fetch-manager-metrics", "acknowledgements-error-total") == 0.0
+            assert of(m, "fetch-manager-metrics", "fetch-total") >= 2.0 && of(m, "coordinator-metrics", "heartbeat-total") >= 2.0
+            assert of(m, "metrics", "last-poll-seconds-ago") >= 0.0 && of(m, "metrics", "last-poll-seconds-ago") < 60.0 && of(m, "coordinator-metrics", "last-heartbeat-seconds-ago") >= 0.0
+            assert m.any({ one => one.0.name == "request-total" && one.0.tags.any({ t => t.0 == "node-id" && t.1 == "node-+0" }) })
+            assert of(m, "metrics", "poll-idle-ratio-avg") > 0.0 && of(m, "metrics", "poll-idle-ratio-avg") <= 1.0
+            assert of(m, "metrics", "application-event-queue-size") == 0.0 && of(m, "metrics", "unsent-requests-queue-size") == 0.0
+            assert of(m, "metrics", "time-between-network-thread-poll-max") >= of(m, "metrics", "time-between-network-thread-poll-avg")
+        }
+    }
+}
+
+test "acknowledgements that a broker refuses are counted" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = memory([])
+        defer std.sync.Shared.release_mutex(move broker)
+        write(broker)?
+        provide { kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
+            kafka.ShareConsumer.subscribe(["t"])?
+            assert some_records()? == VALUES
+            let locked = 121i16
+            std.sync.Shared.with_mutex(broker, { mut b => b.fail_next(kafka.messages.ShareAcknowledgeRequest.API, .Code { code: locked }) })
+            let said = kafka.ShareConsumer.commit_sync(.None)?
+            let failed: Option<kafka.Kind> = if said.len() == 1 && said[0].error is .Some(e) { .Some(e.kind) } else { .None }
+            assert failed == .Some(.InvalidRecordState)
+            let m = kafka.ShareConsumer.metrics()
+            assert of(m, "fetch-manager-metrics", "acknowledgements-send-total") == 3.0 && of(m, "fetch-manager-metrics", "acknowledgements-error-total") == 3.0
+        }
+    }
+}
+
+fn pushes(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Vec<kafka.messages.PushTelemetryRequest> { std.sync.Shared.with_mutex(broker, { mut b => b.pushes.clone() }) }
+
+fn text(push: kafka.messages.PushTelemetryRequest) -> str fails { kafka.records.Error } {
+    str.from_utf8_lossy(kafka.records.decompress(push.metrics, kafka.records.Codec.of(push.compression_type.to_i16()) ?? .None, 2)?)
+}
+
+test "brokers that want to know get the metrics, the last ones at the end" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = memory(["org.apache.kafka.consumer.share", "org.apache.kafka.my.app"])
+        defer std.sync.Shared.release_mutex(move broker)
+        write(broker)?
+        provide { kafka.ShareConsumer.Memory(broker, [("group.id", "mail"), ("client.rack", "r1")]) } {
+            let own = kafka.metrics.Name { name: "seen", group: "my-app-metrics", tags: [] }
+            kafka.ShareConsumer.register_metric(own, .Total)
+            kafka.ShareConsumer.record_metric(own, 3.0)
+            assert kafka.ShareConsumer.client_instance_id(10_000)?.is_some()
+            assert failure_of_id(-1) == "IllegalArgumentException: The timeout cannot be negative."
+            kafka.ShareConsumer.subscribe(["t"])?
+            assert some_records()? == VALUES
+            for _ in 0i32..100 { if pushes(broker).len() == 0 { let _ = kafka.ShareConsumer.poll<Option<str>, str>(20)? } }
+            let first = pushes(broker)
+            assert first.len() > 0 && !first[0].terminating
+            let said = text(first[0])?
+            assert said.contains("group_member_id") && said.contains("mail") && said.contains("client_rack") && said.contains("org.apache.kafka.my.app.seen") && said.contains("org.apache.kafka.consumer.share.coordinator.heartbeat.total")
+            kafka.ShareConsumer.close(.None)?
+            assert failure_of_id(0) == "nothing" && kafka.ShareConsumer.metrics().len() > 0
+        }
+        let all = pushes(broker)
+        assert all[all.len() - 1].terminating && all.count({ p => p.terminating }) == 1
+    }
+}
+
+test "a share consumer without telemetry has no id" {
+    provide { kafka.Host, std.sys.Threads.Live } {
+        let broker = memory(["*"])
+        defer std.sync.Shared.release_mutex(move broker)
+        write(broker)?
+        provide { kafka.ShareConsumer.Memory(broker, [("group.id", "g"), ("enable.metrics.push", "false")]) } {
+            assert failure_of_id(-1) == "IllegalStateException: Telemetry is not enabled. Set config `enable.metrics.push` to `true`."
+            kafka.ShareConsumer.subscribe(["t"])?
+            assert some_records()? == VALUES
+        }
+        assert pushes(broker).len() == 0
+    }
+}

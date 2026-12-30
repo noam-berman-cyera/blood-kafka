@@ -1,0 +1,923 @@
+producer	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+producer	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+producer	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+producer	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+producer	producer-metrics	batch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes sent per partition per-request.	INFO never expires
+producer	producer-metrics	batch-size-max	client-id=c1	.Recent(.Max)	The max number of bytes sent per partition per-request.	INFO never expires
+producer	producer-metrics	batch-split-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of batch splits per second	INFO never expires
+producer	producer-metrics	batch-split-total	client-id=c1	.Total	The total number of batch splits	INFO never expires
+producer	producer-metrics	buffer-available-bytes	client-id=c1	.Last	The total amount of buffer memory that is not being used (either unallocated or in the free list).	INFO never expires
+producer	producer-metrics	buffer-exhausted-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of record sends that are dropped due to buffer exhaustion	INFO never expires
+producer	producer-metrics	buffer-exhausted-total	client-id=c1	.Total	The total number of record sends that are dropped due to buffer exhaustion	INFO never expires
+producer	producer-metrics	buffer-total-bytes	client-id=c1	.Last	The maximum amount of buffer memory the client can use (whether or not it is currently used).	INFO never expires
+producer	producer-metrics	bufferpool-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time an appender waits for space allocation.	INFO never expires
+producer	producer-metrics	bufferpool-wait-time-ns-total	client-id=c1	.Total	The total time in nanoseconds an appender waits for space allocation.	INFO never expires
+producer	producer-metrics	compression-rate-avg	client-id=c1	.Recent(.Avg)	The average compression rate of record batches, defined as the average ratio of the compressed batch size over the uncompressed size.	INFO never expires
+producer	producer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+producer	producer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+producer	producer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+producer	producer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+producer	producer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+producer	producer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+producer	producer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+producer	producer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+producer	producer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+producer	producer-metrics	flush-time-ns-total	client-id=c1	.Total	Total time producer has spent in flush in nanoseconds.	INFO never expires
+producer	producer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+producer	producer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+producer	producer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+producer	producer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+producer	producer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+producer	producer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+producer	producer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+producer	producer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+producer	producer-metrics	metadata-age	client-id=c1	.Last	The age in seconds of the current producer metadata being used.	INFO never expires
+producer	producer-metrics	metadata-wait-time-ns-total	client-id=c1	.Total	Total time producer has spent waiting on topic metadata in nanoseconds.	INFO never expires
+producer	producer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+producer	producer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+producer	producer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+producer	producer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+producer	producer-metrics	produce-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average time in ms a request was throttled by a broker	INFO never expires
+producer	producer-metrics	produce-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum time in ms a request was throttled by a broker	INFO never expires
+producer	producer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+producer	producer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+producer	producer-metrics	record-error-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of record sends that resulted in errors	INFO never expires
+producer	producer-metrics	record-error-total	client-id=c1	.Total	The total number of record sends that resulted in errors	INFO never expires
+producer	producer-metrics	record-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time in ms record batches spent in the send buffer.	INFO never expires
+producer	producer-metrics	record-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time in ms record batches spent in the send buffer.	INFO never expires
+producer	producer-metrics	record-retry-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of retried record sends	INFO never expires
+producer	producer-metrics	record-retry-total	client-id=c1	.Total	The total number of retried record sends	INFO never expires
+producer	producer-metrics	record-send-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records sent per second.	INFO never expires
+producer	producer-metrics	record-send-total	client-id=c1	.Total	The total number of records sent.	INFO never expires
+producer	producer-metrics	record-size-avg	client-id=c1	.Recent(.Avg)	The average record size	INFO never expires
+producer	producer-metrics	record-size-max	client-id=c1	.Recent(.Max)	The maximum record size	INFO never expires
+producer	producer-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records per request.	INFO never expires
+producer	producer-metrics	request-latency-avg	client-id=c1	.Recent(.Avg)	The average request latency in ms	INFO never expires
+producer	producer-metrics	request-latency-max	client-id=c1	.Recent(.Max)	The maximum request latency in ms	INFO never expires
+producer	producer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+producer	producer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+producer	producer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+producer	producer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+producer	producer-metrics	requests-in-flight	client-id=c1	.Last	The current number of in-flight requests awaiting a response.	INFO never expires
+producer	producer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+producer	producer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+producer	producer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+producer	producer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+producer	producer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+producer	producer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+producer	producer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+producer	producer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+producer	producer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+producer	producer-metrics	txn-abort-time-ns-total	client-id=c1	.Total	Total time producer has spent in abortTransaction in nanoseconds.	INFO never expires
+producer	producer-metrics	txn-begin-time-ns-total	client-id=c1	.Total	Total time producer has spent in beginTransaction in nanoseconds.	INFO never expires
+producer	producer-metrics	txn-commit-time-ns-total	client-id=c1	.Total	Total time producer has spent in commitTransaction in nanoseconds.	INFO never expires
+producer	producer-metrics	txn-init-time-ns-total	client-id=c1	.Total	Total time producer has spent in initTransactions in nanoseconds.	INFO never expires
+producer	producer-metrics	txn-prepare-time-ns-total	client-id=c1	.Total	Total time producer has spent in prepareTransaction in nanoseconds.	INFO never expires
+producer	producer-metrics	txn-send-offsets-time-ns-total	client-id=c1	.Total	Total time producer has spent in sendOffsetsToTransaction in nanoseconds.	INFO never expires
+producer	producer-metrics	waiting-threads	client-id=c1	.Last	The number of user threads blocked waiting for buffer memory to enqueue their records	INFO never expires
+producer-used	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+producer-used	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+producer-used	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+producer-used	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+producer-used	producer-metrics	batch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes sent per partition per-request.	INFO never expires
+producer-used	producer-metrics	batch-size-max	client-id=c1	.Recent(.Max)	The max number of bytes sent per partition per-request.	INFO never expires
+producer-used	producer-metrics	batch-split-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of batch splits per second	INFO never expires
+producer-used	producer-metrics	batch-split-total	client-id=c1	.Total	The total number of batch splits	INFO never expires
+producer-used	producer-metrics	buffer-available-bytes	client-id=c1	.Last	The total amount of buffer memory that is not being used (either unallocated or in the free list).	INFO never expires
+producer-used	producer-metrics	buffer-exhausted-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of record sends that are dropped due to buffer exhaustion	INFO never expires
+producer-used	producer-metrics	buffer-exhausted-total	client-id=c1	.Total	The total number of record sends that are dropped due to buffer exhaustion	INFO never expires
+producer-used	producer-metrics	buffer-total-bytes	client-id=c1	.Last	The maximum amount of buffer memory the client can use (whether or not it is currently used).	INFO never expires
+producer-used	producer-metrics	bufferpool-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time an appender waits for space allocation.	INFO never expires
+producer-used	producer-metrics	bufferpool-wait-time-ns-total	client-id=c1	.Total	The total time in nanoseconds an appender waits for space allocation.	INFO never expires
+producer-used	producer-metrics	compression-rate-avg	client-id=c1	.Recent(.Avg)	The average compression rate of record batches, defined as the average ratio of the compressed batch size over the uncompressed size.	INFO never expires
+producer-used	producer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+producer-used	producer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+producer-used	producer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+producer-used	producer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+producer-used	producer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+producer-used	producer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+producer-used	producer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+producer-used	producer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+producer-used	producer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+producer-used	producer-metrics	flush-time-ns-total	client-id=c1	.Total	Total time producer has spent in flush in nanoseconds.	INFO never expires
+producer-used	producer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+producer-used	producer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+producer-used	producer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+producer-used	producer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+producer-used	producer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+producer-used	producer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+producer-used	producer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+producer-used	producer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+producer-used	producer-metrics	metadata-age	client-id=c1	.Last	The age in seconds of the current producer metadata being used.	INFO never expires
+producer-used	producer-metrics	metadata-wait-time-ns-total	client-id=c1	.Total	Total time producer has spent waiting on topic metadata in nanoseconds.	INFO never expires
+producer-used	producer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+producer-used	producer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+producer-used	producer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+producer-used	producer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+producer-used	producer-metrics	produce-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average time in ms a request was throttled by a broker	INFO never expires
+producer-used	producer-metrics	produce-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum time in ms a request was throttled by a broker	INFO never expires
+producer-used	producer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+producer-used	producer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+producer-used	producer-metrics	record-error-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of record sends that resulted in errors	INFO never expires
+producer-used	producer-metrics	record-error-total	client-id=c1	.Total	The total number of record sends that resulted in errors	INFO never expires
+producer-used	producer-metrics	record-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time in ms record batches spent in the send buffer.	INFO never expires
+producer-used	producer-metrics	record-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time in ms record batches spent in the send buffer.	INFO never expires
+producer-used	producer-metrics	record-retry-rate	client-id=c1	.Rate(.Sum, .Second)	The average per-second number of retried record sends	INFO never expires
+producer-used	producer-metrics	record-retry-total	client-id=c1	.Total	The total number of retried record sends	INFO never expires
+producer-used	producer-metrics	record-send-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records sent per second.	INFO never expires
+producer-used	producer-metrics	record-send-total	client-id=c1	.Total	The total number of records sent.	INFO never expires
+producer-used	producer-metrics	record-size-avg	client-id=c1	.Recent(.Avg)	The average record size	INFO never expires
+producer-used	producer-metrics	record-size-max	client-id=c1	.Recent(.Max)	The maximum record size	INFO never expires
+producer-used	producer-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records per request.	INFO never expires
+producer-used	producer-metrics	request-latency-avg	client-id=c1	.Recent(.Avg)	The average request latency in ms	INFO never expires
+producer-used	producer-metrics	request-latency-max	client-id=c1	.Recent(.Max)	The maximum request latency in ms	INFO never expires
+producer-used	producer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+producer-used	producer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+producer-used	producer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+producer-used	producer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+producer-used	producer-metrics	requests-in-flight	client-id=c1	.Last	The current number of in-flight requests awaiting a response.	INFO never expires
+producer-used	producer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+producer-used	producer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+producer-used	producer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+producer-used	producer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+producer-used	producer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+producer-used	producer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+producer-used	producer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+producer-used	producer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+producer-used	producer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+producer-used	producer-metrics	txn-abort-time-ns-total	client-id=c1	.Total	Total time producer has spent in abortTransaction in nanoseconds.	INFO never expires
+producer-used	producer-metrics	txn-begin-time-ns-total	client-id=c1	.Total	Total time producer has spent in beginTransaction in nanoseconds.	INFO never expires
+producer-used	producer-metrics	txn-commit-time-ns-total	client-id=c1	.Total	Total time producer has spent in commitTransaction in nanoseconds.	INFO never expires
+producer-used	producer-metrics	txn-init-time-ns-total	client-id=c1	.Total	Total time producer has spent in initTransactions in nanoseconds.	INFO never expires
+producer-used	producer-metrics	txn-prepare-time-ns-total	client-id=c1	.Total	Total time producer has spent in prepareTransaction in nanoseconds.	INFO never expires
+producer-used	producer-metrics	txn-send-offsets-time-ns-total	client-id=c1	.Total	Total time producer has spent in sendOffsetsToTransaction in nanoseconds.	INFO never expires
+producer-used	producer-metrics	waiting-threads	client-id=c1	.Last	The number of user threads blocked waiting for buffer memory to enqueue their records	INFO never expires
+producer-used	producer-node-metrics	incoming-byte-rate	client-id=c1,node-id=node-7	.Rate(.Sum, .Second)	The number of incoming bytes per second	INFO never expires
+producer-used	producer-node-metrics	incoming-byte-total	client-id=c1,node-id=node-7	.Total	The total number of incoming bytes	INFO never expires
+producer-used	producer-node-metrics	outgoing-byte-rate	client-id=c1,node-id=node-7	.Rate(.Sum, .Second)	The number of outgoing bytes per second	INFO never expires
+producer-used	producer-node-metrics	outgoing-byte-total	client-id=c1,node-id=node-7	.Total	The total number of outgoing bytes	INFO never expires
+producer-used	producer-node-metrics	request-latency-avg	client-id=c1,node-id=node-7	.Recent(.Avg)		INFO never expires
+producer-used	producer-node-metrics	request-latency-max	client-id=c1,node-id=node-7	.Recent(.Max)		INFO never expires
+producer-used	producer-node-metrics	request-rate	client-id=c1,node-id=node-7	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+producer-used	producer-node-metrics	request-size-avg	client-id=c1,node-id=node-7	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+producer-used	producer-node-metrics	request-size-max	client-id=c1,node-id=node-7	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+producer-used	producer-node-metrics	request-total	client-id=c1,node-id=node-7	.Times	The total number of requests sent	INFO never expires
+producer-used	producer-node-metrics	response-rate	client-id=c1,node-id=node-7	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+producer-used	producer-node-metrics	response-total	client-id=c1,node-id=node-7	.Times	The total number of responses received	INFO never expires
+producer-used	producer-topic-metrics	byte-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of bytes sent per second for a topic.	INFO never expires
+producer-used	producer-topic-metrics	byte-total	client-id=c1,topic=T	.Total	The total number of bytes sent for a topic.	INFO never expires
+producer-used	producer-topic-metrics	compression-rate	client-id=c1,topic=T	.Recent(.Avg)	The average compression rate of record batches for a topic, defined as the average ratio of the compressed batch size over the uncompressed size.	INFO never expires
+producer-used	producer-topic-metrics	record-error-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average per-second number of record sends that resulted in errors for a topic	INFO never expires
+producer-used	producer-topic-metrics	record-error-total	client-id=c1,topic=T	.Total	The total number of record sends that resulted in errors for a topic	INFO never expires
+producer-used	producer-topic-metrics	record-retry-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average per-second number of retried record sends for a topic	INFO never expires
+producer-used	producer-topic-metrics	record-retry-total	client-id=c1,topic=T	.Total	The total number of retried record sends for a topic	INFO never expires
+producer-used	producer-topic-metrics	record-send-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of records sent per second for a topic.	INFO never expires
+producer-used	producer-topic-metrics	record-send-total	client-id=c1,topic=T	.Total	The total number of records sent for a topic.	INFO never expires
+classic	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+classic	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+classic	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+classic	consumer-coordinator-metrics	assigned-partitions	client-id=c1	.Last	The number of partitions currently assigned to this consumer	INFO never expires
+classic	consumer-coordinator-metrics	commit-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a commit request	INFO never expires
+classic	consumer-coordinator-metrics	commit-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a commit request	INFO never expires
+classic	consumer-coordinator-metrics	commit-rate	client-id=c1	.Rate(.Count, .Second)	The number of commit calls per second	INFO never expires
+classic	consumer-coordinator-metrics	commit-total	client-id=c1	.Times	The total number of commit calls	INFO never expires
+classic	consumer-coordinator-metrics	failed-rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of failed rebalance events per hour	INFO never expires
+classic	consumer-coordinator-metrics	failed-rebalance-total	client-id=c1	.Times	The total number of failed rebalance events	INFO never expires
+classic	consumer-coordinator-metrics	heartbeat-rate	client-id=c1	.Rate(.Count, .Second)	The number of heartbeats per second	INFO never expires
+classic	consumer-coordinator-metrics	heartbeat-response-time-max	client-id=c1	.Recent(.Max)	The max time taken to receive a response to a heartbeat request	INFO never expires
+classic	consumer-coordinator-metrics	heartbeat-total	client-id=c1	.Times	The total number of heartbeats	INFO never expires
+classic	consumer-coordinator-metrics	join-rate	client-id=c1	.Rate(.Count, .Second)	The number of group joins per second	INFO never expires
+classic	consumer-coordinator-metrics	join-time-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group rejoin	INFO never expires
+classic	consumer-coordinator-metrics	join-time-max	client-id=c1	.Recent(.Max)	The max time taken for a group rejoin	INFO never expires
+classic	consumer-coordinator-metrics	join-total	client-id=c1	.Times	The total number of group joins	INFO never expires
+classic	consumer-coordinator-metrics	last-heartbeat-seconds-ago	client-id=c1	.Last	The number of seconds since the last coordinator heartbeat was sent	INFO never expires
+classic	consumer-coordinator-metrics	last-rebalance-seconds-ago	client-id=c1	.Last	The number of seconds since the last successful rebalance event	INFO never expires
+classic	consumer-coordinator-metrics	partition-assigned-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-assigned rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	partition-assigned-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-assigned rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	partition-lost-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-lost rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	partition-lost-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-lost rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	partition-revoked-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-revoked rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	partition-revoked-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-revoked rebalance listener callback	INFO never expires
+classic	consumer-coordinator-metrics	rebalance-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group to complete a successful rebalance, which may be composed of several failed re-trials until it succeeded	INFO never expires
+classic	consumer-coordinator-metrics	rebalance-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a group to complete a successful rebalance, which may be composed of several failed re-trials until it succeeded	INFO never expires
+classic	consumer-coordinator-metrics	rebalance-latency-total	client-id=c1	.Total	The total number of milliseconds this consumer has spent in successful rebalances since creation	INFO never expires
+classic	consumer-coordinator-metrics	rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of successful rebalance events per hour, each event is composed of several failed re-trials until it succeeded	INFO never expires
+classic	consumer-coordinator-metrics	rebalance-total	client-id=c1	.Times	The total number of successful rebalance events, each event is composed of several failed re-trials until it succeeded	INFO never expires
+classic	consumer-coordinator-metrics	sync-rate	client-id=c1	.Rate(.Count, .Second)	The number of group syncs per second	INFO never expires
+classic	consumer-coordinator-metrics	sync-time-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group sync	INFO never expires
+classic	consumer-coordinator-metrics	sync-time-max	client-id=c1	.Recent(.Max)	The max time taken for a group sync	INFO never expires
+classic	consumer-coordinator-metrics	sync-total	client-id=c1	.Times	The total number of group syncs	INFO never expires
+classic	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+classic	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+classic	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+classic	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+classic	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+classic	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+classic	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+classic	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+classic	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+classic	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+classic	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+classic	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+classic	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+classic	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+classic	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+classic	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+classic	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+classic	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+classic	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+classic	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+classic	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+classic	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+classic	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+classic	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+classic	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+classic	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+classic	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+classic	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+classic	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+classic	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+classic	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+classic	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+classic	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+classic	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+classic	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+classic	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+classic	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+classic	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+classic	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+classic	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+classic	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+classic	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+classic	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+classic	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+classic	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+classic	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+classic	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+classic	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+classic	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+classic	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+classic	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+classic-used	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+classic-used	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+classic-used	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+classic-used	consumer-coordinator-metrics	assigned-partitions	client-id=c1	.Last	The number of partitions currently assigned to this consumer	INFO never expires
+classic-used	consumer-coordinator-metrics	commit-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a commit request	INFO never expires
+classic-used	consumer-coordinator-metrics	commit-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a commit request	INFO never expires
+classic-used	consumer-coordinator-metrics	commit-rate	client-id=c1	.Rate(.Count, .Second)	The number of commit calls per second	INFO never expires
+classic-used	consumer-coordinator-metrics	commit-total	client-id=c1	.Times	The total number of commit calls	INFO never expires
+classic-used	consumer-coordinator-metrics	failed-rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of failed rebalance events per hour	INFO never expires
+classic-used	consumer-coordinator-metrics	failed-rebalance-total	client-id=c1	.Times	The total number of failed rebalance events	INFO never expires
+classic-used	consumer-coordinator-metrics	heartbeat-rate	client-id=c1	.Rate(.Count, .Second)	The number of heartbeats per second	INFO never expires
+classic-used	consumer-coordinator-metrics	heartbeat-response-time-max	client-id=c1	.Recent(.Max)	The max time taken to receive a response to a heartbeat request	INFO never expires
+classic-used	consumer-coordinator-metrics	heartbeat-total	client-id=c1	.Times	The total number of heartbeats	INFO never expires
+classic-used	consumer-coordinator-metrics	join-rate	client-id=c1	.Rate(.Count, .Second)	The number of group joins per second	INFO never expires
+classic-used	consumer-coordinator-metrics	join-time-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group rejoin	INFO never expires
+classic-used	consumer-coordinator-metrics	join-time-max	client-id=c1	.Recent(.Max)	The max time taken for a group rejoin	INFO never expires
+classic-used	consumer-coordinator-metrics	join-total	client-id=c1	.Times	The total number of group joins	INFO never expires
+classic-used	consumer-coordinator-metrics	last-heartbeat-seconds-ago	client-id=c1	.Last	The number of seconds since the last coordinator heartbeat was sent	INFO never expires
+classic-used	consumer-coordinator-metrics	last-rebalance-seconds-ago	client-id=c1	.Last	The number of seconds since the last successful rebalance event	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-assigned-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-assigned rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-assigned-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-assigned rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-lost-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-lost rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-lost-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-lost rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-revoked-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-revoked rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	partition-revoked-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-revoked rebalance listener callback	INFO never expires
+classic-used	consumer-coordinator-metrics	rebalance-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group to complete a successful rebalance, which may be composed of several failed re-trials until it succeeded	INFO never expires
+classic-used	consumer-coordinator-metrics	rebalance-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a group to complete a successful rebalance, which may be composed of several failed re-trials until it succeeded	INFO never expires
+classic-used	consumer-coordinator-metrics	rebalance-latency-total	client-id=c1	.Total	The total number of milliseconds this consumer has spent in successful rebalances since creation	INFO never expires
+classic-used	consumer-coordinator-metrics	rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of successful rebalance events per hour, each event is composed of several failed re-trials until it succeeded	INFO never expires
+classic-used	consumer-coordinator-metrics	rebalance-total	client-id=c1	.Times	The total number of successful rebalance events, each event is composed of several failed re-trials until it succeeded	INFO never expires
+classic-used	consumer-coordinator-metrics	sync-rate	client-id=c1	.Rate(.Count, .Second)	The number of group syncs per second	INFO never expires
+classic-used	consumer-coordinator-metrics	sync-time-avg	client-id=c1	.Recent(.Avg)	The average time taken for a group sync	INFO never expires
+classic-used	consumer-coordinator-metrics	sync-time-max	client-id=c1	.Recent(.Max)	The max time taken for a group sync	INFO never expires
+classic-used	consumer-coordinator-metrics	sync-total	client-id=c1	.Times	The total number of group syncs	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=a.b	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=a_b	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=T	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=a.b	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=a_b	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=T	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=a.b	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=a_b	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=T	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=a.b	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=a_b	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+classic-used	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=T,partition=3	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=a.b,partition=0	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=a_b,partition=0	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=a.b	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=a_b	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=T	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=a.b	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=a_b	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=T,partition=3	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=a.b,partition=0	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=a_b,partition=0	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=T,partition=3	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=a.b,partition=0	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=a_b,partition=0	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=T,partition=3	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=a.b,partition=0	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=a_b,partition=0	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=T,partition=3	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=a.b,partition=0	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=a_b,partition=0	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=T,partition=3	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=a.b,partition=0	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=a_b,partition=0	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=T,partition=3	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=a.b,partition=0	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=a_b,partition=0	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=T	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=a.b	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=a_b	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+classic-used	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+classic-used	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+classic-used	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+classic-used	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+classic-used	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+classic-used	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+classic-used	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+classic-used	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+classic-used	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+classic-used	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+classic-used	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+classic-used	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+classic-used	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+classic-used	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+classic-used	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+classic-used	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+classic-used	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+classic-used	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+classic-used	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+classic-used	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+classic-used	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+classic-used	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+classic-used	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+classic-used	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+classic-used	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+classic-used	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+classic-used	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+classic-used	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+classic-used	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+classic-used	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+classic-used	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+classic-used	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+classic-used	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+classic-used	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+classic-used	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+classic-used	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+classic-used	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+classic-used	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+classic-used	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+classic-used	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+classic-used	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+classic-used	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+classic-used	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+classic-alone	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+classic-alone	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+classic-alone	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+classic-alone	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+classic-alone	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+classic-alone	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+classic-alone	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+classic-alone	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+classic-alone	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+classic-alone	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+classic-alone	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+classic-alone	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+classic-alone	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+classic-alone	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+classic-alone	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+classic-alone	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+classic-alone	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+classic-alone	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+classic-alone	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+classic-alone	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+classic-alone	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+classic-alone	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+classic-alone	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+classic-alone	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+classic-alone	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+classic-alone	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+classic-alone	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+classic-alone	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+classic-alone	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+classic-alone	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+classic-alone	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+classic-alone	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+classic-alone	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+classic-alone	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+classic-alone	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+classic-alone	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+classic-alone	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+classic-alone	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+classic-alone	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+classic-alone	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+classic-alone	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+classic-alone	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+classic-alone	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+classic-alone	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+classic-alone	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+classic-alone	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+classic-alone	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+consumer	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+consumer	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+consumer	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+consumer	consumer-coordinator-metrics	assigned-partitions	client-id=c1	.Last	The number of partitions currently assigned to this consumer	INFO never expires
+consumer	consumer-coordinator-metrics	commit-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a commit request	INFO never expires
+consumer	consumer-coordinator-metrics	commit-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a commit request	INFO never expires
+consumer	consumer-coordinator-metrics	commit-rate	client-id=c1	.Rate(.Count, .Second)	The number of commit calls per second	INFO never expires
+consumer	consumer-coordinator-metrics	commit-total	client-id=c1	.Times	The total number of commit calls	INFO never expires
+consumer	consumer-coordinator-metrics	failed-rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of failed rebalance events per hour	INFO never expires
+consumer	consumer-coordinator-metrics	failed-rebalance-total	client-id=c1	.Total	The total number of failed rebalance events	INFO never expires
+consumer	consumer-coordinator-metrics	heartbeat-rate	client-id=c1	.Rate(.Count, .Second)	The number of heartbeats per second	INFO never expires
+consumer	consumer-coordinator-metrics	heartbeat-response-time-max	client-id=c1	.Recent(.Max)	The max time taken to receive a response to a heartbeat request	INFO never expires
+consumer	consumer-coordinator-metrics	heartbeat-total	client-id=c1	.Times	The total number of heartbeats	INFO never expires
+consumer	consumer-coordinator-metrics	last-heartbeat-seconds-ago	client-id=c1	.Last	The number of seconds since the last coordinator heartbeat was sent	INFO never expires
+consumer	consumer-coordinator-metrics	last-rebalance-seconds-ago	client-id=c1	.Last	The number of seconds since the last rebalance event	INFO never expires
+consumer	consumer-coordinator-metrics	partition-assigned-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	partition-assigned-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	partition-lost-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	partition-lost-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	partition-revoked-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	partition-revoked-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer	consumer-coordinator-metrics	rebalance-latency-avg	client-id=c1	.Recent(.Avg)	The average time in ms taken for a group to complete a rebalance	INFO never expires
+consumer	consumer-coordinator-metrics	rebalance-latency-max	client-id=c1	.Recent(.Max)	The max time in ms taken for a group to complete a rebalance	INFO never expires
+consumer	consumer-coordinator-metrics	rebalance-latency-total	client-id=c1	.Total	The total number of milliseconds spent in rebalances	INFO never expires
+consumer	consumer-coordinator-metrics	rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of rebalance events per hour	INFO never expires
+consumer	consumer-coordinator-metrics	rebalance-total	client-id=c1	.Times	The total number of rebalance events	INFO never expires
+consumer	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+consumer	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+consumer	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+consumer	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+consumer	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+consumer	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+consumer	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+consumer	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+consumer	consumer-metrics	application-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the background thread takes to process all available application events.	INFO never expires
+consumer	consumer-metrics	application-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the background thread took to process all available application events.	INFO never expires
+consumer	consumer-metrics	application-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the application thread to the background thread.	INFO never expires
+consumer	consumer-metrics	application-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that application events are taking to be dequeued.	INFO never expires
+consumer	consumer-metrics	application-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that an application event took to be dequeued.	INFO never expires
+consumer	consumer-metrics	application-events-expired-count	client-id=c1	.Last	The current number of expired application events.	INFO never expires
+consumer	consumer-metrics	background-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer	consumer-metrics	background-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer	consumer-metrics	background-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the background thread to the application thread.	INFO never expires
+consumer	consumer-metrics	background-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer	consumer-metrics	background-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+consumer	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+consumer	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+consumer	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+consumer	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+consumer	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+consumer	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+consumer	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+consumer	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+consumer	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+consumer	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+consumer	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+consumer	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+consumer	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+consumer	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+consumer	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+consumer	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+consumer	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+consumer	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+consumer	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+consumer	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+consumer	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+consumer	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+consumer	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+consumer	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+consumer	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+consumer	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+consumer	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+consumer	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+consumer	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+consumer	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+consumer	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+consumer	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+consumer	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+consumer	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+consumer	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+consumer	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+consumer	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+consumer	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+consumer	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+consumer	consumer-metrics	time-between-network-thread-poll-avg	client-id=c1	.Recent(.Avg)	The average time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer	consumer-metrics	time-between-network-thread-poll-max	client-id=c1	.Recent(.Max)	The maximum time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+consumer	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+consumer	consumer-metrics	unsent-requests-queue-size	client-id=c1	.Last	The current number of unsent requests in the background thread.	INFO never expires
+consumer	consumer-metrics	unsent-requests-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that requests are taking to be sent in the background thread.	INFO never expires
+consumer	consumer-metrics	unsent-requests-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that a request remained unsent in the background thread.	INFO never expires
+consumer	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+consumer-used	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+consumer-used	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+consumer-used	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+consumer-used	consumer-coordinator-metrics	assigned-partitions	client-id=c1	.Last	The number of partitions currently assigned to this consumer	INFO never expires
+consumer-used	consumer-coordinator-metrics	commit-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a commit request	INFO never expires
+consumer-used	consumer-coordinator-metrics	commit-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a commit request	INFO never expires
+consumer-used	consumer-coordinator-metrics	commit-rate	client-id=c1	.Rate(.Count, .Second)	The number of commit calls per second	INFO never expires
+consumer-used	consumer-coordinator-metrics	commit-total	client-id=c1	.Times	The total number of commit calls	INFO never expires
+consumer-used	consumer-coordinator-metrics	failed-rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of failed rebalance events per hour	INFO never expires
+consumer-used	consumer-coordinator-metrics	failed-rebalance-total	client-id=c1	.Total	The total number of failed rebalance events	INFO never expires
+consumer-used	consumer-coordinator-metrics	heartbeat-rate	client-id=c1	.Rate(.Count, .Second)	The number of heartbeats per second	INFO never expires
+consumer-used	consumer-coordinator-metrics	heartbeat-response-time-max	client-id=c1	.Recent(.Max)	The max time taken to receive a response to a heartbeat request	INFO never expires
+consumer-used	consumer-coordinator-metrics	heartbeat-total	client-id=c1	.Times	The total number of heartbeats	INFO never expires
+consumer-used	consumer-coordinator-metrics	last-heartbeat-seconds-ago	client-id=c1	.Last	The number of seconds since the last coordinator heartbeat was sent	INFO never expires
+consumer-used	consumer-coordinator-metrics	last-rebalance-seconds-ago	client-id=c1	.Last	The number of seconds since the last rebalance event	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-assigned-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-assigned-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-lost-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-lost-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-revoked-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	partition-revoked-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer-used	consumer-coordinator-metrics	rebalance-latency-avg	client-id=c1	.Recent(.Avg)	The average time in ms taken for a group to complete a rebalance	INFO never expires
+consumer-used	consumer-coordinator-metrics	rebalance-latency-max	client-id=c1	.Recent(.Max)	The max time in ms taken for a group to complete a rebalance	INFO never expires
+consumer-used	consumer-coordinator-metrics	rebalance-latency-total	client-id=c1	.Total	The total number of milliseconds spent in rebalances	INFO never expires
+consumer-used	consumer-coordinator-metrics	rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of rebalance events per hour	INFO never expires
+consumer-used	consumer-coordinator-metrics	rebalance-total	client-id=c1	.Times	The total number of rebalance events	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=a.b	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1,topic=a_b	.Rate(.Sum, .Second)	The average number of bytes consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=T	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=a.b	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1,topic=a_b	.Total	The total number of bytes consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=T	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=a.b	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1,topic=a_b	.Recent(.Avg)	The average number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=T	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=a.b	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1,topic=a_b	.Recent(.Max)	The maximum number of bytes fetched per request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=T,partition=3	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=a.b,partition=0	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	preferred-read-replica	client-id=c1,topic=a_b,partition=0	.Whole	The current read replica for the partition, or -1 if reading from leader. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=T	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=a.b	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1,topic=a_b	.Rate(.Sum, .Second)	The average number of records consumed per second for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=T	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=a.b	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1,topic=a_b	.Total	The total number of records consumed for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=T,partition=3	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=a.b,partition=0	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag	client-id=c1,topic=a_b,partition=0	.Last	The latest lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=T,partition=3	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=a.b,partition=0	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-avg	client-id=c1,topic=a_b,partition=0	.Recent(.Avg)	The average lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=T,partition=3	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=a.b,partition=0	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lag-max	client-id=c1,topic=a_b,partition=0	.Recent(.Max)	The max lag of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=T,partition=3	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=a.b,partition=0	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead	client-id=c1,topic=a_b,partition=0	.Last	The latest lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=T,partition=3	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=a.b,partition=0	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-avg	client-id=c1,topic=a_b,partition=0	.Recent(.Avg)	The average lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=T,partition=3	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=a.b,partition=0	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-lead-min	client-id=c1,topic=a_b,partition=0	.Recent(.Min)	The min lead of the partition. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=T	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=a.b	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1,topic=a_b	.Recent(.Avg)	The average number of records in each request for a topic. Note: For topic names with periods (.), an additional metric with underscores is emitted. However, the periods replaced metric is deprecated. Please use the metric with actual topic name instead.	INFO never expires
+consumer-used	consumer-metrics	application-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the background thread takes to process all available application events.	INFO never expires
+consumer-used	consumer-metrics	application-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the background thread took to process all available application events.	INFO never expires
+consumer-used	consumer-metrics	application-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the application thread to the background thread.	INFO never expires
+consumer-used	consumer-metrics	application-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that application events are taking to be dequeued.	INFO never expires
+consumer-used	consumer-metrics	application-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that an application event took to be dequeued.	INFO never expires
+consumer-used	consumer-metrics	application-events-expired-count	client-id=c1	.Last	The current number of expired application events.	INFO never expires
+consumer-used	consumer-metrics	background-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer-used	consumer-metrics	background-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer-used	consumer-metrics	background-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the background thread to the application thread.	INFO never expires
+consumer-used	consumer-metrics	background-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer-used	consumer-metrics	background-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer-used	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+consumer-used	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+consumer-used	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+consumer-used	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+consumer-used	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+consumer-used	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+consumer-used	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+consumer-used	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+consumer-used	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+consumer-used	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+consumer-used	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+consumer-used	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+consumer-used	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+consumer-used	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+consumer-used	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+consumer-used	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+consumer-used	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+consumer-used	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+consumer-used	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+consumer-used	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+consumer-used	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+consumer-used	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+consumer-used	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+consumer-used	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+consumer-used	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+consumer-used	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+consumer-used	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+consumer-used	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+consumer-used	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+consumer-used	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+consumer-used	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+consumer-used	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+consumer-used	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+consumer-used	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+consumer-used	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+consumer-used	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+consumer-used	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+consumer-used	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+consumer-used	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+consumer-used	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+consumer-used	consumer-metrics	time-between-network-thread-poll-avg	client-id=c1	.Recent(.Avg)	The average time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer-used	consumer-metrics	time-between-network-thread-poll-max	client-id=c1	.Recent(.Max)	The maximum time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer-used	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+consumer-used	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+consumer-used	consumer-metrics	unsent-requests-queue-size	client-id=c1	.Last	The current number of unsent requests in the background thread.	INFO never expires
+consumer-used	consumer-metrics	unsent-requests-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that requests are taking to be sent in the background thread.	INFO never expires
+consumer-used	consumer-metrics	unsent-requests-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that a request remained unsent in the background thread.	INFO never expires
+consumer-used	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+consumer-alone	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+consumer-alone	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+consumer-alone	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-assigned-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-assigned-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-assigned rebalance listener callback	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-lost-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-lost-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-lost rebalance listener callback	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-revoked-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer-alone	consumer-coordinator-metrics	partition-revoked-latency-max	client-id=c1	.Recent(.Max)	The max time taken for a partition-revoked rebalance listener callback	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	records-lag-max	client-id=c1	.Recent(.Max)	The maximum lag in terms of number of records for any partition in this window. NOTE: This is based on current offset and not committed offset	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	records-lead-min	client-id=c1	.Recent(.Min)	The minimum lead in terms of number of records for any partition in this window	INFO never expires
+consumer-alone	consumer-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+consumer-alone	consumer-metrics	application-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the background thread takes to process all available application events.	INFO never expires
+consumer-alone	consumer-metrics	application-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the background thread took to process all available application events.	INFO never expires
+consumer-alone	consumer-metrics	application-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the application thread to the background thread.	INFO never expires
+consumer-alone	consumer-metrics	application-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that application events are taking to be dequeued.	INFO never expires
+consumer-alone	consumer-metrics	application-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that an application event took to be dequeued.	INFO never expires
+consumer-alone	consumer-metrics	application-events-expired-count	client-id=c1	.Last	The current number of expired application events.	INFO never expires
+consumer-alone	consumer-metrics	background-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer-alone	consumer-metrics	background-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+consumer-alone	consumer-metrics	background-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the background thread to the application thread.	INFO never expires
+consumer-alone	consumer-metrics	background-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer-alone	consumer-metrics	background-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+consumer-alone	consumer-metrics	commit-sync-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in commitSync in nanoseconds	INFO never expires
+consumer-alone	consumer-metrics	committed-time-ns-total	client-id=c1	.Total	The total time the consumer has spent in committed in nanoseconds	INFO never expires
+consumer-alone	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+consumer-alone	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+consumer-alone	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+consumer-alone	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+consumer-alone	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+consumer-alone	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+consumer-alone	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+consumer-alone	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+consumer-alone	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+consumer-alone	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+consumer-alone	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+consumer-alone	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+consumer-alone	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+consumer-alone	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+consumer-alone	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+consumer-alone	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+consumer-alone	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+consumer-alone	consumer-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+consumer-alone	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+consumer-alone	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+consumer-alone	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+consumer-alone	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+consumer-alone	consumer-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+consumer-alone	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+consumer-alone	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+consumer-alone	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+consumer-alone	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+consumer-alone	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+consumer-alone	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+consumer-alone	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+consumer-alone	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+consumer-alone	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+consumer-alone	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+consumer-alone	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+consumer-alone	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+consumer-alone	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+consumer-alone	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+consumer-alone	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+consumer-alone	consumer-metrics	time-between-network-thread-poll-avg	client-id=c1	.Recent(.Avg)	The average time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer-alone	consumer-metrics	time-between-network-thread-poll-max	client-id=c1	.Recent(.Max)	The maximum time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+consumer-alone	consumer-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+consumer-alone	consumer-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+consumer-alone	consumer-metrics	unsent-requests-queue-size	client-id=c1	.Last	The current number of unsent requests in the background thread.	INFO never expires
+consumer-alone	consumer-metrics	unsent-requests-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that requests are taking to be sent in the background thread.	INFO never expires
+consumer-alone	consumer-metrics	unsent-requests-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that a request remained unsent in the background thread.	INFO never expires
+consumer-alone	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+share	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+share	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+share	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+share	consumer-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+share	consumer-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+share	consumer-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+share	consumer-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+share	consumer-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+share	consumer-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+share	consumer-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+share	consumer-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+share	consumer-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+share	consumer-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+share	consumer-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+share	consumer-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+share	consumer-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+share	consumer-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+share	consumer-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+share	consumer-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+share	consumer-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+share	consumer-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+share	consumer-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+share	consumer-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+share	consumer-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+share	consumer-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+share	consumer-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+share	consumer-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+share	consumer-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+share	consumer-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+share	consumer-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+share	consumer-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+share	consumer-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+share	consumer-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+share	consumer-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+share	consumer-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+share	consumer-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+share	consumer-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+share	consumer-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+share	consumer-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+share	consumer-share-coordinator-metrics	heartbeat-rate	client-id=c1	.Rate(.Count, .Second)	The number of heartbeats per second	INFO never expires
+share	consumer-share-coordinator-metrics	heartbeat-response-time-max	client-id=c1	.Recent(.Max)	The max time taken to receive a response to a heartbeat request	INFO never expires
+share	consumer-share-coordinator-metrics	heartbeat-total	client-id=c1	.Times	The total number of heartbeats	INFO never expires
+share	consumer-share-coordinator-metrics	last-heartbeat-seconds-ago	client-id=c1	.Last	The number of seconds since the last coordinator heartbeat was sent	INFO never expires
+share	consumer-share-coordinator-metrics	rebalance-rate-per-hour	client-id=c1	.Rate(.Count, .Hour)	The number of rebalance events per hour	INFO never expires
+share	consumer-share-coordinator-metrics	rebalance-total	client-id=c1	.Times	The total number of rebalance events	INFO never expires
+share	consumer-share-fetch-manager-metrics	acknowledgements-error-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of record acknowledgements that resulted in errors per second.	INFO never expires
+share	consumer-share-fetch-manager-metrics	acknowledgements-error-total	client-id=c1	.Total	The total number of record acknowledgements that resulted in errors.	INFO never expires
+share	consumer-share-fetch-manager-metrics	acknowledgements-send-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of record acknowledgements sent per second.	INFO never expires
+share	consumer-share-fetch-manager-metrics	acknowledgements-send-total	client-id=c1	.Total	The total number of record acknowledgements sent.	INFO never expires
+share	consumer-share-fetch-manager-metrics	bytes-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of bytes consumed per second	INFO never expires
+share	consumer-share-fetch-manager-metrics	bytes-consumed-total	client-id=c1	.Total	The total number of bytes consumed	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-latency-avg	client-id=c1	.Recent(.Avg)	The average time taken for a fetch request.	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-latency-max	client-id=c1	.Recent(.Max)	The max time taken for any fetch request.	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-rate	client-id=c1	.Rate(.Count, .Second)	The number of fetch requests per second.	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-size-avg	client-id=c1	.Recent(.Avg)	The average number of bytes fetched per request	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-size-max	client-id=c1	.Recent(.Max)	The maximum number of bytes fetched per request	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-throttle-time-avg	client-id=c1	.Recent(.Avg)	The average throttle time in ms	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-throttle-time-max	client-id=c1	.Recent(.Max)	The maximum throttle time in ms	INFO never expires
+share	consumer-share-fetch-manager-metrics	fetch-total	client-id=c1	.Times	The total number of fetch requests.	INFO never expires
+share	consumer-share-fetch-manager-metrics	records-consumed-rate	client-id=c1	.Rate(.Sum, .Second)	The average number of records consumed per second	INFO never expires
+share	consumer-share-fetch-manager-metrics	records-consumed-total	client-id=c1	.Total	The total number of records consumed	INFO never expires
+share	consumer-share-fetch-manager-metrics	records-per-request-avg	client-id=c1	.Recent(.Avg)	The average number of records in each request	INFO never expires
+share	consumer-share-fetch-manager-metrics	records-per-request-max	client-id=c1	.Recent(.Max)	The maximum number of records in a request.	INFO never expires
+share	consumer-share-metrics	application-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the background thread takes to process all available application events.	INFO never expires
+share	consumer-share-metrics	application-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the background thread took to process all available application events.	INFO never expires
+share	consumer-share-metrics	application-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the application thread to the background thread.	INFO never expires
+share	consumer-share-metrics	application-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that application events are taking to be dequeued.	INFO never expires
+share	consumer-share-metrics	application-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that an application event took to be dequeued.	INFO never expires
+share	consumer-share-metrics	application-events-expired-count	client-id=c1	.Last	The current number of expired application events.	INFO never expires
+share	consumer-share-metrics	background-event-queue-processing-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+share	consumer-share-metrics	background-event-queue-processing-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that the consumer took to process all available background events.	INFO never expires
+share	consumer-share-metrics	background-event-queue-size	client-id=c1	.Last	The current number of events in the queue to send from the background thread to the application thread.	INFO never expires
+share	consumer-share-metrics	background-event-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+share	consumer-share-metrics	background-event-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that background events are taking to be dequeued.	INFO never expires
+share	consumer-share-metrics	last-poll-seconds-ago	client-id=c1	.Last	The number of seconds since the last poll() invocation.	INFO never expires
+share	consumer-share-metrics	poll-idle-ratio-avg	client-id=c1	.Recent(.Avg)	The average fraction of time the consumer's poll() is idle as opposed to waiting for the user code to process records.	INFO never expires
+share	consumer-share-metrics	time-between-network-thread-poll-avg	client-id=c1	.Recent(.Avg)	The average time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+share	consumer-share-metrics	time-between-network-thread-poll-max	client-id=c1	.Recent(.Max)	The maximum time taken, in milliseconds, between each poll in the network thread.	INFO never expires
+share	consumer-share-metrics	time-between-poll-avg	client-id=c1	.Recent(.Avg)	The average delay between invocations of poll() in milliseconds.	INFO never expires
+share	consumer-share-metrics	time-between-poll-max	client-id=c1	.Recent(.Max)	The max delay between invocations of poll() in milliseconds.	INFO never expires
+share	consumer-share-metrics	unsent-requests-queue-size	client-id=c1	.Last	The current number of unsent requests in the background thread.	INFO never expires
+share	consumer-share-metrics	unsent-requests-queue-time-avg	client-id=c1	.Recent(.Avg)	The average time, in milliseconds, that requests are taking to be sent in the background thread.	INFO never expires
+share	consumer-share-metrics	unsent-requests-queue-time-max	client-id=c1	.Recent(.Max)	The maximum time, in milliseconds, that a request remained unsent in the background thread.	INFO never expires
+share	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires
+admin-used	admin-client-metrics	connection-close-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections closed per second	INFO never expires
+admin-used	admin-client-metrics	connection-close-total	client-id=c1	.Total	The total number of connections closed	INFO never expires
+admin-used	admin-client-metrics	connection-count	client-id=c1	.Last	The current number of active connections.	INFO never expires
+admin-used	admin-client-metrics	connection-creation-rate	client-id=c1	.Rate(.Sum, .Second)	The number of new connections established per second	INFO never expires
+admin-used	admin-client-metrics	connection-creation-total	client-id=c1	.Total	The total number of new connections established	INFO never expires
+admin-used	admin-client-metrics	failed-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with failed authentication per second	INFO never expires
+admin-used	admin-client-metrics	failed-authentication-total	client-id=c1	.Total	The total number of connections with failed authentication	INFO never expires
+admin-used	admin-client-metrics	failed-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of failed re-authentication of connections per second	INFO never expires
+admin-used	admin-client-metrics	failed-reauthentication-total	client-id=c1	.Total	The total number of failed re-authentication of connections	INFO never expires
+admin-used	admin-client-metrics	incoming-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of bytes read off all sockets per second	INFO never expires
+admin-used	admin-client-metrics	incoming-byte-total	client-id=c1	.Total	The total number of bytes read off all sockets	INFO never expires
+admin-used	admin-client-metrics	io-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent doing I/O	INFO never expires
+admin-used	admin-client-metrics	io-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time for I/O per select call in nanoseconds.	INFO never expires
+admin-used	admin-client-metrics	io-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent doing I/O	INFO never expires
+admin-used	admin-client-metrics	io-wait-ratio	client-id=c1	.Rate(.Sum, .Nanosecond)	The fraction of time the I/O thread spent waiting	INFO never expires
+admin-used	admin-client-metrics	io-wait-time-ns-avg	client-id=c1	.Recent(.Avg)	The average length of time the I/O thread spent waiting for a socket ready for reads or writes in nanoseconds.	INFO never expires
+admin-used	admin-client-metrics	io-wait-time-ns-total	client-id=c1	.Total	The total time the I/O thread spent waiting	INFO never expires
+admin-used	admin-client-metrics	network-io-rate	client-id=c1	.Rate(.Count, .Second)	The number of network operations (reads or writes) on all connections per second	INFO never expires
+admin-used	admin-client-metrics	network-io-total	client-id=c1	.Times	The total number of network operations (reads or writes) on all connections	INFO never expires
+admin-used	admin-client-metrics	outgoing-byte-rate	client-id=c1	.Rate(.Sum, .Second)	The number of outgoing bytes sent to all servers per second	INFO never expires
+admin-used	admin-client-metrics	outgoing-byte-total	client-id=c1	.Total	The total number of outgoing bytes sent to all servers	INFO never expires
+admin-used	admin-client-metrics	reauthentication-latency-avg	client-id=c1	.Recent(.Avg)	The average latency observed due to re-authentication	INFO never expires
+admin-used	admin-client-metrics	reauthentication-latency-max	client-id=c1	.Recent(.Max)	The max latency observed due to re-authentication	INFO never expires
+admin-used	admin-client-metrics	request-rate	client-id=c1	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+admin-used	admin-client-metrics	request-size-avg	client-id=c1	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+admin-used	admin-client-metrics	request-size-max	client-id=c1	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+admin-used	admin-client-metrics	request-total	client-id=c1	.Times	The total number of requests sent	INFO never expires
+admin-used	admin-client-metrics	response-rate	client-id=c1	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+admin-used	admin-client-metrics	response-total	client-id=c1	.Times	The total number of responses received	INFO never expires
+admin-used	admin-client-metrics	select-rate	client-id=c1	.Rate(.Count, .Second)	The number of times the I/O layer checked for new I/O to perform per second	INFO never expires
+admin-used	admin-client-metrics	select-total	client-id=c1	.Times	The total number of times the I/O layer checked for new I/O to perform	INFO never expires
+admin-used	admin-client-metrics	successful-authentication-no-reauth-total	client-id=c1	.Total	The total number of connections with successful authentication where the client does not support re-authentication	INFO never expires
+admin-used	admin-client-metrics	successful-authentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of connections with successful authentication per second	INFO never expires
+admin-used	admin-client-metrics	successful-authentication-total	client-id=c1	.Total	The total number of connections with successful authentication	INFO never expires
+admin-used	admin-client-metrics	successful-reauthentication-rate	client-id=c1	.Rate(.Sum, .Second)	The number of successful re-authentication of connections per second	INFO never expires
+admin-used	admin-client-metrics	successful-reauthentication-total	client-id=c1	.Total	The total number of successful re-authentication of connections	INFO never expires
+admin-used	admin-client-node-metrics	incoming-byte-rate	client-id=c1,node-id=node-7	.Rate(.Sum, .Second)	The number of incoming bytes per second	INFO never expires
+admin-used	admin-client-node-metrics	incoming-byte-total	client-id=c1,node-id=node-7	.Total	The total number of incoming bytes	INFO never expires
+admin-used	admin-client-node-metrics	outgoing-byte-rate	client-id=c1,node-id=node-7	.Rate(.Sum, .Second)	The number of outgoing bytes per second	INFO never expires
+admin-used	admin-client-node-metrics	outgoing-byte-total	client-id=c1,node-id=node-7	.Total	The total number of outgoing bytes	INFO never expires
+admin-used	admin-client-node-metrics	request-latency-avg	client-id=c1,node-id=node-7	.Recent(.Avg)		INFO never expires
+admin-used	admin-client-node-metrics	request-latency-max	client-id=c1,node-id=node-7	.Recent(.Max)		INFO never expires
+admin-used	admin-client-node-metrics	request-rate	client-id=c1,node-id=node-7	.Rate(.Count, .Second)	The number of requests sent per second	INFO never expires
+admin-used	admin-client-node-metrics	request-size-avg	client-id=c1,node-id=node-7	.Recent(.Avg)	The average size of requests sent.	INFO never expires
+admin-used	admin-client-node-metrics	request-size-max	client-id=c1,node-id=node-7	.Recent(.Max)	The maximum size of any request sent.	INFO never expires
+admin-used	admin-client-node-metrics	request-total	client-id=c1,node-id=node-7	.Times	The total number of requests sent	INFO never expires
+admin-used	admin-client-node-metrics	response-rate	client-id=c1,node-id=node-7	.Rate(.Count, .Second)	The number of responses received per second	INFO never expires
+admin-used	admin-client-node-metrics	response-total	client-id=c1,node-id=node-7	.Times	The total number of responses received	INFO never expires
+admin-used	app-info	commit-id	client-id=c1	.Text	Metric indicating commit-id	INFO never expires
+admin-used	app-info	start-time-ms	client-id=c1	.Whole	Metric indicating start-time-ms	INFO never expires
+admin-used	app-info	version	client-id=c1	.Text	Metric indicating version	INFO never expires
+admin-used	kafka-metrics-count	count	client-id=c1	.Last	total number of registered metrics	INFO never expires

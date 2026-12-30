@@ -1,0 +1,240 @@
+/// Opens what a password locks in key files and stores: AES in PBES2 and, for older stores, RC2. Blood
+/// has AES in GCM only.
+namespace kafka.security
+
+priv fn doubled(x: u32) -> u32 { (x << 1) ^ (if x >= 0x80 { 0x11b } else { 0 }) }
+
+priv fn times(a: u32, b: u32) -> u32 {
+    let sum: u32 = 0
+    let x = a
+    let rest = b
+    while rest > 0 {
+        if rest & 1 == 1 { sum = sum ^ x }
+        x = doubled(x)
+        rest = rest >> 1
+    }
+    sum
+}
+
+priv fn turned(x: u32, bits: u32) -> u32 { ((x << bits) | (x >> (8 - bits))) & 0xff }
+
+struct Aes {
+    keys: Vec<u32>
+    inverse: Vec<u32>
+}
+
+fn Aes.of(key: [u8]) -> Aes {
+    let box: Vec<u32> = [0u32 for _ in 0..256]
+    let inverse: Vec<u32> = [0u32 for _ in 0..256]
+    let p: u32 = 1
+    let q: u32 = 1
+    loop {
+        p = p ^ doubled(p)
+        q = (q ^ (q << 1)) & 0xff
+        q = (q ^ (q << 2)) & 0xff
+        q = (q ^ (q << 4)) & 0xff
+        if q >= 0x80 { q = q ^ 0x09 }
+        box[p.to_u64()] = q ^ turned(q, 1) ^ turned(q, 2) ^ turned(q, 3) ^ turned(q, 4) ^ 0x63
+        if p == 1 { break }
+    }
+    box[0] = 0x63
+    for i in 0..256 { inverse[box[i].to_u64()] = i.to_u32() }
+    let keys: Vec<u32> = []
+    for b in key { keys.push(b.to_u32()) }
+    let round: u32 = 1
+    while keys.len() < 16 * (key.len / 4 + 7) {
+        let at = keys.len()
+        let word: Vec<u32> = keys[at - 4..at].to_vec()
+        if at % key.len == 0 {
+            word = [box[word[1].to_u64()] ^ round, box[word[2].to_u64()], box[word[3].to_u64()], box[word[0].to_u64()]]
+            round = doubled(round)
+        } else if key.len > 24 && at % key.len == 16 {
+            word = [box[w.to_u64()] for w in word]
+        }
+        for i in 0..4 { keys.push(keys[at + i - key.len] ^ word[i]) }
+    }
+    Aes { keys, inverse }
+}
+
+/// The block at `at` of `sealed`, opened but not yet mixed with the block before it.
+fn Aes.open_block(a: Aes, sealed: [u8], at: u64) -> Vec<u32> {
+    let round = a.keys.len() / 16 - 1
+    let state: Vec<u32> = [sealed[at + i].to_u32() ^ a.keys[16 * round + i] for i in 0..16]
+    while round > 0 {
+        round -= 1
+        // The rows are shifted back, and each byte is replaced by the one that stood for it.
+        state = [a.inverse[state[(i + 16 - 4 * (i % 4)) % 16].to_u64()] ^ a.keys[16 * round + i] for i in 0..16]
+        if round > 0 {
+            state = [
+                times(state[i], 14) ^ times(state[i / 4 * 4 + (i + 1) % 4], 11) ^ times(state[i / 4 * 4 + (i + 2) % 4], 13)
+                    ^ times(state[i / 4 * 4 + (i + 3) % 4], 9)
+                for i in 0..16
+            ]
+        }
+    }
+    state
+}
+
+const RC2_TABLE: str = "d978f9c419ddb5ed28e9fd794aa0d89dc67e37832b76538e624c6488448bfba2179a59f587b34f1361456d8d09817d32bd8f40eb86b77b0bf09521225c6b4e8254d66593ce60b21c7356c014a78cf1dc1275ca1f3bbee4d1423dd430a33cb6266fbf0eda4669075727f21d9bbc944303f811c7f690ef3ee706c3d52fc8661ed708e8eade8052eef784aa72ac354d6a2a961ad2715a1549744b9fd05e0418a4ecc2e0416e0f51cbcc2491af50a1f47039997c3a8523b8b47afc02365b255597312d5dfa98e38a92ae05df2910676cbac9d300e6cfe19ea82c6316013f58e289a90d38341bab33ffb0bb480c5fb9b1cd2ec5f3db47e5a59c770aa62068fe7fc1ad"
+
+struct Rc2 { keys: Vec<u32> }
+
+fn Rc2.of(key: [u8]) -> Rc2 {
+    let table = std.enc.hex_decode_vec(RC2_TABLE) ?? []
+    let l: Vec<u32> = []
+    for b in key { l.push(b.to_u32()) }
+    let t = key.len
+    for i in t..128 { l.push(table[((l[i - 1] + l[i - t]) & 0xff).to_u64()].to_u32()) }
+    l[128 - t] = table[l[128 - t].to_u64()].to_u32()
+    for back in 0..128 - t {
+        let i = 127 - t - back
+        l[i] = table[(l[i + 1] ^ l[i + t]).to_u64()].to_u32()
+    }
+    Rc2 { keys: [l[2 * i] | (l[2 * i + 1] << 8) for i in 0..64] }
+}
+
+const RC2_TURNS: [u32; 4] = [1, 2, 3, 5]
+
+fn Rc2.open_block(c: Rc2, sealed: [u8], at: u64) -> Vec<u32> {
+    let r: Vec<u32> = [sealed[at + 2 * i].to_u32() | (sealed[at + 2 * i + 1].to_u32() << 8) for i in 0..4]
+    let key: u64 = 64
+    for round in 0..16 {
+        for back in 0..4 {
+            let i = 3 - back
+            key -= 1
+            let (one, two, three) = (r[(i + 3) % 4], r[(i + 2) % 4], r[(i + 1) % 4])
+            let x = ((r[i] >> RC2_TURNS[i]) | (r[i] << (16 - RC2_TURNS[i]))) & 0xffff
+            r[i] = (x + 0x40000 - c.keys[key] - (one & two) - ((one ^ 0xffff) & three)) & 0xffff
+        }
+        if round == 4 || round == 10 {
+            for back in 0..4 {
+                let i = 3 - back
+                r[i] = (r[i] + 0x10000 - c.keys[(r[(i + 3) % 4] & 63).to_u64()]) & 0xffff
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for word in r {
+        out.push(word & 0xff)
+        out.push(word >> 8)
+    }
+    out
+}
+
+enum BlockCipher { Aes { a: Aes }, Rc2 { c: Rc2 } }
+
+/// CBC with the padding of PKCS #7. A wrong password shows as wrong padding.
+priv fn open_cbc(cipher: BlockCipher, iv: [u8], sealed: [u8]) -> Vec<u8> fails { Unreadable } {
+    let size = iv.len
+    if size == 0 || sealed.len == 0 || sealed.len % size != 0 { fail Unreadable { why: "the encrypted data has a wrong length" } }
+    let out: Vec<u8> = []
+    let before = iv.to_vec()
+    let at: u64 = 0
+    while at < sealed.len {
+        let block = match cipher { .Aes(a) => a.open_block(sealed, at), .Rc2(c) => c.open_block(sealed, at) }
+        for i in 0..size { out.push(((block[i] ^ before[i].to_u32()) & 0xff).to_u8()) }
+        before = sealed[at..at + size].to_vec()
+        at += size
+    }
+    let padding = out[out.len() - 1].to_u64()
+    if padding == 0 || padding > size { fail Unreadable { why: "the password is wrong" } }
+    for i in 0..padding { if out[out.len() - 1 - i].to_u64() != padding { fail Unreadable { why: "the password is wrong" } } }
+    out.truncate(out.len() - padding)
+    out
+}
+
+/// A password as the key derivation of PKCS #12 takes it: two bytes a character, and two more at the end.
+priv fn wide_password(password: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.text.chars(password) {
+        let scalar: u32 = c
+        out.push((scalar >> 8 & 0xff).to_u8())
+        out.push((scalar & 0xff).to_u8())
+    }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+enum StoreHash { Sha1, Sha256 }
+
+priv fn hashed(hash: StoreHash, data: [u8]) -> Vec<u8> {
+    match hash { .Sha1 => std.crypto.sha1(data).to_vec(), .Sha256 => std.crypto.sha256(data).to_vec() }
+}
+
+/// `size` bytes for the use `id`: 1 is a key, 2 is the first block, 3 is a key for a digest (RFC 7292, B).
+priv fn store_key(hash: StoreHash, password: [u8], salt: [u8], rounds: u64, id: u8, size: u64) -> Vec<u8> {
+    let input: Vec<u8> = []
+    for part in [salt, password] {
+        if part.len > 0 { for i in 0..(part.len + 63) / 64 * 64 { input.push(part[i % part.len]) } }
+    }
+    let out: Vec<u8> = []
+    while out.len() < size {
+        let first: Vec<u8> = [id for _ in 0..64]
+        for b in input { first.push(b) }
+        let digest = hashed(hash, first)
+        for _ in 1..rounds { digest = hashed(hash, digest) }
+        for b in digest { if out.len() < size { out.push(b) } }
+        let block: u64 = 0
+        while block < input.len() {
+            let carry: u32 = 1
+            for back in 0..64 {
+                let i = 63 - back
+                carry += input[block + i].to_u32() + digest[i % digest.len()].to_u32()
+                input[block + i] = (carry & 0xff).to_u8()
+                carry = carry >> 8
+            }
+            block += 64
+        }
+    }
+    out
+}
+
+const PBES2: str = "2a864886f70d01050d"
+const PBKDF2: str = "2a864886f70d01050c"
+const HMAC_SHA1: str = "2a864886f70d0207"
+const HMAC_SHA256: str = "2a864886f70d0209"
+const HMAC_SHA512: str = "2a864886f70d020b"
+const RC2_128_SHA1: str = "2a864886f70d010c0105"
+const RC2_40_SHA1: str = "2a864886f70d010c0106"
+
+/// `sealed`, opened with the scheme that `algorithm` names. `algorithm` holds an object identifier and
+/// its parameters.
+priv fn open_with_password(algorithm: Vec<Der>, password: str, sealed: [u8]) -> Vec<u8> fails { Unreadable } {
+    let scheme = der_oid_at(algorithm, 0)?
+    let parameters = der_items(der_at(algorithm, 1, DER_SEQUENCE)?)?
+    if scheme == PBES2 { return open_pbes2(parameters, password, sealed)? }
+    let size: u64 = if scheme == RC2_40_SHA1 { 5 } else if scheme == RC2_128_SHA1 { 16 } else {
+        fail Unreadable { why: "it is encrypted in a way that this client cannot open ($scheme): it knows AES, and RC2 of older stores" }
+    }
+    let salt = der_at(parameters, 0, DER_OCTETS)?
+    let rounds = std.bigint.BigInt.to_u64_wrapping(der_number(der_at(parameters, 1, DER_INTEGER)?))
+    let wide = wide_password(password)
+    let key = store_key(.Sha1, wide, salt, rounds, 1, size)
+    open_cbc(.Rc2 { c: Rc2.of(key) }, store_key(.Sha1, wide, salt, rounds, 2, 8), sealed)?
+}
+
+priv fn open_pbes2(parameters: Vec<Der>, password: str, sealed: [u8]) -> Vec<u8> fails { Unreadable } {
+    let derivation = der_items(der_at(parameters, 0, DER_SEQUENCE)?)?
+    let cipher = der_items(der_at(parameters, 1, DER_SEQUENCE)?)?
+    if der_oid_at(derivation, 0)? != PBKDF2 { fail Unreadable { why: "its key is derived in a way that this client does not know" } }
+    let how = der_items(der_at(derivation, 1, DER_SEQUENCE)?)?
+    let salt = der_at(how, 0, DER_OCTETS)?
+    let rounds = std.bigint.BigInt.to_u64_wrapping(der_number(der_at(how, 1, DER_INTEGER)?)).to_u32()
+    let size: u64 = match der_oid_at(cipher, 0)? {
+        "608648016503040102" => 16,
+        "608648016503040116" => 24,
+        "60864801650304012a" => 32,
+        other => fail Unreadable { why: "it is encrypted with a cipher that this client does not know ($other)" },
+    }
+    let hash = HMAC_SHA1
+    for part in how { if part.tag == DER_SEQUENCE { hash = der_oid_at(der_items(part.body)?, 0)? } }
+    let key = {
+        if hash == HMAC_SHA256 { std.crypto.pbkdf2_hmac_sha256(password, salt, rounds, size) ?? [] }
+        else if hash == HMAC_SHA1 { std.crypto.pbkdf2_hmac_sha1(password, salt, rounds, size) ?? [] }
+        else if hash == HMAC_SHA512 { std.crypto.pbkdf2_hmac_sha512(password, salt, rounds, size) ?? [] }
+        else { fail Unreadable { why: "its key is derived with a hash that this client does not know ($hash)" } }
+    }
+    if key.is_empty() { fail Unreadable { why: "its key cannot be derived" } }
+    open_cbc(.Aes { a: Aes.of(key) }, der_at(cipher, 1, DER_OCTETS)?, sealed)?
+}

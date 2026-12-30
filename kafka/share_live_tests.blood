@@ -1,0 +1,123 @@
+/// The share consumer as programs use it, with its thread, over a cluster in memory.
+namespace kafka.share_tests
+
+fn memory() -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> {
+    let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
+    std.sync.Shared.with_mutex(broker, { mut b => {
+        b.shares.from_earliest = true
+        b.create_topic("t", 1)
+    } })
+    broker
+}
+
+fn write(values: [str]) needs { kafka.Producer } fails { kafka.Error } {
+    for v in values { let _ = kafka.Producer.send(kafka.Record { topic: "t", key: .Some(std.bytes.of_str("k")), value: .Some(std.bytes.of_str(v)) })?.get()? }
+}
+
+const EXPLICIT: (str, str) = ("share.acknowledgement.mode", "explicit")
+
+/// The next records, however many polls it takes to join the group.
+fn some_records() -> Vec<kafka.share.Record<str, i64>> needs { kafka.ShareConsumer } fails { kafka.Error, kafka.share.Unreadable } {
+    for _ in 0i32..50 {
+        let got = kafka.ShareConsumer.poll<str, i64>(200)?
+        if got.len() > 0 { return got }
+    }
+    []
+}
+
+fn failure_of_poll(wait_ms: i64) -> str needs { kafka.ShareConsumer } {
+    let _ = kafka.ShareConsumer.poll<str, i64>(wait_ms) catch {
+        kafka.Error { kind, message, .. } => return "${kind.name()}: $message"
+        kafka.share.Unreadable { origin, record, why } => return "${kafka.share.Unreadable { origin, record, why }}"
+    }
+    "nothing"
+}
+
+test "a program reads typed records and says what became of them" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["00000001", "00000002"])? }
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
+        kafka.ShareConsumer.subscribe(["t"])?
+        kafka.ShareConsumer.watch_commits(true)?
+        let got = some_records()?
+        assert got.len() > 0 && got[0].key == "k" && got[0].offset == 0 && got[0].delivery_count == 1
+        for r in got { kafka.ShareConsumer.acknowledge(r, .Accept)? }
+        let said = kafka.ShareConsumer.commit_sync(.None)?
+        assert said.len() == 1 && said[0].error is .None
+        assert kafka.ShareConsumer.committed()?.len() == 1
+        kafka.ShareConsumer.close(.None)?
+        assert failure_of_poll(0) == "IllegalStateException: This consumer has already been closed."
+    }
+}
+
+test "a record that cannot be read ends the poll, and can be rejected by its number" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["short"])? }
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
+        kafka.ShareConsumer.subscribe(["t"])?
+        assert failure_of_poll(5000).starts_with("RecordDeserializationException: Error deserializing VALUE for partition t-0 at offset 0.")
+        kafka.ShareConsumer.acknowledge_offset("t", 0, 0, .Reject)?
+        assert kafka.ShareConsumer.commit_sync(.None)?.len() == 1
+    }
+}
+
+test "another thread ends a poll that waits" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
+        kafka.ShareConsumer.subscribe(["t"])?
+        let why = ""
+        match std.sys.Thread.spawn(kafka.ShareConsumer.wakeup(), { move w => {
+            std.time.sleep(std.time.millis(100))
+            w.wakeup()
+            kafka.share.Wakeup.release(move w)
+        } }) {
+            .Ok(helper) => {
+                why = failure_of_poll(60_000)
+                std.sys.Thread.join(move helper)
+            }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                kafka.share.Wakeup.release(move arg)
+            }
+        }
+        assert why == "WakeupException: "
+    }
+}
+
+test "settings that a share group does not have are refused" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    let why = ""
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), ("isolation.level", "read_committed")]) } {
+        kafka.ShareConsumer.subscribe(["t"])?
+    } catch { e => { why = "$e" } }
+    assert why == "ConfigException: isolation.level cannot be set when using a share group."
+}
+
+test "refused credentials end each call with the reason, and the client tries again with pauses" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })
+    let started = std.sync.wait_clock_ns()
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
+        kafka.ShareConsumer.subscribe(["t"])?
+        for _ in 0i32..3 {
+            assert failure_of_poll(5000) == "SaslAuthenticationException: no"
+        }
+        kafka.ShareConsumer.close(.Some(0))?
+    }
+    let took_ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    let looks = std.sync.Shared.with_mutex(broker, { mut b => b.looks })
+    assert looks <= (took_ms / 50 + 30) * 2
+}
+
+test "a consumer without a group cannot be made" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    let why = ""
+    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, []) } { kafka.ShareConsumer.subscribe(["t"])? } catch { e => { why = "$e because of ${e.cause}" } }
+    assert why == "KafkaException: Failed to construct Kafka share consumer because of InvalidGroupIdException: You must provide a valid group.id in the consumer configuration."
+}

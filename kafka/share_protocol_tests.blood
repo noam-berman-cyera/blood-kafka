@@ -1,0 +1,261 @@
+/// What a member says to the coordinator and in its sessions, with answers made by hand.
+namespace kafka.share_protocol_tests
+
+const T: kafka.wire.Uuid = kafka.wire.Uuid { hi: 1, lo: 1 }
+
+fn place(partition: i32) -> kafka.share.TopicIdPartition { kafka.share.TopicIdPartition { topic_id: T, topic: "t", partition } }
+
+fn asking(options: kafka.share.Options) -> kafka.share.Asking { kafka.share.Asking { group_id: "g", member_id: "m", options: options.clone() } }
+
+fn options() -> kafka.share.Options { kafka.share.Options { group_id: "g" } }
+
+fn one(what: kafka.share.AcknowledgeType) -> kafka.share.Acks { kafka.share.single(5, what) }
+
+fn said(partition: i32, what: kafka.share.AcknowledgeType) -> Vec<(kafka.share.TopicIdPartition, kafka.share.Acks)> {
+    let acks = one(what)
+    [(place(partition), acks)]
+}
+
+/// `epoch: partitions, with "*" where something is said about records; what is forgotten; the most records`
+fn show(q: Option<kafka.messages.ShareFetchRequest>) -> str {
+    let .Some(r) = q else { return "nothing" }
+    let parts: Vec<str> = []
+    for t in r.topics { for p in t.partitions { parts.push("${p.partition_index}${if p.acknowledgement_batches.len() > 0 { "*" } else { "" }}") } }
+    let gone: Vec<i32> = []
+    for t in r.forgotten_topics_data { for p in t.partitions { gone.push(p) } }
+    "${r.share_session_epoch}: $parts -$gone max ${r.max_records}${if r.is_renew_ack { " renews" } else { "" }}"
+}
+
+test "a session names only what changed" {
+    let s = kafka.share.Session {}
+    let who = asking(options())
+    assert show(s.fetch(who, [place(0), place(1)], kafka.share.Saying {})) == "0: [0, 1] -[] max 500"
+    assert s.hear(0, true)
+    assert show(s.fetch(who, [place(0), place(1)], kafka.share.Saying {})) == "1: [] -[] max 500"
+    assert s.hear(0, true)
+    assert show(s.fetch(who, [place(1), place(2)], kafka.share.Saying {})) == "2: [2] -[0] max 500"
+}
+
+test "acknowledgements for a partition that is not read any more add it and drop it at once" {
+    let s = kafka.share.Session {}
+    let who = asking(options())
+    let _ = s.fetch(who, [place(0)], kafka.share.Saying {})
+    let _ = s.hear(0, true)
+    assert show(s.fetch(who, [place(0)], kafka.share.Saying { acks: said(7, .Accept) })) == "1: [7*] -[7] max 500"
+}
+
+test "a renewal does not wait for records, and news to another node neither" {
+    let s = kafka.share.Session {}
+    let who = asking(options())
+    let _ = s.fetch(who, [place(0)], kafka.share.Saying {})
+    let _ = s.hear(0, true)
+    assert show(s.fetch(who, [place(0)], kafka.share.Saying { acks: said(0, .Renew) })) == "1: [0*] -[] max 0 renews"
+    assert show(s.fetch(who, [place(0)], kafka.share.Saying { news_only: true })) == "nothing"
+    assert show(s.fetch(who, [place(0), place(1)], kafka.share.Saying { news_only: true })) == "1: [1] -[] max 0"
+}
+
+test "a session that the broker lost starts over, with all its partitions" {
+    for (code, is_fetch, starts_over) in [(122i16, true, true), (123, false, true), (133, true, true), (133, false, false), (6, true, false)] {
+        let s = kafka.share.Session {}
+        let who = asking(options())
+        let _ = s.fetch(who, [place(0)], kafka.share.Saying {})
+        let _ = s.hear(0, true)
+        assert !s.hear(code, is_fetch)
+        assert show(s.fetch(who, [place(0)], kafka.share.Saying {})) == if starts_over { "0: [0] -[] max 500" } else { "2: [] -[] max 500" }
+    }
+}
+
+test "there is nothing to acknowledge in without a session, and its epochs begin at 1 again" {
+    let s = kafka.share.Session {}
+    let who = asking(options())
+    assert s.acknowledge(who, said(0, .Accept)).is_none()
+    s.epoch = i32.MAX
+    let _ = s.hear(0, false)
+    assert s.epoch == 1
+}
+
+/// A member that has asked the coordinator at 1000 to let it in.
+fn joining() -> kafka.share.Group {
+    let g = kafka.share.Group.new(options(), "m", 0, 1)
+    g.subscribe(["t"])
+    g.polled(1000)
+    let _ = g.starts_lookup(1000)
+    g.found(.Ok(kafka.messages.FindCoordinatorResponse { coordinators: [kafka.messages.FindCoordinatorResponse.Coordinator { key: "g", node_id: 3, host: "h", port: 1 }] }), 1000)
+    let _ = g.heartbeat(1000)
+    g
+}
+
+fn errors(g: kafka.share.Group) -> str { "${g.errors.map({ e => "$e" })}" }
+
+test "the coordinator has a connection of its own" { assert joining().coordinator.map({ move n => n.id }) == .Some(i32.MAX - 3) }
+
+test "what an error in the answer to a heartbeat does" {
+    // The code, the state after it, whether the coordinator is still known, and what the user hears.
+    for (code, state, is_known, heard) in [
+        (14i16, "Joining", true, "[]")
+        (15, "Joining", false, "[]")
+        (16, "Joining", false, "[]")
+        (25, "Joining", true, "[]")
+        (110, "Joining", true, "[]")
+        (29, "Joining", true, "[TopicAuthorizationException: Topic authorization failed.]")
+        (30, "Fatal", true, "[GroupAuthorizationException: Not authorized to access group: g]")
+        (35, "Fatal", true, "[UnsupportedVersionException: The cluster does not support the share group protocol. To use share groups, the cluster must have the share group protocol enabled.]")
+        (42, "Fatal", true, "[InvalidRequestException: why]")
+        (81, "Fatal", true, "[GroupMaxSizeReachedException: why]")
+    ] {
+        let g = joining()
+        g.beaten(.Ok(kafka.messages.ShareGroupHeartbeatResponse { error_code: code, error_message: .Some("why") }), 1010)
+        assert "$code ${g.state} ${g.coordinator.is_some()} ${errors(g)}" == "$code State.$state $is_known $heard"
+    }
+}
+
+test "a failed heartbeat of a member that joins is repeated at once, with everything that the first one said" {
+    let g = joining()
+    assert g.heartbeat(1005).is_none()
+    g.beaten(.Err(kafka.Error { kind: .Timeout, message: "late" }), 1010)
+    assert g.wait_ms(1010) == 0
+    let .Some((again, _)) = g.heartbeat(1010) else { assert false }
+    assert again.member_epoch == 0 && again.subscribed_topic_names is .Some(_)
+}
+
+test "a coordinator that is not there yet is asked for again, and one that may not be used is not" {
+    let g = kafka.share.Group.new(options(), "m", 0, 1)
+    assert g.starts_lookup(0) && !g.starts_lookup(0)
+    let answer = kafka.messages.FindCoordinatorResponse { coordinators: [kafka.messages.FindCoordinatorResponse.Coordinator { key: "g", node_id: -1, error_code: 15 }] }
+    g.found(.Ok(answer.clone()), 10)
+    assert g.lookup_error.is_none() && !g.starts_lookup(11) && g.starts_lookup(200)
+    answer.coordinators[0].error_code = 30
+    g.found(.Ok(answer.clone()), 210)
+    assert g.lookup_error.map({ move e => "$e" }) == .Some("GroupAuthorizationException: Not authorized to access group: g")
+}
+
+/// Two nodes: partition 0 is with node 1, and partition 1 with node 2.
+fn cluster() -> kafka.cluster.Metadata {
+    let m = kafka.cluster.Metadata.new(kafka.Backoff { first_ms: 100, most_ms: 1000 }, 300_000)
+    m.update(kafka.messages.MetadataResponse {
+        brokers: [kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: 1, host: "a", port: 1 }, kafka.messages.MetadataResponse.MetadataResponseBroker { node_id: 2, host: "b", port: 1 }]
+        topics: [kafka.messages.MetadataResponse.MetadataResponseTopic {
+            name: .Some("t"), topic_id: T
+            partitions: [
+                kafka.messages.MetadataResponse.MetadataResponsePartition { partition_index: 0, leader_id: 1, leader_epoch: 3 }
+                kafka.messages.MetadataResponse.MetadataResponsePartition { partition_index: 1, leader_id: 2, leader_epoch: 3 }
+            ]
+        }]
+    }, 13, m.ask(0, false), 0, { _, _, _ => true })
+    m
+}
+
+fn member(options: kafka.share.Options, known: kafka.cluster.Metadata) -> kafka.share.Requests {
+    let r = kafka.share.Requests.new(asking(options), 1)
+    r.has_member = true
+    r.is_watched = true
+    r.assigned = [place(0).tp(), place(1).tp()]
+    r
+}
+
+/// Each request as `node: what it says`.
+fn sent(out: [kafka.share.Outgoing]) -> str {
+    let texts: Vec<str> = []
+    for o in out {
+        texts.push(match o.request {
+            .Fetch { request } => "${o.node}: fetch ${show(.Some(request.clone()))}"
+            .Acknowledge { request } => {
+                let parts: Vec<i32> = []
+                for t in request.topics { for p in t.partitions { parts.push(p.partition_index) } }
+                "${o.node}: acknowledge ${request.share_session_epoch}: $parts"
+            }
+        })
+    }
+    std.text.join(texts, "; ")
+}
+
+/// Answers all fetches with nothing, except that node 1 hands out partition 0 if `has_records`.
+fn answer(mut r: kafka.share.Requests, out: [kafka.share.Outgoing], mut known: kafka.cluster.Metadata, has_records: bool) {
+    for o in out {
+        let response = kafka.messages.ShareFetchResponse {}
+        if has_records && o.node == 1 {
+            response.responses = [kafka.messages.ShareFetchResponse.ShareFetchableTopicResponse { topic_id: T, partitions: [kafka.messages.ShareFetchResponse.PartitionData {
+                partition_index: 0, acquired_records: [kafka.messages.ShareFetchResponse.AcquiredRecords { first_offset: 5, last_offset: 5, delivery_count: 1 }]
+            }] }]
+        }
+        r.fetched(o.node, o.sent, .Ok(move response), mut known)
+    }
+}
+
+/// What became of acknowledgements so far.
+fn ended(mut r: kafka.share.Requests) -> str {
+    let texts: Vec<str> = []
+    for e in std.mem.replace(mut r.ended, []) { for p in e.parts { texts.push("${p.tip.name()} ${p.acks.offsets()} ${if p.error is .Some(why) { "$why" } else { "fine" }}") } }
+    std.text.join(texts, "; ")
+}
+
+fn words(partition: i32, node: i32) -> kafka.share.Said { kafka.share.Said { tip: place(partition), node, acks: one(.Accept) } }
+
+test "each node gets one request at a time, until records arrive" {
+    let known = cluster()
+    let r = member(options(), known)
+    assert r.poll(mut known, 0).len() == 0
+    r.want_records([])
+    let out = r.poll(mut known, 0)
+    assert sent(out) == "1: fetch 0: [0] -[] max 500; 2: fetch 0: [1] -[] max 500"
+    assert r.poll(mut known, 1).len() == 0
+    answer(mut r, out, mut known, true)
+    assert r.poll(mut known, 2).len() == 0
+    r.want_records([words(0, 1)])
+    assert sent(r.poll(mut known, 3)) == "1: fetch 1: [0*] -[] max 500; 2: fetch 1: [] -[] max 500"
+}
+
+test "with record_limit one node is asked for records, and the other one only hears news" {
+    let known = cluster()
+    let o = options()
+    o.acquire_mode = .RecordLimit
+    let r = member(o, known)
+    r.want_records([])
+    let out = r.poll(mut known, 0)
+    assert sent(out) == "1: fetch 0: [0] -[] max 500; 2: fetch 0: [1] -[] max 0"
+    answer(mut r, out, mut known, false)
+    assert sent(r.poll(mut known, 1)) == "2: fetch 1: [] -[] max 500"
+}
+
+test "an answer that leaves out a partition fails what was said about it" {
+    let known = cluster()
+    let r = member(options(), known)
+    r.want_records([])
+    let first = r.poll(mut known, 0)
+    answer(mut r, first, mut known, false)
+    r.want_records([words(0, 1)])
+    let second = r.poll(mut known, 1)
+    answer(mut r, second, mut known, false)
+    assert ended(mut r) == "t-0 [5] InvalidRecordStateException: Acknowledgement not successful due to invalid response from broker"
+}
+
+test "what is said to a node without a session is lost, and one with a session hears it" {
+    let known = cluster()
+    let r = member(options(), known)
+    r.want_records([])
+    let first = r.poll(mut known, 0)
+    answer(mut r, first, mut known, false)
+    let _ = r.commit_sync([words(0, 9)], 1000, mut known, 1)
+    assert ended(mut r) == "t-0 [5] NotLeaderOrFollowerException: For requests intended only for the leader, this error indicates that the broker is not the current leader. For requests intended for any replica, this error indicates that the broker is not a replica of the topic partition."
+    let _ = r.commit_sync([words(0, 2)], 1000, mut known, 1)
+    assert sent(r.poll(mut known, 1)) == "2: acknowledge 1: [0]"
+}
+
+test "closing tells each node what is left, ends its session, and is over when all have answered" {
+    let known = cluster()
+    let r = member(options(), known)
+    r.want_records([])
+    let first = r.poll(mut known, 0)
+    answer(mut r, first, mut known, false)
+    r.close([words(0, 1)], 1000, mut known, 1)
+    let out = r.poll(mut known, 1)
+    assert sent(out) == "1: acknowledge -1: [0]; 2: acknowledge -1: []"
+    assert !r.is_closed
+    for o in out {
+        let parts: Vec<kafka.messages.ShareAcknowledgeResponse.PartitionData> = if o.node == 1 { [kafka.messages.ShareAcknowledgeResponse.PartitionData { partition_index: 0 }] } else { [] }
+        r.acknowledged(o.node, o.sent, .Ok(kafka.messages.ShareAcknowledgeResponse { responses: [kafka.messages.ShareAcknowledgeResponse.ShareAcknowledgeTopicResponse { topic_id: T, partitions: parts }] }), mut known, 2)
+    }
+    let _ = r.poll(mut known, 2)
+    let _ = r.poll(mut known, 2)
+    assert r.is_closed && ended(mut r) == "t-0 [5] fine"
+}

@@ -1,0 +1,152 @@
+//! The order within a place of a `java.util.HashMap` that Java has turned into a tree.
+namespace kafka.assign
+
+/// Java's red-black tree in one place of the table. Nodes point at each other by number.
+priv struct Tree { root: u64 = 0, nodes: Vec<Node> }
+@derive(Copy)
+priv struct Node { key: u64, up: Option<u64> = .None, left: Option<u64> = .None, right: Option<u64> = .None, red: bool = true }
+
+priv fn Node.child(n: Node, right: bool) -> Option<u64> { if right { n.right } else { n.left } }
+
+priv fn Tree.link(mut t: Tree, up: Option<u64>, right: bool, child: Option<u64>) {
+    if child is .Some(c) { t.nodes[c].up = up }
+    if up is .Some(u) { if right { t.nodes[u].right = child } else { t.nodes[u].left = child } }
+}
+
+/// Turns the tree at `n`, so that its child on the other side takes its place.
+priv fn Tree.rotate(mut t: Tree, n: u64, right: bool) {
+    let Some(child) = t.nodes[n].child(!right) else { return }
+    let up = t.nodes[n].up
+    t.link(.Some(n), !right, t.nodes[child].child(right))
+    if up is .Some(u) { t.link(up, t.nodes[u].right == .Some(n), .Some(child)) } else {
+        t.nodes[child].up = .None
+        t.root = child
+    }
+    t.link(.Some(child), right, .Some(n))
+}
+
+/// Adds a key and returns the key under which it came.
+priv fn Tree.add(mut t: Tree, key: u64, before: (u64, u64) -> bool) -> u64 {
+    let up = t.root
+    let right = !before(key, t.nodes[up].key)
+    while t.nodes[up].child(right) is .Some(next) {
+        up = next
+        right = !before(key, t.nodes[up].key)
+    }
+    let above = t.nodes[up].key
+    let x = t.nodes.len()
+    t.nodes.push(Node { key })
+    t.link(.Some(up), right, .Some(x))
+    t.balance(x)
+    above
+}
+
+priv fn Tree.balance(mut t: Tree, start: u64) {
+    let x = start
+    while true {
+        let Some(up) = t.nodes[x].up else {
+            t.nodes[x].red = false
+            return
+        }
+        if !t.nodes[up].red { return }
+        let Some(top) = t.nodes[up].up else { return }
+        let right = t.nodes[top].right == .Some(up)
+        if t.nodes[top].child(!right) is .Some(uncle) && t.nodes[uncle].red {
+            t.nodes[uncle].red = false
+            t.nodes[up].red = false
+            t.nodes[top].red = true
+            x = top
+            continue
+        }
+        let outer = up
+        if t.nodes[up].child(!right) == .Some(x) {
+            t.rotate(up, right)
+            outer = x
+            x = up
+        }
+        t.nodes[outer].red = false
+        t.nodes[top].red = true
+        t.rotate(top, !right)
+    }
+}
+
+priv struct Place { keys: Vec<u64>, tree: Option<Tree> }
+
+/// Java keeps a tree until it splits it into parts of this size or less.
+priv const LARGEST_LIST: u64 = 6
+
+/// The keys of a table that got them in this order while it grew from `start` to `end` places.
+/// `before` says whether the first key goes left of the second in a tree.
+fn table_order(hashes: [u32], start: u64, end: u64, newest_first: bool, before: (u64, u64) -> bool) -> Vec<u64> {
+    let table: Vec<Place> = [Place { keys: [], tree: .None } for _ in 0..start]
+    for k in 0..hashes.len() {
+        if newest_first && k > table.len() * 3 / 4 { table = grow(table, hashes, before) }
+        let here = place(hashes[k], table.len())
+        if table[here].tree is .Some(grown) {
+            let tree = grown.clone()
+            let parent = tree.add(k, before)
+            let after = table[here].keys.find_index({ other => other == parent }) ?? 0
+            put_at(mut table[here].keys, after + 1, k)
+            root_first(mut table[here].keys, tree.nodes[tree.root].key)
+            table[here].tree = .Some(tree)
+        } else {
+            let many = table[here].keys.len() >= if newest_first { 7 } else { 8 }
+            if newest_first { put_at(mut table[here].keys, 0, k) } else { table[here].keys.push(k) }
+            if many && table.len() < 64 {
+                table = grow(table, hashes, before)
+            } else if many {
+                table[here] = as_tree(table[here].keys.clone(), before)
+            }
+        }
+        if !newest_first && k + 1 > table.len() * 3 / 4 { table = grow(table, hashes, before) }
+    }
+    while table.len() < end { table = grow(table, hashes, before) }
+    let order: Vec<u64> = []
+    for p in table { order.append_copy(p.keys) }
+    order
+}
+
+priv fn grow(table: Vec<Place>, hashes: [u32], before: (u64, u64) -> bool) -> Vec<Place> {
+    let twice = table.len() * 2
+    let low: Vec<Place> = []
+    let high: Vec<Place> = []
+    for at in 0..table.len() {
+        let p = table[at]
+        let stay = [k for k in p.keys if place(hashes[k], twice) == at]
+        let go = [k for k in p.keys if place(hashes[k], twice) != at]
+        let whole = stay.is_empty() || go.is_empty()
+        for (part, up) in [(stay, false), (go, true)] {
+            let made = if p.tree is .None || part.len() <= LARGEST_LIST {
+                Place { keys: part.clone(), tree: .None }
+            } else if whole {
+                p.clone()
+            } else {
+                as_tree(part.clone(), before)
+            }
+            if up { high.push(move made) } else { low.push(move made) }
+        }
+    }
+    low.append_move(move high)
+    low
+}
+
+priv fn as_tree(move keys: Vec<u64>, before: (u64, u64) -> bool) -> Place {
+    let tree = Tree { nodes: [Node { key: keys[0], red: false }] }
+    for k in keys[1..keys.len()] { let _ = tree.add(k, before) }
+    root_first(mut keys, tree.nodes[tree.root].key)
+    Place { keys, tree: .Some(tree) }
+}
+
+priv fn root_first(mut keys: Vec<u64>, root: u64) {
+    keys.retain { k => k != root }
+    put_at(mut keys, 0, root)
+}
+
+priv fn put_at(mut keys: Vec<u64>, at: u64, key: u64) {
+    keys.push(key)
+    let i = keys.len() - 1
+    while i > at {
+        keys.swap(i, i - 1)
+        i -= 1
+    }
+}

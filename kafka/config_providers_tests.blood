@@ -1,0 +1,41 @@
+namespace kafka.config_providers_tests
+
+/// The answer in the form of `java/Providers.java`.
+fn answer(line: str, folder: str) -> str needs { std.sys.Fs, std.sys.Env, std.Log } {
+    let given: Vec<(str, str)> = []
+    for one in line.split("\t") {
+        let at = one.find("=") catch { _ => continue }
+        given.push((one[0..at].clone(), one[at + 1..one.len()].clone().replace("DIR", folder)))
+    }
+    let told = try { "ok ${std.text.join(kafka.config.resolve(given)?.map({ s => "${s.0}=${s.1}" }), "\t")}" } catch { e => "$e" }
+    told.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace(std.text.from_scalar(12), "\\f").replace(folder, "DIR")
+}
+
+/// `testdata/providers.txt` is what `java/Providers.java` prints for `testdata/provider_cases.txt`.
+test "values from the environment, files and folders are filled in as by Java's config providers" {
+    let known = std.sys.EnvMap.from([("KAFKA_ONE", "eins"), ("KAFKA_TWO", "zwei"), ("OTHER", "drei")])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move known), std.Log.Null } {
+        let count = std.test.with_temp_dir_in("/tmp", "providers", { made => {
+            let folder = std.sys.Fs.resolve(made)?
+            std.sys.Fs.write("$folder/a.properties", std.sys.Fs.read("kafka/testdata/provider_file.txt")?)?
+            std.sys.Fs.make_dir_all("$folder/sub/folder")?
+            std.sys.Fs.write("$folder/sub/word", std.bytes.of_str("in a file\n"))?
+            std.sys.Fs.write("$folder/outside", std.bytes.of_str("out"))?
+            std.sys.Fs.write("$folder/sub/bytes", [0xff, 0x41])?
+            let rows = 0u64
+            for row in std.sys.Fs.read_text("kafka/testdata/providers.txt")?.lines() {
+                let at = row.find(" -> ")?
+                std.test.assert_eq_str(row[0..at], answer(row[0..at], folder), row[at + 4..row.len()])
+                rows += 1
+            }
+            rows
+        } })?
+        assert count == 104
+    }
+}
+
+test "a client says that its config providers have not been asked" {
+    let given: Vec<(str, str)> = [("bootstrap.servers", "a:1"), ("config.providers", "e"), ("config.providers.e.class", "org.apache.kafka.common.config.provider.EnvVarConfigProvider")]
+    let why = try { let _ = kafka.config.Settings.producer(given)?; "" } catch { e => "$e" }
+    assert why.contains("kafka.config.resolve")
+}

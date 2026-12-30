@@ -1,0 +1,440 @@
+/// One round of a producer's work: which requests to make now, and what their answers mean.
+namespace kafka.producer
+
+/// What a request was for.
+pub enum Tag {
+    /// The place and number of each batch in it.
+    Records { batches: Vec<(u64, u64)> }
+    Transaction
+}
+
+/// A transactional request that waits for its node. The node stays, also when the client learns of others meanwhile.
+struct Starting { request: Pending, since: i64, target: Option<kafka.cluster.Node> }
+
+/// Makes the requests that are due. Answers how long the producer has nothing to do.
+pub fn Producer.step<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) -> i64 {
+    p.meet(mut cluster, now)
+    if p.options.idempotence {
+        p.resolve()
+        let error = p.txn.error.clone()
+        if p.txn.phase == .FatalError {
+            if error is .Some(e) { p.abort(e, false) }
+            return p.options.retry.first_ms
+        }
+        if p.txn.phase == .AbortableError && error is .Some(e) && (e.kind == .TransactionalIdAuthorization || e.kind == .ClusterAuthorization) {
+            p.fail_requests(kafka.Error { kind: .Authentication, message: "$e", cause: "$e" }, false)
+            p.abort(e, false)
+            p.move_to(.Uninitialized)
+            if p.txn.transition is .Some(t) { p.txn.settle(.Some(t.ticket), .Some(e.clone())) }
+            return 0
+        }
+        p.renew()
+        if p.step_transaction(mut cluster, now) is .Some(wait) { return wait }
+    }
+    p.step_records(mut cluster, now)
+}
+
+/// Whether a transactional request is under way or about to start.
+pub fn Producer.has_request<W: std.Storable>(p: Producer<W>) -> bool { p.asked.is_some() || p.starting.is_some() }
+
+/// Exchanges news with the network: topics to ask for, and what is known of them.
+fn Producer.meet<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) {
+    if cluster.metadata.version != p.known.version { p.learn(cluster.metadata, now) }
+    let (epoch, version) = cluster.feature("transaction.version")
+    p.features = Features { epoch, transaction_version: version }
+    if p.topics_changed {
+        cluster.topics = .Names { names: p.topics.keys(), auto_create: true }
+        p.topics_changed = false
+    }
+    let is_new = p.new_topics.any({ name => !cluster.new_topics.contains(name) })
+    cluster.new_topics = p.new_topics.clone()
+    if p.wanted == .All { cluster.metadata.want(false) } else if is_new || p.wanted == .New { cluster.metadata.want_new_topics() }
+    p.wanted = .Nothing
+}
+
+/// `Some` while a transactional request is under way: nothing else is sent then.
+fn Producer.step_transaction<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) -> Option<i64> {
+    if p.asked.is_some() { return .Some(p.options.retry.first_ms) }
+    if p.starting.is_none() {
+        if p.txn.phase == .AbortableError {
+            p.abort(p.txn.error.clone() ?? failure(.Kafka, ""), true)
+        } else if p.txn.phase == .Aborting {
+            p.abort(failure(.TransactionAborted, "Failing batch since transaction was aborted"), true)
+        }
+        let .Some(next) = p.next_request() else { return .None }
+        p.not_before = if next.is_retry { now + next.wait_ms } else { 0 }
+        p.starting = .Some(Starting { request: next, since: now, target: .None })
+    }
+    if p.not_before > now { return .Some(p.not_before - now) }
+    let taken = std.mem.replace(mut p.starting, .None)
+    let .Some(Starting { request, since, target: chosen }) = move taken else { return .None }
+    let place = p.coordinator_of(request)
+    let node = if chosen.is_some() { chosen } else if place is .Some((kind, _)) { p.coordinator(kind) } else { cluster.least_loaded(now).node }
+    let .Some(target) = node else {
+        p.look_again(mut cluster, move request)
+        return .Some(if place.is_some() { 0 } else { p.options.retry.first_ms })
+    }
+    if !cluster.ready(target, now) {
+        if cluster.refusal(target.id) is .Some(why) {
+            p.txn.pending.push(move request)
+            p.fail_requests(why, true)
+            return .Some(0)
+        }
+        let phase = cluster.phase(target.id)
+        if phase == .Some(.Lost) || now - since > p.options.request_timeout_ms {
+            p.look_again(mut cluster, move request)
+            return .Some(if place.is_some() { 0 } else { p.options.retry.first_ms })
+        }
+        p.starting = .Some(Starting { request, since, target: .Some(target) })
+        return .Some(p.options.retry.first_ms)
+    }
+    if place is .Some((FOR_TRANSACTION, _)) && cluster.versions(target.id) is .Some(v) { p.txn.coordinator_bumps = (v.latest(22) ?? -1) >= 3 }
+    try { p.send_request(mut cluster, target.id, request, now)? } catch { e => {
+        p.fatal(request, network_error(e))
+        return .Some(0)
+    } }
+    p.asked = .Some(request)
+    .Some(p.options.retry.first_ms)
+}
+
+pub fn network_error(e: kafka.net.Error) -> kafka.Error {
+    match e {
+        .Disconnected { why } => failure(.Disconnect, why)
+        .TimedOut { waited_ms } => failure(.Timeout, "Timed out after $waited_ms ms")
+        .UnsupportedVersion { why } => failure(.UnsupportedVersion, why)
+        .Protocol { why } => failure(.Kafka, why)
+    }
+}
+
+/// The broker of a request cannot be reached: it may have moved.
+fn Producer.look_again<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, move request: Pending) {
+    if p.coordinator_of(request) is .Some((kind, key)) { p.find_coordinator(kind, key) } else { cluster.metadata.want(false) }
+    p.again(move request)
+}
+
+fn Producer.again<W: std.Storable>(mut p: Producer<W>, move request: Pending) {
+    request.wait_ms = p.options.retry.first_ms
+    p.repeat(move request)
+}
+
+const LAST_BEFORE_V2_PRODUCE: i16 = 11
+const LAST_BEFORE_V2: i16 = 4
+
+fn Producer.send_request<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, conn: i32, request: Pending, now: i64) fails { kafka.net.Error } {
+    let id = p.options.transactional_id.clone() ?? ""
+    let timeout_ms = p.options.request_timeout_ms
+    match request.ask {
+        .Find { kind, key } => {
+            let api = kafka.messages.FindCoordinatorRequest.API
+            let version = cluster.version(conn, api, "FIND_COORDINATOR", if kind == FOR_TRANSACTION { 1 } else { api.min }, api.max)?
+            let q = kafka.messages.FindCoordinatorRequest { key_type: kind }
+            if version >= 4 { q.coordinator_keys = [key.clone()] } else { q.key = key.clone() }
+            cluster.send(conn, q, kafka.cluster.Sending { version, timeout_ms }, .Transaction, now)?
+        }
+        .Init { identity, .. } => {
+            let api = kafka.messages.InitProducerIdRequest.API
+            let version = cluster.version(conn, api, "INIT_PRODUCER_ID", api.min, api.max - 1)?
+            let q = kafka.messages.InitProducerIdRequest {
+                transactional_id: p.options.transactional_id.clone()
+                transaction_timeout_ms: if p.options.transactional_id.is_some() { p.options.transaction_timeout_ms } else { i32.MAX }
+                producer_id: identity.id, producer_epoch: identity.epoch
+            }
+            cluster.send(conn, q, kafka.cluster.Sending { version, timeout_ms }, .Transaction, now)?
+        }
+        .AddPartitions { identity, partitions } => {
+            let api = kafka.messages.AddPartitionsToTxnRequest.API
+            let version = cluster.version(conn, api, "ADD_PARTITIONS_TO_TXN", api.min, 3)?
+            let topics: std.OrderedMap<str, Vec<i32>> = std.OrderedMap.new()
+            for tp in partitions {
+                let list = topics.get(tp.topic) ?? []
+                list.push(tp.partition)
+                let _ = topics.insert(tp.topic.clone(), list)
+            }
+            let q = kafka.messages.AddPartitionsToTxnRequest {
+                v3_and_below_transactional_id: id, v3_and_below_producer_id: identity.id, v3_and_below_producer_epoch: identity.epoch
+                v3_and_below_topics: topics.entries().map({ t => kafka.messages.AddPartitionsToTxnRequest.AddPartitionsToTxnTopic { name: t.0.clone(), partitions: t.1.clone() } })
+            }
+            cluster.send(conn, q, kafka.cluster.Sending { version, timeout_ms }, .Transaction, now)?
+        }
+        .AddOffsets { identity, group, .. } => {
+            let api = kafka.messages.AddOffsetsToTxnRequest.API
+            let version = cluster.version(conn, api, "ADD_OFFSETS_TO_TXN", api.min, api.max)?
+            let q = kafka.messages.AddOffsetsToTxnRequest { transactional_id: id, producer_id: identity.id, producer_epoch: identity.epoch, group_id: group.group_id.clone() }
+            cluster.send(conn, q, kafka.cluster.Sending { version, timeout_ms }, .Transaction, now)?
+        }
+        .CommitOffsets { identity, offsets, group } => p.send_offset_commit(mut cluster, conn, identity, offsets, group, now)?
+        .End { identity, commit, is_v2 } => {
+            let api = kafka.messages.EndTxnRequest.API
+            let version = cluster.version(conn, api, "END_TXN", api.min, api.max)?
+            let q = kafka.messages.EndTxnRequest { transactional_id: id, producer_id: identity.id, producer_epoch: identity.epoch, committed: commit }
+            cluster.send(conn, q, kafka.cluster.Sending { version: if is_v2 { version } else { std.num.min<i16>(version, LAST_BEFORE_V2) }, timeout_ms }, .Transaction, now)?
+        }
+    }
+}
+
+fn Producer.send_offset_commit<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, conn: i32, identity: Identity, offsets: [(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)], group: kafka.consumer.GroupMetadata, now: i64) fails { kafka.net.Error } {
+    let topics: Vec<kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestTopic> = []
+    let all_have_ids = true
+    for one in offsets {
+        let id = if p.known.topic(one.0.topic) is .Some(t) { t.id } else { kafka.wire.NO_UUID }
+        if id == kafka.wire.NO_UUID { all_have_ids = false }
+        let at = topics.find_index({ t => t.name == one.0.topic }) ?? topics.len()
+        if at == topics.len() { topics.push(kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestTopic { name: one.0.topic.clone(), topic_id: id }) }
+        topics[at].partitions.push(kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestPartition {
+            partition_index: one.0.partition, committed_offset: one.1.offset, committed_leader_epoch: one.1.epoch ?? -1, committed_metadata: .Some(one.1.metadata.clone())
+        })
+    }
+    let api = kafka.messages.TxnOffsetCommitRequest.API
+    let latest: i16 = if !p.txn.is_v2 { LAST_BEFORE_V2 } else if all_have_ids { api.max } else { 5 }
+    let version = cluster.version(conn, api, "TXN_OFFSET_COMMIT", api.min, latest)?
+    if version < 3 && (group.member_id != "" || group.generation != -1 || group.instance_id.is_some()) {
+        fail .UnsupportedVersion { why: "Broker doesn't support group metadata commit API on version $version, minimum supported request version is 3 which requires brokers to be on version 2.5 or above." }
+    }
+    let q = kafka.messages.TxnOffsetCommitRequest {
+        transactional_id: p.options.transactional_id.clone() ?? "", group_id: group.group_id.clone(), producer_id: identity.id, producer_epoch: identity.epoch
+        generation_id_or_member_epoch: group.generation, member_id: group.member_id.clone(), group_instance_id: group.instance_id.clone(), topics
+    }
+    cluster.send(conn, q, kafka.cluster.Sending { version, timeout_ms: p.options.request_timeout_ms }, .Transaction, now)?
+}
+
+fn Producer.step_records<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, now: i64) -> i64 {
+    let ready = p.ready(now)
+    if ready.topics_without_leader.len() > 0 {
+        for topic in ready.topics_without_leader { let _ = p.use_topic(topic, now) }
+        cluster.metadata.want(false)
+    }
+    let wait = ready.wait_ms
+    let requests: Vec<(i32, Vec<Sent>)> = []
+    let has_ready = false
+    for conn in ready.nodes {
+        let .Some(node) = p.known.node(conn) else { continue }
+        let can_take = cluster.ready(node, now)
+        p.saw_node(conn, now, can_take)
+        if can_take {
+            has_ready = true
+            requests.push((conn, p.drain(conn, now)))
+        } else { wait = std.num.min<i64>(wait, cluster.delay(conn, now)) }
+    }
+    let next_end = p.expire(now)
+    for one in requests { p.facts.push(.Request { batches: one.1.map({ b => b.fact.clone() }) }) }
+    for (conn, batches) in requests { if batches.len() > 0 { p.send_records(mut cluster, conn, batches, now) } }
+    if has_ready { 0 } else { std.num.max<i64>(std.num.min<i64>(wait, next_end), 0) }
+}
+
+/// Fails what has not been delivered in time. Answers how long until the next batch is due.
+fn Producer.expire<W: std.Storable>(mut p: Producer<W>, now: i64) -> i64 {
+    let limit = p.options.delivery_timeout_ms
+    let next = i64.MAX
+    let late: Vec<(u64, Batch<W>)> = []
+    for lane in 0u64..p.lanes.len() {
+        while p.lanes[lane].flying.len() > 0 && now - p.lanes[lane].flying[0].created_at >= limit {
+            late.push((lane, p.lanes[lane].flying.remove(0) catch { _ => break }))
+        }
+        if p.lanes[lane].flying.len() > 0 { next = std.num.min<i64>(next, p.lanes[lane].flying[0].created_at + limit - now) }
+        while (if p.lanes[lane].waiting.front() is .Some(b) { now - b.created_at >= limit } else { false }) {
+            if p.lanes[lane].waiting.pop_front() is .Some(b) { late.push((lane, b)) }
+        }
+        if p.lanes[lane].waiting.front() is .Some(b) { next = std.num.min<i64>(next, b.created_at + limit - now) }
+    }
+    late.drain_with({ move one => {
+        let (lane, batch) = move one
+        let tp = p.lanes[lane].tp.clone()
+        let why = "Expiring ${batch.count} record(s) for ${tp.topic}-${tp.partition}:${now - batch.created_at} ms has passed since batch creation. The request has not been sent, or no server response has been received yet."
+        let after = batch.origin.sequence + batch.count
+        let is_retry = batch.is_retry
+        p.fail_batch(lane, move batch, failure(.Timeout, why), [], false)
+        if p.options.idempotence && is_retry { p.lanes[lane].unresolved = .Some(std.num.max<i32>(p.lanes[lane].unresolved ?? after, after)) }
+    } })
+    next
+}
+
+fn Producer.send_records<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, conn: i32, batches: [Sent], now: i64) {
+    let topics: Vec<kafka.messages.ProduceRequest.TopicProduceData> = []
+    let places: Vec<(u64, u64)> = []
+    for one in batches {
+        places.push((one.lane, one.id))
+        let at = topics.find_index({ t => t.name == one.tp.topic }) ?? topics.len()
+        if at == topics.len() {
+            topics.push(kafka.messages.ProduceRequest.TopicProduceData { name: one.tp.topic.clone(), topic_id: if p.known.topic(one.tp.topic) is .Some(t) { t.id } else { kafka.wire.NO_UUID } })
+        }
+        topics[at].partition_data.push(kafka.messages.ProduceRequest.PartitionProduceData { index: one.tp.partition, records: .Some(one.bytes.clone()) })
+    }
+    let request = kafka.messages.ProduceRequest {
+        transactional_id: p.options.transactional_id.clone(), acks: p.options.acks, timeout_ms: p.options.request_timeout_ms.to_i32(), topic_data: topics
+    }
+    let api = kafka.messages.ProduceRequest.API
+    let latest = if p.options.transactional_id.is_some() && !p.txn.is_v2 { LAST_BEFORE_V2_PRODUCE } else { api.max }
+    try {
+        let version = cluster.version(conn, api, "PRODUCE", api.min, latest)?
+        let how = kafka.cluster.Sending { version, timeout_ms: p.options.request_timeout_ms, wants_answer: p.options.acks != 0 }
+        cluster.send(conn, request, how, .Records { batches: places.clone() }, now)?
+    } catch { _ => for place in places { p.batch_done(mut cluster, place, Answer { code: UNSUPPORTED_VERSION }, now) } }
+}
+
+const UNSUPPORTED_VERSION: i16 = 35
+const REQUEST_TIMED_OUT: i16 = 7
+const NETWORK_EXCEPTION: i16 = 13
+const MESSAGE_TOO_LARGE: i16 = 10
+const DUPLICATE_SEQUENCE: i16 = 46
+const TOPIC_AUTHORIZATION: i16 = 29
+const CLUSTER_AUTHORIZATION: i16 = 31
+const NOT_LEADER: i16 = 6
+const FENCED_LEADER_EPOCH: i16 = 74
+
+/// What a broker says about one batch.
+struct Answer {
+    code: i16 = 0
+    message: Option<str> = .None
+    offset: i64 = -1
+    append_time: i64 = -1
+    log_start: i64 = -1
+    single: Vec<(i32, Option<str>)> = []
+}
+
+/// Takes the end of a request.
+pub fn Producer.handle<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, done: kafka.cluster.Done<Tag>, now: i64) {
+    match done.tag {
+        .Transaction => p.handle_transaction(mut cluster, done, now)
+        .Records { batches } => match done.outcome {
+            .Sent => for place in batches { p.batch_done(mut cluster, place, Answer {}, now) }
+            .Lost { timed_out, .. } => {
+                let answer = if timed_out { Answer { code: REQUEST_TIMED_OUT, message: .Some("Disconnected from node ${done.conn} due to timeout") } }
+                    else { Answer { code: NETWORK_EXCEPTION, message: .Some("Disconnected from node ${done.conn}") } }
+                for place in batches { p.batch_done(mut cluster, place, answer, now) }
+            }
+            .Answered { frame } => {
+                let read: Option<kafka.messages.ProduceResponse> = try { .Some(kafka.net.decode<kafka.messages.ProduceResponse>(frame.clone(), done.api, done.version, done.correlation)?) } catch { _ => .None }
+                match read {
+                    .Some(r) => {
+                        p.handle_produced(mut cluster, done, batches, r, now)
+                        p.facts.push(.Answered { conn: done.conn, took_ms: done.done_at - done.sent_at })
+                    }
+                    .None => {
+                        cluster.close(done.conn, now)
+                        for place in batches { p.batch_done(mut cluster, place, Answer { code: NETWORK_EXCEPTION, message: .Some("Disconnected from node ${done.conn}") }, now) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Producer.handle_produced<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, done: kafka.cluster.Done<Tag>, batches: [(u64, u64)], r: kafka.messages.ProduceResponse, now: i64) {
+    if r.throttle_time_ms > 0 && done.version >= 6 { cluster.throttle(done.conn, r.throttle_time_ms, now) }
+    let moves: Vec<kafka.cluster.Moved> = []
+    for topic in r.responses {
+        for one in topic.partition_responses {
+            for place in batches {
+                let tp = p.lanes[place.0].tp.clone()
+                let is_topic = if done.version >= 13 { p.known.topic(tp.topic) is .Some(t) && t.id == topic.topic_id } else { tp.topic == topic.name }
+                if !is_topic || tp.partition != one.index { continue }
+                if (one.error_code == NOT_LEADER || one.error_code == FENCED_LEADER_EPOCH) && one.current_leader.leader_id != -1 && one.current_leader.leader_epoch != -1 {
+                    moves.push(kafka.cluster.Moved { to: tp, leader: one.current_leader.leader_id, epoch: one.current_leader.leader_epoch })
+                }
+                p.batch_done(mut cluster, place, Answer {
+                    code: one.error_code, message: one.error_message.clone(), offset: one.base_offset, append_time: one.log_append_time_ms, log_start: one.log_start_offset
+                    single: one.record_errors.map({ e => (e.batch_index, e.batch_index_error_message.clone()) })
+                }, now)
+            }
+        }
+    }
+    if moves.len() > 0 {
+        let nodes = r.node_endpoints.map({ e => kafka.cluster.Node { id: e.node_id, host: e.host.clone(), port: e.port, rack: e.rack.clone() } })
+        if cluster.metadata.moved(moves, nodes).len() > 0 { p.learn(cluster.metadata, now) }
+    }
+}
+
+fn Producer.batch_done<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, place: (u64, u64), answer: Answer, now: i64) {
+    let lane = place.0
+    // A batch that ran out of time while it was under way has ended already.
+    let .Some(batch) = p.take_flying(lane, place.1) else { return }
+    if p.options.max_in_flight == 1 { p.lanes[lane].is_muted = false }
+    if answer.code == 0 || answer.code == DUPLICATE_SEQUENCE && !p.may_retry(lane, batch, answer, now) { return p.succeed(lane, move batch, answer) }
+    if answer.code == MESSAGE_TOO_LARGE && batch.count > 1 { return p.split(lane, move batch) }
+    if p.may_retry(lane, batch, answer, now) {
+        batch.attempts += 1
+        batch.last_append = std.num.max<i64>(batch.last_append, now)
+        batch.last_attempt = batch.last_append
+        batch.is_retry = true
+        p.facts.push(.Retried { topic: p.lanes[lane].tp.topic.clone(), records: batch.count })
+        p.put_back(lane, move batch)
+    } else {
+        let error = kafka.error_with(answer.code, answer.message) ?? failure(.Kafka, "")
+        let single: Vec<(i32, kafka.Error)> = []
+        for one in answer.single {
+            let message = one.1.clone() ?? error.message
+            single.push((one.0, if answer.single.len() == 1 { failure(error.kind, message) } else { failure(.InvalidRecord, message) }))
+        }
+        if answer.code == TOPIC_AUTHORIZATION { error = failure(.TopicAuthorization, "Not authorized to access topics: [${p.lanes[lane].tp.topic}]") }
+        if answer.code == CLUSTER_AUTHORIZATION { error = failure(.ClusterAuthorization, "The producer is not authorized to do idempotent sends") }
+        let adjust = batch.attempts < p.options.retries
+        p.fail_batch(lane, move batch, error, single, adjust)
+    }
+    if kafka.cluster.is_stale_metadata(answer.code) { cluster.metadata.want(false) }
+}
+
+fn Producer.may_retry<W: std.Storable>(mut p: Producer<W>, lane: u64, batch: Batch<W>, answer: Answer, now: i64) -> bool {
+    now - batch.created_at < p.options.delivery_timeout_ms && batch.attempts < p.options.retries && p.can_repeat(lane, batch, answer.code, answer.log_start)
+}
+
+fn Producer.succeed<W: std.Storable>(mut p: Producer<W>, lane: u64, move batch: Batch<W>, answer: Answer) {
+    if p.options.idempotence {
+        p.lanes[lane].acked = std.num.max<i32>(p.lanes[lane].acked, batch.origin.sequence + batch.count - 1)
+        if answer.offset >= 0 { p.lanes[lane].acked_offset = std.num.max<i64>(p.lanes[lane].acked_offset, answer.offset + batch.count.to_i64() - 1) }
+    }
+    p.end_batch(p.lanes[lane].tp.clone(), move batch, .Written { offset: answer.offset, append_time: answer.append_time })
+}
+
+fn Producer.fail_batch<W: std.Storable>(mut p: Producer<W>, lane: u64, move batch: Batch<W>, error: kafka.Error, single: Vec<(i32, kafka.Error)>, adjust: bool) {
+    let origin = batch.origin
+    let count = batch.count
+    p.facts.push(.Failed { topic: p.lanes[lane].tp.topic.clone(), records: count })
+    p.end_batch(p.lanes[lane].tp.clone(), move batch, .Failed { error: error.clone(), single: single.clone() })
+    if !p.options.idempotence { return }
+    p.note_error(error)
+    if p.txn.phase == .FatalError { return }
+    let is_transactional = p.options.transactional_id.is_some()
+    if error.kind == .OutOfOrderSequence && !is_transactional { p.want_new_epoch(lane) }
+    else if error.kind == .UnknownProducerId { p.forget_numbers(lane) }
+    else if adjust { if is_transactional { p.close_gap(lane, origin, count) } else { p.want_new_epoch(lane) } }
+}
+
+/// Makes smaller batches of one that a broker finds too large.
+fn Producer.split<W: std.Storable>(mut p: Producer<W>, lane: u64, move batch: Batch<W>) {
+    p.facts.push(.Split)
+    let topic = p.lanes[lane].tp.topic.clone()
+    let _ = p.ratios.insert(topic.clone(), std.num.max<f32>(1.0, batch.ratio))
+    let limit = if batch.is_split { std.num.max<u64>(batch.largest, batch.size / 2) } else { p.options.batch_size }
+    p.used -= std.num.min<u64>(batch.reserved, p.used)
+    let records: Vec<kafka.records.Record> = []
+    try { for b in kafka.records.batches(batch.bytes)? { records.append_move(b.records()?) } } catch { _ => {} }
+    let parts: Vec<Batch<W>> = []
+    for i in 0u64..records.len() {
+        let r = records[i].clone()
+        let entry = Entry { topic: topic.clone(), partition: .None, timestamp: r.timestamp, key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone() }
+        let most = kafka.records.most_size(r.key, r.value, r.headers)
+        let fits = parts.len() > 0 && (if parts[parts.len() - 1].building is .Some(b) { b.has_room(r.timestamp, r.key, r.value, r.headers) } else { false })
+        if !fits {
+            let part = p.batch(topic, std.num.max<u64>(limit, most), batch.created_at, true)
+            part.since = batch.since
+            part.takes_records = false
+            parts.push(move part)
+        }
+        let last = parts.len() - 1
+        let _ = try write(mut parts[last], entry, batch.notes[i], most, batch.created_at)
+    }
+    let origin = batch.origin
+    let Batch { waiters, .. } = move batch
+    let at = 0u64
+    waiters.drain_with({ move waiter => {
+        while parts[at].waiters.len() == parts[at].count.to_u64() { at += 1 }
+        parts[at].waiters.push(move waiter)
+    } })
+    if origin.sequence >= 0 {
+        for i in 0u64..parts.len() {
+            parts[i].origin = origin
+            origin.sequence = kafka.records.later_sequence(origin.sequence, parts[i].count)
+        }
+    }
+    while parts.len() > 0 { p.put_back(lane, parts.pop() catch { _ => return }) }
+}

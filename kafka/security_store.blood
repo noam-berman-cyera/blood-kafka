@@ -1,0 +1,230 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// The certificates that a client trusts, from what Java reads: PEM, JKS and PKCS #12.
+namespace kafka.security
+
+priv fn wrong_store(message: str) -> kafka.Error { kafka.Error { kind: .InvalidConfiguration, message: message.clone() } }
+
+/// The certificates of `ssl.truststore.*`. None when no trust store is set: then the system's count.
+priv fn trusted(s: Settings) -> Option<Vec<Vec<u8>>> needs { std.sys.Fs } fails { kafka.Error } {
+    let kind = s.get("ssl.truststore.type") ?? ""
+    let password = s.get("ssl.truststore.password")
+    let location = s.get("ssl.truststore.location")
+    if s.get("ssl.truststore.certificates") is .Some(text) {
+        if kind != "PEM" { fail wrong_store("SSL trust store certs can be specified only for PEM, but trust store type is $kind.") }
+        if location is .Some(_) { fail wrong_store("Both SSL trust store location and separate trust certificates are specified.") }
+        if password is .Some(_) { fail wrong_store("SSL trust store password cannot be specified for PEM format.") }
+        return .Some(pem_certificates(text)?)
+    }
+    let .Some(path) = location else {
+        if password is .Some(_) { fail wrong_store("SSL trust store is not specified, but trust store password is specified.") }
+        return .None
+    }
+    if kind == "PEM" {
+        if password is .Some(_) { fail wrong_store("SSL trust store password cannot be specified for PEM format.") }
+        let text = std.sys.Fs.read_text(path) catch { _ => fail wrong_store("Failed to load PEM SSL keystore $path: it cannot be read") }
+        return .Some(pem_certificates(text) catch { e => fail wrong_store("Failed to load PEM SSL keystore $path: ${e.message}") })
+    }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail not_loaded(path, kind, "it cannot be read") }
+    .Some(store_certificates(kind, bytes, password) catch { e => fail not_loaded(path, kind, e.why) })
+}
+
+priv fn not_loaded(path: str, kind: str, why: str) -> kafka.Error {
+    kafka.Error { kind: .Kafka, message: "Failed to load SSL keystore $path of type $kind: $why" }
+}
+
+/// The certificates in a PEM text. Its line ends may have become spaces.
+priv fn pem_certificates(text: str) -> Vec<Vec<u8>> fails { kafka.Error } {
+    let out: Vec<Vec<u8>> = []
+    let parts: Vec<str> = []
+    for part in text.split("-") { if !part.is_empty() { parts.push(part.clone()) } }
+    let i: u64 = 0
+    while i + 2 < parts.len() {
+        if parts[i].starts_with("BEGIN") && parts[i].contains("CERTIFICATE") && parts[i + 2].starts_with("END") && parts[i + 2].contains("CERTIFICATE") {
+            if pem_body(parts[i + 1]) is .Some(body) {
+                let certificate = std.enc.base64_decode_vec_with(body, .Standard, .Lenient) catch { _ => fail wrong_store("Invalid PEM truststore configs") }
+                let _ = der_sequence(certificate) catch { _ => fail wrong_store("Invalid PEM truststore configs") }
+                out.push(certificate)
+            }
+            i += 2
+        }
+        i += 1
+    }
+    if out.is_empty() { fail wrong_store("No matching CERTIFICATE entries in PEM file") }
+    out
+}
+
+/// The base64 between two marks, without the headers before it. None when there is something else.
+priv fn pem_body(text: str) -> Option<str> {
+    let out = ""
+    for line in text.lines() { if !line.contains(":") { out.push(line) } }
+    let kept = ""
+    let bytes: [u8] = out
+    for b in bytes {
+        if b <= 0x20 { continue }
+        let is_base64 = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '+' || b == '/' || b == '='
+        if !is_base64 { return .None }
+        kept.push_scalar(b.to_u32())
+    }
+    .Some(kept)
+}
+
+/// Java takes a JKS store as PKCS12 or JCEKS, and a PKCS12 store as JKS.
+priv fn store_certificates(kind: str, bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } {
+    let name = std.text.ascii_lower_str(kind)
+    let mark = if bytes.len() >= 4 { std.enc.hex_str(bytes[..4]) } else { "" }
+    let is_jks = mark == "feedfeed" || name == "jceks" && mark == "cececece"
+    let found = match name {
+        "jks" | "pkcs12" => if is_jks { jks_certificates(bytes, password)? } else { pkcs12_certificates(bytes, password)? },
+        "jceks" => if is_jks { jks_certificates(bytes, password)? } else { fail Unreadable { why: "Invalid keystore format" } },
+        _ => fail Unreadable { why: "this client reads PEM, JKS, JCEKS and PKCS12" },
+    }
+    if found.is_empty() { fail Unreadable { why: "it holds no certificate that is marked as trusted${if password is .None { ", or needs its password to show them" } else { "" }}" } }
+    found
+}
+
+/// Reads one number or text after another.
+struct Fields {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+fn Fields.take(mut f: Fields, size: u64) -> Vec<u8> fails { Unreadable } {
+    if size > f.bytes.len() - f.at { fail Unreadable { why: "it ends too early" } }
+    let out = f.bytes[f.at..f.at + size].to_vec()
+    f.at += size
+    out
+}
+
+fn Fields.number(mut f: Fields, size: u64) -> u64 fails { Unreadable } {
+    let n: u64 = 0
+    for b in f.take(size)? { n = n << 8 | b.to_u64() }
+    n
+}
+
+fn Fields.skip_text(mut f: Fields) fails { Unreadable } {
+    let size = f.number(2)?
+    let _ = f.take(size)?
+}
+
+fn Fields.certificate(mut f: Fields, version: u64) -> Vec<u8> fails { Unreadable } {
+    if version == 2 { f.skip_text()? }
+    let size = f.number(4)?
+    f.take(size)?
+}
+
+priv fn jks_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } {
+    if bytes.len() < 32 { fail Unreadable { why: "it ends too early" } }
+    let end = bytes.len() - 20
+    if password is .Some(text) {
+        let sealed = wide_password(text)
+        sealed.truncate(sealed.len() - 2)
+        for b in std.bytes.of_str("Mighty Aphrodite") { sealed.push(b) }
+        for b in bytes[..end] { sealed.push(b) }
+        if !std.crypto.ct_eq(std.crypto.sha1(sealed), bytes[end..]) { fail Unreadable { why: "Keystore was tampered with, or password was incorrect" } }
+    }
+    let f = Fields { bytes: bytes[..end].to_vec(), at: 4 }
+    let version = f.number(4)?
+    if version != 1 && version != 2 { fail Unreadable { why: "it has a version that this client does not know" } }
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..f.number(4)? {
+        let kind = f.number(4)?
+        f.skip_text()?
+        let _ = f.number(8)?
+        if kind == 2 {
+            out.push(f.certificate(version)?)
+        } else if kind == 1 {
+            // Java trusts the certificate of a key, but not those above it.
+            let size = f.number(4)?
+            let _ = f.take(size)?
+            for i in 0..f.number(4)? {
+                let certificate = f.certificate(version)?
+                if i == 0 { out.push(certificate) }
+            }
+        } else { fail Unreadable { why: "it holds something that is neither a key nor a certificate" } }
+    }
+    out
+}
+
+const PKCS7_DATA: str = "2a864886f70d010701"
+const PKCS7_ENCRYPTED: str = "2a864886f70d010706"
+const KEY_BAG: str = "2a864886f70d010c0a0101"
+const LOCKED_KEY_BAG: str = "2a864886f70d010c0a0102"
+const CERTIFICATE_BAG: str = "2a864886f70d010c0a0103"
+const LOCAL_KEY_ID: str = "2a864886f70d010915"
+/// The mark by which Java knows a certificate that is there to be trusted.
+const TRUSTED_KEY_USAGE: str = "6086480186f966adca7b0101"
+const IN_CONTEXT_0: u8 = 0xa0
+
+struct Bag {
+    kind: str
+    value: Vec<u8>
+    is_trusted: bool = false
+    key_id: str = ""
+}
+
+priv fn pkcs12_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } {
+    let store = der_sequence(bytes)?
+    let content = der_items(der_at(store, 1, DER_SEQUENCE)?)?
+    if der_oid_at(content, 0)? != PKCS7_DATA { fail Unreadable { why: "it is signed in a way that this client does not know" } }
+    let safe = der_at(der_items(der_at(content, 1, IN_CONTEXT_0)?)?, 0, DER_OCTETS)?
+    if password is .Some(text) && store.len() > 2 { check_mac(der_items(der_at(store, 2, DER_SEQUENCE)?)?, text, safe)? }
+    let bags: Vec<Bag> = []
+    for part in der_sequence(safe)? {
+        let inner = der_items(part.body)?
+        let value = der_items(der_at(inner, 1, IN_CONTEXT_0)?)?
+        if der_oid_at(inner, 0)? == PKCS7_DATA {
+            for bag in bags_in(der_at(value, 0, DER_OCTETS)?)? { bags.push(bag.clone()) }
+        } else if der_oid_at(inner, 0)? == PKCS7_ENCRYPTED {
+            // Java passes over what it has no password for.
+            let .Some(text) = password else { continue }
+            let sealed = der_items(der_at(der_items(der_at(value, 0, DER_SEQUENCE)?)?, 1, DER_SEQUENCE)?)?
+            let algorithm = der_items(der_at(sealed, 1, DER_SEQUENCE)?)?
+            for bag in bags_in(open_with_password(algorithm, text, der_at(sealed, 2, 0x80)?)?)? { bags.push(bag.clone()) }
+        } else { fail Unreadable { why: "it is encrypted for a public key" } }
+    }
+    let out: Vec<Vec<u8>> = []
+    for bag in bags {
+        if bag.kind != CERTIFICATE_BAG { continue }
+        let of_key = false
+        for key in bags { of_key = of_key || key.kind != CERTIFICATE_BAG && key.key_id == bag.key_id && !bag.key_id.is_empty() }
+        if bag.is_trusted || of_key { out.push(bag.value.clone()) }
+    }
+    out
+}
+
+priv fn bags_in(contents: Vec<u8>) -> Vec<Bag> fails { Unreadable } {
+    let out: Vec<Bag> = []
+    for item in der_sequence(contents)? {
+        let parts = der_items(item.body)?
+        let bag = Bag { kind: der_oid_at(parts, 0)?, value: [] }
+        if bag.kind == CERTIFICATE_BAG {
+            let certificate = der_sequence(der_at(parts, 1, IN_CONTEXT_0)?)?
+            bag.value = der_at(der_items(der_at(certificate, 1, IN_CONTEXT_0)?)?, 0, DER_OCTETS)?
+        } else if bag.kind != KEY_BAG && bag.kind != LOCKED_KEY_BAG { continue }
+        if parts.len() > 2 {
+            for attribute in der_items(der_at(parts, 2, DER_SET)?)? {
+                let pair = der_items(attribute.body)?
+                let name = der_oid_at(pair, 0)?
+                if name == TRUSTED_KEY_USAGE { bag.is_trusted = true }
+                if name == LOCAL_KEY_ID { bag.key_id = std.enc.hex_str(der_at(pair, 1, DER_SET)?) }
+            }
+        }
+        out.push(move bag)
+    }
+    out
+}
+
+priv fn check_mac(mac: Vec<Der>, password: str, safe: Vec<u8>) fails { Unreadable } {
+    let digest = der_items(der_at(mac, 0, DER_SEQUENCE)?)?
+    let salt = der_at(mac, 1, DER_OCTETS)?
+    let rounds = if mac.len() > 2 { der_number(der_at(mac, 2, DER_INTEGER)?).to_u64_wrapping() } else { 1 }
+    let expected = der_at(digest, 1, DER_OCTETS)?
+    let algorithm = der_oid_at(der_items(der_at(digest, 0, DER_SEQUENCE)?)?, 0)?
+    let wide = wide_password(password)
+    let found = match algorithm {
+        "2b0e03021a" => std.crypto.hmac_sha1(store_key(.Sha1, wide, salt, rounds, 3, 20), safe).to_vec(),
+        "608648016503040201" => std.crypto.hmac_sha256(store_key(.Sha256, wide, salt, rounds, 3, 32), safe).to_vec(),
+        other => fail Unreadable { why: "it is sealed with a hash that this client does not know ($other)" },
+    }
+    if !std.crypto.ct_eq(found, expected) { fail Unreadable { why: "keystore password was incorrect" } }
+}

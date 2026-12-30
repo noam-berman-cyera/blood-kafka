@@ -1,0 +1,135 @@
+/// The partitions of topics that the consumer does not read: `partitionsFor` and `listTopics`. The
+/// rules are derived from Apache Kafka 4.4.0 (Apache License 2.0), `TopicMetadataFetcher`.
+namespace kafka.consumer
+
+/// A partition as Java's `PartitionInfo` shows it. A broker that is not there has no host.
+@derive(Eq)
+pub struct PartitionInfo {
+    pub topic: str
+    pub partition: i32
+    pub leader: Option<kafka.cluster.Node> = .None
+    pub replicas: Vec<kafka.cluster.Node> = []
+    pub in_sync: Vec<kafka.cluster.Node> = []
+    pub offline: Vec<kafka.cluster.Node> = []
+}
+
+priv struct Query {
+    id: u64
+    /// All topics when there is none.
+    topic: Option<str>
+    is_sent: bool = false
+    is_done: bool = false
+    failures: i64 = 0
+    retry_at: i64 = 0
+    error: Option<kafka.Error> = .None
+    found: Vec<(str, Vec<PartitionInfo>)> = []
+}
+
+priv fn node_in(nodes: [kafka.cluster.Node], id: i32) -> kafka.cluster.Node {
+    for n in nodes { if n.id == id { return n.clone() } }
+    kafka.cluster.Node { id, host: "", port: -1 }
+}
+
+/// The partitions of a topic in the metadata at hand.
+priv fn infos(m: kafka.cluster.Metadata, topic: str) -> Vec<PartitionInfo> {
+    let .Some(t) = m.topic(topic) else { return [] }
+    t.partitions.map({ p => PartitionInfo {
+        topic: topic.clone(), partition: p.partition, leader: if p.leader is .Some(id) { m.node(id) } else { .None }
+        replicas: p.replicas.map({ id => node_in(m.nodes, id) }), in_sync: p.isr.map({ id => node_in(m.nodes, id) }), offline: p.offline.map({ id => node_in(m.nodes, id) })
+    } })
+}
+
+pub fn Core.topics_of(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, name: Option<str>, wait_ms: i64, is_late: bool, now: Now) -> Option<Answer> fails { kafka.Error } {
+    if k.jobs[i].search == 0 {
+        if name is .Some(topic) {
+            let known = infos(c.metadata, topic)
+            if known.len() > 0 { return .Some(.Topics { topics: [(topic.clone(), known)] }) }
+        }
+        if k.is_modern() && wait_ms == 0 { fail problem(.Timeout, "") }
+        k.jobs[i].search = k.next_query
+        k.queries.push(Query { id: k.next_query, topic: name.clone() })
+        k.next_query += 1
+        return .None
+    }
+    let id = k.jobs[i].search
+    let at = k.queries.find_index({ q => q.id == id }) ?? return .None
+    let stop = try {
+        if k.queries[at].error is .Some(e) { fail e.clone() }
+        if !k.queries[at].is_done {
+            k.throw_wakeup()?
+            if is_late { fail problem(.Timeout, "Timeout expired while fetching topic metadata") }
+        }
+    }
+    if stop is .Err(e) {
+        k.queries.retain({ q => q.id != id })
+        fail e.clone()
+    }
+    if !k.queries[at].is_done { return .None }
+    let topics = k.queries[at].found.clone()
+    k.queries.retain({ q => q.id != id })
+    .Some(.Topics { topics })
+}
+
+pub fn Core.send_queries(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64) {
+    for i in 0..k.queries.len() {
+        if k.queries[i].is_sent || k.queries[i].is_done || now < k.queries[i].retry_at { continue }
+        let .Some(node) = c.least_loaded(now).node else { return }
+        k.queries[i].is_sent = true
+        let topics: Option<Vec<kafka.messages.MetadataRequest.MetadataRequestTopic>> = if k.queries[i].topic is .Some(name) {
+            .Some([kafka.messages.MetadataRequest.MetadataRequestTopic { name: .Some(name.clone()) }])
+        } else { .None }
+        let auto_create = topics.is_none() || k.options.auto_create_topics
+        k.post.push(Outgoing {
+            node, tag: .Topics { id: k.queries[i].id }, since: now, timeout_ms: k.options.request_timeout_ms
+            what: .Topics { body: kafka.messages.MetadataRequest { topics, allow_auto_topic_creation: auto_create } }
+        })
+    }
+}
+
+pub fn Core.query_answered(mut k: Core, id: u64, move outcome: Outcome, now: i64) {
+    let .Some(i) = k.queries.find_index({ q => q.id == id }) else { return }
+    k.queries[i].is_sent = false
+    match move try { topics_in(read<kafka.messages.MetadataResponse>(move outcome)?)? } {
+        .Ok(found) => {
+            if found is .Some(topics) {
+                k.queries[i].is_done = true
+                k.queries[i].found = topics.clone()
+                return
+            }
+        }
+        .Err(e) => if !e.kind.is_retriable() {
+            k.queries[i].error = .Some(e.clone())
+            return
+        }
+    }
+    let wait = k.delay(k.queries[i].failures)
+    k.queries[i].retry_at = now + wait
+    k.queries[i].failures += 1
+}
+
+/// The topics of an answer; nothing when it must be asked again.
+priv fn topics_in(answer: kafka.messages.MetadataResponse) -> Option<Vec<(str, Vec<PartitionInfo>)>> fails { kafka.Error } {
+    let nodes = answer.brokers.map({ b => kafka.cluster.Node { id: b.node_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() } })
+    let out: Vec<(str, Vec<PartitionInfo>)> = []
+    let denied: Vec<str> = []
+    for t in answer.topics { if t.error_code == TOPIC_DENIED { denied.push(t.name.clone() ?? "") } }
+    if denied.len() > 0 { fail topics_denied(denied) }
+    let again = false
+    for t in answer.topics {
+        let name = t.name.clone() ?? ""
+        match t.error_code {
+            0 => out.push((name, t.partitions.map({ p => PartitionInfo {
+                topic: t.name.clone() ?? "", partition: p.partition_index, leader: if p.leader_id >= 0 { .Some(node_in(nodes, p.leader_id)) } else { .None }
+                replicas: p.replica_nodes.map({ id => node_in(nodes, id) }), in_sync: p.isr_nodes.map({ id => node_in(nodes, id) }), offline: p.offline_replicas.map({ id => node_in(nodes, id) })
+            } })))
+            17 => fail problem(.InvalidTopic, "Topic '$name' is invalid")
+            3 => {}
+            code => {
+                let e = broker_error(code)
+                if !e.kind.is_retriable() { fail kafka.Error { kind: .Kafka, message: "Unexpected error fetching metadata for topic $name", cause: "$e" } }
+                again = true
+            }
+        }
+    }
+    if again { .None } else { .Some(out) }
+}

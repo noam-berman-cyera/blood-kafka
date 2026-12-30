@@ -1,0 +1,339 @@
+namespace kafka.security
+
+const NOW_MS: i64 = 1700000000123
+
+priv fn login_text(c: Credentials) -> str {
+    match c {
+        .Bearer { token: .Some(t), extensions } => "${t.value} ${token_text(t)} ${pairs_text(extensions)}",
+        _ => "no token",
+    }
+}
+
+/// What `TOKEN` stands for in the rows.
+priv fn row_token() -> str { sample_token("{\"sub\":\"me\",\"exp\":1700000000,\"scope\":\"s\"}") }
+
+/// A request as `java/SecurityTokens.java` prints it, without what only Java's HTTP client adds.
+priv fn request_text(r: http.ClientRequest) -> str {
+    let out = "POST ${r.url[(r.url[8..].find("/") ?? 0) + 8..]}\n"
+    for name in ["Accept", "Authorization", "Cache-control", "Content-type"] {
+        if r.headers.get(name) is .Some(value) { out.push("$name: $value\n") }
+    }
+    if r.body is .Text { data } { out.push("\n$data") }
+    out
+}
+
+priv fn without_java(request: str) -> str {
+    let lines: Vec<str> = []
+    for line in request.split("\n") {
+        if line.starts_with("Connection: ") || line.starts_with("Content-length: ") || line.starts_with("Host: ") || line.starts_with("Pragma: ") || line.starts_with("User-agent: ") { continue }
+        lines.push(line.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn endpoint_settings(values: Map<str, str>, options: Map<str, str>, allowed: [(str, str)]) -> Settings {
+    let all = values.clone()
+    let module = "$OAUTHBEARER_LOGIN_MODULE required"
+    for name in options.keys_view() { module.push(" $name=\"${options.lookup(name) ?? ""}\"") }
+    all.insert("sasl.mechanism", "OAUTHBEARER")
+    all.insert("sasl.jaas.config", "$module;")
+    if !all.contains("sasl.login.callback.handler.class") { all.insert("sasl.login.callback.handler.class", "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler") }
+    let properties: Map<str, str> = Map.new()
+    for (name, value) in allowed { properties.insert(name.clone(), value.clone()) }
+    Settings { values: all, properties }
+}
+
+const URLS: str = "x, http://127.0.0.1:8123/token?x=1,ftp://a/b,HTTP://127.0.0.1:8123/up,file:/nowhere/token,file:/tmp,http:,http://127.0.0.1:1/closed,htt p://x"
+
+test "a token is asked for as Java asks for it" {
+    let all = {
+        provide { std.sys.SystemFs } { rows("security_tokens.txt", "retrieve")? }
+    }
+    assert all.len() == 77
+    for row in all {
+        let options = std.num.parse_u64(row[4])?
+        let configs = std.num.parse_u64(row[5])?
+        let end = 6 + 2 * options + 2 * configs
+        let s = endpoint_settings(pairs_of(row, 6 + 2 * options, configs), pairs_of(row, 6, options), [(ALLOWED_URLS, if row[1] == "url not allowed" { "" } else { URLS })])
+        let config = http.ClientStubConfig.empty()
+        if row[1] == "closed" { config = config.with_route(http.StubRoute.err(.Post, .Any, .Connect { detail: "Connection refused" })) }
+        else { config = config.with_route(http.StubRoute.text(.Post, .Any, std.num.parse_u64(row[2])?.to_u16(), row[3].replace("TOKEN", row_token()))) }
+        provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(move config) } {
+            std.sys.Clock.sleep(std.time.millis(NOW_MS))
+            let got = match try { Login.new(s)?.fetch_with()? } { .Ok(c) => "ok ${login_text(c)}", .Err(e) => failure(e) }
+            let expected = "${row[end]} ${row[end + 1]}".replace("error invalid_token ", "JwtValidatorException ").replace("TOKEN", row_token())
+            // Java looks for a proxy before it looks for a host.
+            if row[1] == "url http:" { expected = "KafkaException java.io.IOException: URL must be http(s)://... or start with /" }
+            assert "${row[1]}: $got" == "${row[1]}: $expected"
+            let sent = http.ClientStubCtrl.requests()
+            // The options of the login module are checked before the request here, and after it in Java.
+            if row[1] == "wrong extension" { continue }
+            // Java's count is of what arrived, in its own time; here no time passes but in waits.
+            if row[1] != "url http:" && row[1] != "closed" { assert "${row[1]} ${sent.len()}" == "${row[1]} ${if row[1] == "twice" { "3" } else { row[end + 2] }}" }
+            if row[end + 2] != "0" { assert request_text(sent[0]) == without_java(row[end + 3]) }
+        }
+    }
+}
+
+/// Bytes that anybody can count: SHA-256 of `words` and a number. No key is written down for these tests.
+priv fn counted(words: str, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..(size + 31) / 32 { for b in std.crypto.sha256("$words $i") { if out.len() < size { out.push(b) } } }
+    out
+}
+
+priv fn der_of(tag: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in parts { for b in part { body.push(b) } }
+    let out: Vec<u8> = [tag]
+    let size = body.len()
+    if size >= 256 { out.push(0x82); out.push((size / 256).to_u8()) } else if size >= 128 { out.push(0x81) }
+    out.push((size % 256).to_u8())
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn der_whole(n: std.bigint.BigInt) -> Vec<u8> {
+    let bytes = std.enc.hex_decode_vec(even_hex(n)) ?? []
+    if bytes[0] >= 0x80 { bytes = std.enc.hex_decode_vec("00${even_hex(n)}") ?? [] }
+    der_of(DER_INTEGER, [bytes])
+}
+
+priv fn der_name(hex: str) -> Vec<u8> { der_of(DER_OID, [std.enc.hex_decode_vec(hex) ?? []]) }
+
+/// A PKCS #8 key.
+priv fn key_info(kind: Vec<Vec<u8>>, key: Vec<u8>) -> Vec<u8> {
+    der_of(DER_SEQUENCE, [der_whole(std.bigint.BigInt.zero()), der_of(DER_SEQUENCE, kind), der_of(DER_OCTETS, [key.clone()])])
+}
+
+/// `1 / 65537` modulo `m`.
+priv fn e_inverse(m: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let e = std.bigint.BigInt.from_u64(65537)
+    let rest = m.rem(e)?.to_u64_wrapping()
+    let k: u64 = 1
+    while rest * k % 65537 != 65536 { k += 1 }
+    m.mul(std.bigint.BigInt.from_u64(k)).add(std.bigint.BigInt.one()).div(e)?
+}
+
+/// The RSA key that `java/SecurityTokens.java` counts from the same words. `primes`: how far each of its
+/// primes is from the number that is counted.
+priv fn rsa_key(words: str, primes: Vec<Vec<str>>) -> Vec<u8> fails { std.DivByZero, std.Malformed, std.Overflow } {
+    let found: Vec<std.bigint.BigInt> = []
+    for part in ["p", "q"] {
+        for row in primes {
+            if row[1] != "$words $part" { continue }
+            let bytes = counted(row[1], std.num.parse_u64(row[2])? / 8)
+            bytes[0] = bytes[0] | 0xc0
+            bytes[bytes.len() - 1] = bytes[bytes.len() - 1] | 1
+            found.push(der_number(bytes).add(std.bigint.BigInt.from_u64(std.num.parse_u64(row[3])?)))
+        }
+    }
+    let one = std.bigint.BigInt.one()
+    let (p, q) = (found[0].clone(), found[1].clone())
+    let q_inverse = power(q, p.sub(std.bigint.BigInt.from_u64(2)), p)?
+    // The private exponent is not used to sign, and is wrong here.
+    let numbers: Vec<Vec<u8>> = [
+        der_whole(n)
+        for n in [std.bigint.BigInt.zero(), p.mul(q), std.bigint.BigInt.from_u64(65537), one, p.clone(), q.clone(), e_inverse(p.sub(one))?, e_inverse(q.sub(one))?, q_inverse]
+    ]
+    key_info([der_name(RSA_KEY), der_of(5, [])], der_of(DER_SEQUENCE, numbers))
+}
+
+priv fn curve_key(words: str, curve: str, size: u64) -> Vec<u8> {
+    key_info([der_name(EC_KEY), der_name(curve)], der_of(DER_SEQUENCE, [der_whole(std.bigint.BigInt.one()), der_of(DER_OCTETS, [counted(words, size)])]))
+}
+
+/// `data` locked with PBES2.
+priv fn locked(data: Vec<u8>, password: str, hash: str, cipher: str, size: u64) -> Vec<u8> {
+    let salt = counted("blood salt", 16)
+    let iv = counted("blood iv", 16)
+    let key = match hash {
+        "2a864886f70d0207" => std.crypto.pbkdf2_hmac_sha1(password, salt, 1000, size) ?? [],
+        "2a864886f70d0209" => std.crypto.pbkdf2_hmac_sha256(password, salt, 1000, size) ?? [],
+        _ => std.crypto.pbkdf2_hmac_sha512(password, salt, 1000, size) ?? [],
+    }
+    let derivation = der_of(DER_SEQUENCE, [der_of(DER_OCTETS, [salt]), der_whole(std.bigint.BigInt.from_u64(1000)), der_whole(std.bigint.BigInt.from_u64(size)), der_of(DER_SEQUENCE, [der_name(hash), der_of(5, [])])])
+    let parameters = der_of(DER_SEQUENCE, [der_of(DER_SEQUENCE, [der_name(PBKDF2), derivation]), der_of(DER_SEQUENCE, [der_name(cipher), der_of(DER_OCTETS, [iv.clone()])])])
+    der_of(DER_SEQUENCE, [der_of(DER_SEQUENCE, [der_name(PBES2), parameters]), der_of(DER_OCTETS, [sealed_cbc(Aes.of(key), iv, data)])])
+}
+
+priv fn sealed_cbc(a: Aes, iv: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let box: Vec<u32> = [0u32 for _ in 0..256]
+    for i in 0..256 { box[a.inverse[i].to_u64()] = i.to_u32() }
+    let plain = data.clone()
+    let padding = 16 - data.len() % 16
+    for _ in 0..padding { plain.push(padding.to_u8()) }
+    let rounds = a.keys.len() / 16 - 1
+    let before: Vec<u32> = [b.to_u32() for b in iv]
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < plain.len() {
+        let state: Vec<u32> = [plain[at + i].to_u32() ^ before[i] ^ a.keys[i] for i in 0..16]
+        for round in 1..rounds + 1 {
+            state = [box[state[(i + 4 * (i % 4)) % 16].to_u64()] for i in 0..16]
+            if round < rounds {
+                state = [doubled(state[i]) ^ times(state[i / 4 * 4 + (i + 1) % 4], 3) ^ state[i / 4 * 4 + (i + 2) % 4] ^ state[i / 4 * 4 + (i + 3) % 4] for i in 0..16]
+            }
+            state = [state[i] ^ a.keys[16 * round + i] for i in 0..16]
+        }
+        for word in state { out.push(word.to_u8()) }
+        before = move state
+        at += 16
+    }
+    out
+}
+
+/// A PEM file, whose first and last line do not matter to who reads it.
+priv fn pem_file(der: Vec<u8>) -> Vec<u8> { std.bytes.of_str("-----BEGIN-----\n${std.enc.base64_str(der, .Standard)}\n-----END-----\n") }
+
+/// The files of `java/SecurityTokens.java`, made again. Gives their paths, separated by commas.
+priv fn write_files() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.DivByZero } {
+    let primes = rows("security_tokens.txt", "prime")?
+    let rsa = rsa_key("blood", primes)?
+    let p256 = curve_key("blood p256", P256_CURVE, 32)
+    let all: Vec<(str, Vec<u8>)> = [
+        ("rsa.pem", pem_file(rsa)),
+        ("rsa3072.pem", pem_file(rsa_key("blood bigger", primes)?)),
+        ("p256.pem", pem_file(p256)),
+        ("p384.pem", pem_file(curve_key("blood p384", "2b81040022", 48))),
+        ("locked.pem", pem_file(locked(rsa, "throwaway", HMAC_SHA256, "60864801650304012a", 32))),
+        ("locked1.pem", pem_file(locked(rsa, "throwaway", HMAC_SHA1, "608648016503040102", 16))),
+        ("locked512.pem", pem_file(locked(p256, "throwaway", HMAC_SHA512, "60864801650304012a", 32))),
+        ("broken.pem", pem_file([0, 0, 0])),
+        ("assertion", std.bytes.of_str(" ${url_text("{\"alg\":\"none\"}")}.${url_text("{\"sub\":\"me\"}")}.c2ln\n")),
+    ]
+    std.sys.Fs.make_dir_all("/tmp/blood-kafka-security")?
+    let paths: Vec<str> = []
+    for (name, content) in all {
+        std.sys.Fs.write("/tmp/blood-kafka-security/$name", content.clone())?
+        paths.push("/tmp/blood-kafka-security/$name")
+    }
+    for row in rows("security_tokens.txt", "file")? {
+        std.sys.Fs.write(row[1], std.bytes.of_str(row[2]))?
+        paths.push(row[1].clone())
+    }
+    std.text.join(paths, ",")
+}
+
+/// A request with an assertion as the rows have it: what is before it, its parts and what is after it.
+priv fn asserted_text(request: str) -> (str, str, str) fails { std.Malformed } {
+    let start = (request.find("assertion=ey") ?? 0) + 10
+    let end = start + (request[start..].find("&") ?? request.len() - start)
+    (request[..start].clone(), parts_text(request[start..end])?, request[end..].clone())
+}
+
+/// Whether the signature of a token, in hex, is right for the key `blood p256`.
+priv fn is_signed(token: str, signature: str) -> bool {
+    let bytes = std.enc.hex_decode_vec(signature) ?? []
+    let der = der_of(DER_SEQUENCE, [der_whole(der_number(bytes[..32])), der_whole(der_number(bytes[32..]))])
+    let secret: [u8; 32] = [0; 32]
+    let counted_bytes = counted("blood p256", 32)
+    for i in 0..32 { secret[i] = counted_bytes[i] }
+    let public: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut public)
+    let digest = std.crypto.sha256(token)
+    (try { tls.ecdsa_verify(.P256, public, digest, der)? }).is_ok()
+}
+
+test "an assertion is signed as Java signs it" {
+    let (all, allowed) = {
+        provide { std.sys.SystemFs } { (rows("security_tokens.txt", "asserted")?, write_files()?) }
+    }
+    assert all.len() == 51
+    for row in all {
+        let name = row[1].clone()
+        let count = std.num.parse_u64(row[3])?
+        let end = 4 + 2 * count
+        let values = pairs_of(row, 4, count)
+        values.insert(RETRIEVER_CLASS.clone(), "$OAUTH_PACKAGE.${if row[2] == "true" { "JwtBearerJwtRetriever" } else { "ClientCredentialsJwtRetriever" }}")
+        let s = endpoint_settings(values, Map.new(), [(ALLOWED_URLS, "http://127.0.0.1:8123/token"), (ALLOWED_FILES, if name == "not allowed" { "" } else { allowed.clone() })])
+        let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Any, 200, "{\"access_token\":\"x\"}"))
+        provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(move config) } {
+            std.sys.Clock.sleep(std.time.millis(NOW_MS))
+            let failed = match try { Login.new(s)?.fetch_with()? } { .Ok(_) => "", .Err(e) => e.message }
+            let sent = http.ClientStubCtrl.requests()
+            if row[end] != "ok" {
+                assert sent.is_empty()
+                assert failed.contains("encountered an error on configure(): ${row[end + 1]}")
+                continue
+            }
+            if name == "ec with p384" {
+                assert failed.ends_with("ES256 needs a key on the curve P-256")
+                continue
+            }
+            assert "$name ${sent.len()} $failed" == "$name 1 $THREE_PARTS"
+            let (before, token, after) = asserted_text(request_text(sent[0]))?
+            assert "$name $before*$after" == "$name ${without_java(row[end + 1])}*${row[end + 3]}"
+            if name == "jti" {
+                // Java's id is another random one, of the same length.
+                assert token.len() == row[end + 2].len()
+                assert token.contains(",\"jti\":\"") || token.contains("{\"jti\":\"")
+                continue
+            }
+            if name != "ec" && name != "locked ec" {
+                assert "$name $token" == "$name ${row[end + 2]}"
+                continue
+            }
+            // Java signs with a random number on this curve, so only a check can tell.
+            let ours = token.split("}.")
+            let theirs = row[end + 2].split("}.")
+            assert "${ours[0]} ${ours[1]}" == "${theirs[0]} ${theirs[1]}"
+            let text = "${url_text("${ours[0]}}")}.${url_text("${ours[1]}}")}"
+            assert is_signed(text, ours[2])
+            assert is_signed(text, theirs[2])
+            assert !is_signed("$text.", ours[2])
+        }
+    }
+}
+
+test "a login that this client cannot do fails at the start" {
+    provide { std.sys.SystemFs } {
+        let missing = rows("security_jaas.txt", "missing")?
+        assert missing.len() == 1
+        for row in missing {
+            let end = match try { Login.new(sasl_settings("PLAIN", "com.example.Mine required;", []))? } { .Ok(_) => "ok", .Err(e) => e.message }
+            assert end == row[2]
+        }
+        let bearer = "${OAUTHBEARER_LOGIN_MODULE} required;"
+        for (mechanism, jaas, name, value, why) in [
+            ("GSSAPI", "com.sun.security.auth.module.Krb5LoginModule required;", "", "", "Invalid value GSSAPI for configuration sasl.mechanism: It must be PLAIN, SCRAM-SHA-256"),
+            ("plain", "$PLAIN_LOGIN_MODULE required;", "", "", "Invalid value plain for configuration sasl.mechanism"),
+            ("SCRAM-SHA-256", "$PLAIN_LOGIN_MODULE required;", "", "", "It is not the login module of the mechanism SCRAM-SHA-256"),
+            ("PLAIN", "$PLAIN_LOGIN_MODULE required;", "sasl.login.class", "my.Login", "Invalid value my.Login for configuration sasl.login.class: Its value is the name of a Java class. This client cannot do that"),
+            ("OAUTHBEARER", bearer.clone(), "sasl.login.callback.handler.class", "my.Handler", "Invalid value my.Handler for configuration sasl.login.callback.handler.class"),
+            ("OAUTHBEARER", bearer.clone(), "sasl.client.callback.handler.class", "my.Handler", "Invalid value my.Handler for configuration sasl.client.callback.handler.class"),
+        ] {
+            let s = sasl_settings(mechanism, jaas, [(name.clone(), value.clone())])
+            let end = match try { Login.new(s)? } { .Ok(_) => "ok", .Err(e) => e.message }
+            assert "$mechanism $end".contains(why)
+        }
+        let keys: Map<str, str> = Map.new()
+        keys.insert("sasl.oauthbearer.jwks.endpoint.url", "http://127.0.0.1:8123/keys")
+        keys.insert("sasl.oauthbearer.token.endpoint.url", "http://127.0.0.1:8123/token")
+        let who: Map<str, str> = Map.new()
+        for name in ["clientId", "clientSecret"] { who.insert(name.clone(), "me") }
+        let s = endpoint_settings(keys, who, [(ALLOWED_URLS, "http://127.0.0.1:8123/token,http://127.0.0.1:8123/keys")])
+        let end = match try { Login.new(s)? } { .Ok(_) => "ok", .Err(e) => e.message }
+        assert end == "Invalid value http://127.0.0.1:8123/keys for configuration sasl.oauthbearer.jwks.endpoint.url: With it Java's client checks the signature of its own token, as a broker does. This client cannot do that"
+    }
+}
+
+priv fn sasl_settings(mechanism: str, jaas: str, more: [(str, str)]) -> Settings {
+    let s = Settings { values: Map.new(), properties: Map.new() }
+    s.values.insert("sasl.mechanism", mechanism.clone())
+    s.values.insert("sasl.jaas.config", jaas.clone())
+    for (name, value) in more { if !name.is_empty() { s.values.insert(name.clone(), value.clone()) } }
+    s
+}
+
+test "a password stays, and a token is replaced before it ends" {
+    provide { std.sys.SystemFs } {
+        let plain = Login.new(sasl_settings("PLAIN", "$PLAIN_LOGIN_MODULE required username=\"u\" password=\"p\";", []))?
+        let bearer = Login.new(sasl_settings("OAUTHBEARER", "$OAUTHBEARER_LOGIN_MODULE required unsecuredLoginStringClaim_sub=\"u\";", []))?
+        assert plain.refresh_at_ms(credentials_of(plain.module), true, 5000, 0.5) == .None
+        let token = Credentials.Bearer { token: .Some(Token { value: "t", principal: "u", scope: [], expires_ms: 3_600_000, starts_ms: .Some(0) }), extensions: [] }
+        assert bearer.refresh_at_ms(token, true, 1000, 0.0) == .Some(2_880_000)
+        assert bearer.refresh_at_ms(token, true, 3_600_001, 0.0) == .None
+        assert bearer.refresh_at_ms(token, false, 3_600_001, 0.0) == .Some(3_610_001)
+    }
+}

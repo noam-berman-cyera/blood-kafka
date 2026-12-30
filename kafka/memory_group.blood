@@ -1,0 +1,388 @@
+/// Consumer groups of the cluster in memory with the classic protocol, and the offsets that every group commits.
+/// The rules are those of Kafka's own group coordinator, on the clock of the clients.
+namespace kafka.memory
+
+pub struct Groups {
+    /// How long a new group waits for more members, as `group.initial.rebalance.delay.ms`.
+    pub first_wait_ms: i64 = 0
+    /// What the new protocol asks of its members. In the classic one each member decides these.
+    pub heartbeat_ms: i32 = 5_000
+    pub session_ms: i64 = 45_000
+    classic: Vec<ClassicGroup> = []
+    modern: Vec<ModernGroup> = []
+    next_member: u64 = 1
+    /// Reads that wait for records: the node, the request, and until when.
+    reads: Vec<(i32, Vec<u8>, i64)> = []
+}
+
+@derive(Copy, Eq)
+enum Phase { Empty, Joining, Syncing, Stable }
+
+struct ClassicGroup {
+    id: str
+    generation: i32 = 0
+    phase: Phase = .Empty
+    /// While members join: from when it can end, and when it ends without those that are not there.
+    opens_at: i64 = 0
+    until: i64 = 0
+    kind: str = ""
+    protocol: str = ""
+    leader: str = ""
+    members: Vec<ClassicMember> = []
+    /// Ids that were given out and have not been used yet.
+    pending: Vec<str> = []
+}
+
+struct ClassicMember {
+    id: str
+    instance: Option<str>
+    session_ms: i32
+    rebalance_ms: i32
+    protocols: Vec<kafka.messages.JoinGroupRequest.JoinGroupRequestProtocol>
+    seen_at: i64
+    /// The number of its request to join, while that has no answer.
+    asks: Option<i32> = .None
+    answer: Option<kafka.messages.JoinGroupResponse> = .None
+    given: Vec<u8> = []
+}
+
+const ILLEGAL_GENERATION: i16 = 22
+const INCONSISTENT_PROTOCOL: i16 = 23
+const INVALID_GROUP: i16 = 24
+const REBALANCING: i16 = 27
+const NO_GROUP: i16 = 69
+const NEEDS_MEMBER_ID: i16 = 79
+const FENCED_INSTANCE: i16 = 82
+const UNSTABLE_OFFSET: i16 = 88
+const STALE_EPOCH: i16 = 113
+
+fn Broker.classic_group(mut b: Broker, id: str) -> u64 {
+    if b.groups.classic.find_index({ g => g.id == id }) is .Some(i) { return i }
+    b.groups.classic.push(ClassicGroup { id: id.clone() })
+    b.groups.classic.len() - 1
+}
+
+/// The place of a member, or why the request is not from one.
+fn ClassicGroup.member(g: ClassicGroup, id: str, instance: Option<str>) -> Result<u64, i16> {
+    if instance.is_some() {
+        let .Some(i) = g.members.find_index({ m => m.instance == instance }) else { return .Err(UNKNOWN_MEMBER) }
+        return if g.members[i].id == id { .Ok(i) } else { .Err(FENCED_INSTANCE) }
+    }
+    if g.members.find_index({ m => m.id == id }) is .Some(i) { .Ok(i) } else { .Err(UNKNOWN_MEMBER) }
+}
+
+/// Answers a request to join, or `None` as long as the others are not there.
+fn Broker.join(mut b: Broker, call: Call, q: kafka.messages.JoinGroupRequest) -> Option<kafka.messages.JoinGroupResponse> {
+    let code = if call.code != 0 { call.code } else if q.group_id.is_empty() { INVALID_GROUP } else if b.groups.modern.any({ g => g.id == q.group_id && g.members.len() > 0 }) { INCONSISTENT_PROTOCOL } else { 0 }
+    if code != 0 { return .Some(refused(code, q.member_id)) }
+    let g = b.classic_group(q.group_id)
+    let fresh = "member-${b.groups.next_member}"
+    b.groups.next_member += 1
+    b.groups.classic[g].join(call, q, fresh, b.groups.first_wait_ms)
+}
+
+fn refused(code: i16, id: str) -> kafka.messages.JoinGroupResponse { kafka.messages.JoinGroupResponse { error_code: code, member_id: id.clone(), protocol_name: .None } }
+
+fn ClassicGroup.join(mut g: ClassicGroup, call: Call, q: kafka.messages.JoinGroupRequest, fresh: str, first_wait_ms: i64) -> Option<kafka.messages.JoinGroupResponse> {
+    if g.members.find_index({ m => m.id == q.member_id && m.asks == .Some(call.correlation) }) is .Some(i) { g.members[i].seen_at = call.now }
+    g.expire(call.now)
+    if g.members.find_index({ m => m.asks == .Some(call.correlation) && (m.id == q.member_id || (q.member_id == "" && m.instance.is_some() && m.instance == q.group_instance_id)) }) is .Some(i) {
+        g.settle(call.now)
+        return g.pick_up(i)
+    }
+    if g.members.len() > 0 && (g.kind != q.protocol_type || !q.protocols.any({ p => g.members.all({ m => m.id == q.member_id || m.protocols.any({ o => o.name == p.name }) }) })) {
+        return .Some(refused(INCONSISTENT_PROTOCOL, q.member_id))
+    }
+    if q.member_id == "" && q.group_instance_id.is_none() {
+        g.pending.push(fresh.clone())
+        return .Some(refused(NEEDS_MEMBER_ID, fresh))
+    }
+    let is_same = false
+    let at = match g.member(q.member_id, q.group_instance_id) {
+        .Ok(i) => {
+            is_same = g.members[i].protocols == q.protocols
+            i
+        }
+        .Err(code) => if q.member_id == "" {
+            // A static member that starts again takes the place of the one before it.
+            if g.members.find_index({ m => m.instance == q.group_instance_id }) is .Some(i) {
+                let was_leader = g.leader == g.members[i].id
+                let offers_same = g.members[i].protocols == q.protocols
+                g.members[i].id = fresh.clone()
+                g.members[i].asks = .None
+                g.members[i].seen_at = call.now
+                if was_leader { g.leader = fresh.clone() }
+                if g.phase == .Stable && offers_same {
+                    let answer = g.joined(i)
+                    answer.skip_assignment = was_leader
+                    return .Some(answer)
+                }
+                i
+            } else { g.add(q, fresh, call.now) }
+        } else if g.pending.contains(q.member_id) {
+            g.pending.retain({ id => id != q.member_id })
+            g.add(q, q.member_id, call.now)
+        } else { return .Some(refused(code, q.member_id)) }
+    }
+    g.kind = q.protocol_type.clone()
+    g.members[at].protocols = q.protocols.clone()
+    g.members[at].session_ms = q.session_timeout_ms
+    g.members[at].rebalance_ms = if q.rebalance_timeout_ms < 0 { q.session_timeout_ms } else { q.rebalance_timeout_ms }
+    g.members[at].seen_at = call.now
+    if is_same && (g.phase == .Syncing || (g.phase == .Stable && g.leader != g.members[at].id)) { return .Some(g.joined(at)) }
+    g.members[at].asks = .Some(call.correlation)
+    g.members[at].answer = .None
+    if g.phase != .Joining { g.begin(call.now, first_wait_ms) }
+    g.settle(call.now)
+    g.pick_up(at)
+}
+
+fn ClassicGroup.add(mut g: ClassicGroup, q: kafka.messages.JoinGroupRequest, id: str, now: i64) -> u64 {
+    g.members.push(ClassicMember { id: id.clone(), instance: q.group_instance_id.clone(), session_ms: q.session_timeout_ms, rebalance_ms: q.rebalance_timeout_ms, protocols: [], seen_at: now })
+    g.members.len() - 1
+}
+
+fn ClassicGroup.pick_up(mut g: ClassicGroup, i: u64) -> Option<kafka.messages.JoinGroupResponse> {
+    let answer = std.mem.replace(mut g.members[i].answer, .None)
+    if answer.is_some() { g.members[i].asks = .None }
+    answer
+}
+
+/// The members have to join again.
+fn ClassicGroup.begin(mut g: ClassicGroup, now: i64, first_wait_ms: i64) {
+    g.opens_at = if g.phase == .Empty { now + first_wait_ms } else { now }
+    let longest = 0i32
+    for m in g.members { longest = std.num.max<i32>(longest, m.rebalance_ms) }
+    g.until = std.num.max<i64>(g.opens_at, now + longest.to_i64())
+    g.phase = .Joining
+    for i in 0..g.members.len() { g.members[i].given = [] }
+}
+
+/// Starts the next generation once every member has joined, or without those that took too long.
+fn ClassicGroup.settle(mut g: ClassicGroup, now: i64) {
+    if g.phase != .Joining || now < g.opens_at { return }
+    if g.members.any({ m => m.asks.is_none() }) {
+        if now < g.until { return }
+        g.members.retain({ m => m.asks.is_some() || m.instance.is_some() })
+    }
+    g.generation += 1
+    if g.members.len() == 0 {
+        g.phase = .Empty
+        g.leader = ""
+        g.protocol = ""
+        return
+    }
+    if !g.members.any({ m => m.id == g.leader }) { g.leader = g.members[0].id.clone() }
+    g.protocol = g.voted()
+    g.phase = .Syncing
+    for i in 0..g.members.len() { if g.members[i].asks.is_some() {
+        g.members[i].answer = .Some(g.joined(i))
+        g.members[i].seen_at = now
+    } }
+}
+
+/// Each member votes for the first of its protocols that all of them know.
+fn ClassicGroup.voted(g: ClassicGroup) -> str {
+    let votes: Vec<(str, i32)> = []
+    for m in g.members {
+        let .Some(at) = m.protocols.find_index({ p => g.members.all({ o => o.protocols.any({ x => x.name == p.name }) }) }) else { continue }
+        let name = m.protocols[at].name.clone()
+        if votes.find_index({ v => v.0 == name }) is .Some(i) { votes[i].1 += 1 } else { votes.push((name, 1)) }
+    }
+    let best = 0u64
+    for i in 0..votes.len() { if votes[i].1 > votes[best].1 { best = i } }
+    if votes.len() == 0 { "" } else { votes[best].0.clone() }
+}
+
+fn ClassicGroup.joined(g: ClassicGroup, i: u64) -> kafka.messages.JoinGroupResponse {
+    let out = kafka.messages.JoinGroupResponse {
+        generation_id: g.generation, protocol_type: .Some(g.kind.clone()), protocol_name: .Some(g.protocol.clone()), leader: g.leader.clone(), member_id: g.members[i].id.clone()
+    }
+    if g.members[i].id == g.leader {
+        for m in g.members {
+            let .Some(at) = m.protocols.find_index({ p => p.name == g.protocol }) else { continue }
+            out.members.push(kafka.messages.JoinGroupResponse.JoinGroupResponseMember { member_id: m.id.clone(), group_instance_id: m.instance.clone(), metadata: m.protocols[at].metadata.clone() })
+        }
+    }
+    out
+}
+
+fn ClassicGroup.expire(mut g: ClassicGroup, now: i64) {
+    let before = g.members.len()
+    g.members.retain({ m => m.seen_at + m.session_ms.to_i64() > now })
+    if g.members.len() != before { g.left(now) }
+}
+
+/// Some members are gone.
+fn ClassicGroup.left(mut g: ClassicGroup, now: i64) {
+    if g.phase == .Syncing || g.phase == .Stable { g.begin(now, 0) }
+    g.settle(now)
+}
+
+/// Answers with the partitions of a member, or `None` as long as the leader has not sent them.
+fn Broker.sync(mut b: Broker, call: Call, q: kafka.messages.SyncGroupRequest) -> Option<kafka.messages.SyncGroupResponse> {
+    if call.code != 0 { return .Some(kafka.messages.SyncGroupResponse { error_code: call.code }) }
+    let g = b.classic_group(q.group_id)
+    b.groups.classic[g].sync(call.now, q)
+}
+
+fn ClassicGroup.sync(mut g: ClassicGroup, now: i64, q: kafka.messages.SyncGroupRequest) -> Option<kafka.messages.SyncGroupResponse> {
+    if g.member(q.member_id, q.group_instance_id) is .Ok(i) { g.members[i].seen_at = now }
+    g.expire(now)
+    let code = g.check(q.member_id, q.group_instance_id, q.generation_id)
+    if code != 0 { return .Some(kafka.messages.SyncGroupResponse { error_code: code }) }
+    if g.phase == .Syncing && q.member_id == g.leader {
+        for a in q.assignments { if g.members.find_index({ m => m.id == a.member_id }) is .Some(i) { g.members[i].given = a.assignment.clone() } }
+        g.phase = .Stable
+    }
+    if g.phase == .Syncing { return .None }
+    if g.phase != .Stable { return .Some(kafka.messages.SyncGroupResponse { error_code: REBALANCING }) }
+    let .Ok(i) = g.member(q.member_id, q.group_instance_id) else { return .None }
+    .Some(kafka.messages.SyncGroupResponse { protocol_type: .Some(g.kind.clone()), protocol_name: .Some(g.protocol.clone()), assignment: g.members[i].given.clone() })
+}
+
+fn ClassicGroup.check(g: ClassicGroup, id: str, instance: Option<str>, generation: i32) -> i16 {
+    match g.member(id, instance) {
+        .Err(code) => code
+        .Ok(_) => if generation != g.generation { ILLEGAL_GENERATION } else { 0 }
+    }
+}
+
+fn Broker.heartbeat(mut b: Broker, call: Call, q: kafka.messages.HeartbeatRequest) -> kafka.messages.HeartbeatResponse {
+    if call.code != 0 { return kafka.messages.HeartbeatResponse { error_code: call.code } }
+    let g = b.classic_group(q.group_id)
+    b.groups.classic[g].expire(call.now)
+    let code = b.groups.classic[g].check(q.member_id, q.group_instance_id, q.generation_id)
+    if code == 0 && b.groups.classic[g].member(q.member_id, q.group_instance_id) is .Ok(i) {
+        b.groups.classic[g].members[i].seen_at = call.now
+        if b.groups.classic[g].phase == .Joining { code = REBALANCING }
+    }
+    kafka.messages.HeartbeatResponse { error_code: code }
+}
+
+fn Broker.leave(mut b: Broker, call: Call, q: kafka.messages.LeaveGroupRequest) -> kafka.messages.LeaveGroupResponse {
+    if call.code != 0 { return kafka.messages.LeaveGroupResponse { error_code: call.code } }
+    let g = b.classic_group(q.group_id)
+    let out = kafka.messages.LeaveGroupResponse {}
+    let before = b.groups.classic[g].members.len()
+    let named = if call.version < 3 { [kafka.messages.LeaveGroupRequest.MemberIdentity { member_id: q.member_id.clone() }].to_vec() } else { q.members.clone() }
+    for one in named {
+        // Whoever manages a group names a static member by its instance alone.
+        let id = one.member_id.clone()
+        if id == "" && b.groups.classic[g].members.find({ m => m.instance.is_some() && m.instance == one.group_instance_id }) is .Some(m) { id = m.id.clone() }
+        let code: i16 = 0
+        if b.groups.classic[g].pending.contains(id) { b.groups.classic[g].pending.retain({ x => x != id }) } else {
+            match b.groups.classic[g].member(id, one.group_instance_id) {
+                .Ok(_) => b.groups.classic[g].members.retain({ m => m.id != id })
+                .Err(why) => code = why
+            }
+        }
+        out.members.push(kafka.messages.LeaveGroupResponse.MemberResponse { member_id: one.member_id.clone(), group_instance_id: one.group_instance_id.clone(), error_code: code })
+    }
+    if b.groups.classic[g].members.len() != before { b.groups.classic[g].left(call.now) }
+    if call.version < 3 && out.members.len() > 0 { out.error_code = out.members[0].error_code }
+    out
+}
+
+/// Whether offsets may be committed in the name of this member. An epoch below 0 comes from somebody who is in no group.
+fn Broker.may_commit(b: Broker, group: str, id: str, instance: Option<str>, epoch: i32, in_transaction: bool) -> i16 {
+    let is_named = epoch >= 0 || !id.is_empty() || instance.is_some()
+    if b.groups.modern.find({ g => g.id == group && g.members.len() > 0 }) is .Some(g) {
+        if in_transaction && !is_named { return 0 }
+        let .Some(m) = g.members.find({ m => m.id == id }) else { return UNKNOWN_MEMBER }
+        return if m.epoch == epoch { 0 } else { STALE_EPOCH }
+    }
+    let .Some(g) = b.groups.classic.find({ g => g.id == group }) else { return if epoch < 0 { 0 } else { ILLEGAL_GENERATION } }
+    if epoch < 0 && g.phase == .Empty { return 0 }
+    if !is_named { return if in_transaction { 0 } else { UNKNOWN_MEMBER } }
+    let code = g.check(id, instance, epoch)
+    if code == 0 && !in_transaction && g.phase == .Syncing { REBALANCING } else { code }
+}
+
+fn Broker.commit(mut b: Broker, call: Call, q: kafka.messages.OffsetCommitRequest) -> kafka.messages.OffsetCommitResponse {
+    let code = if call.code != 0 { call.code } else { b.may_commit(q.group_id, q.member_id, q.group_instance_id, q.generation_id_or_member_epoch, false) }
+    let out = kafka.messages.OffsetCommitResponse {}
+    for topic in q.topics {
+        let at = b.find(topic.name, topic.topic_id)
+        let parts: Vec<kafka.messages.OffsetCommitResponse.OffsetCommitResponsePartition> = []
+        for one in topic.partitions {
+            let is_there = at is .Some(t) && one.partition_index >= 0 && one.partition_index.to_u64() < b.topics[t].logs.len()
+            let why = if code != 0 { code } else if is_there { 0 } else if call.version >= 10 { UNKNOWN_TOPIC_ID } else { UNKNOWN_TOPIC }
+            if why == 0 && at is .Some(t) {
+                b.keep(Offset {
+                    group: q.group_id.clone(), topic: b.topics[t].name.clone(), partition: one.partition_index, offset: one.committed_offset
+                    epoch: one.committed_leader_epoch, metadata: one.committed_metadata.clone() ?? ""
+                })
+            }
+            parts.push(kafka.messages.OffsetCommitResponse.OffsetCommitResponsePartition { partition_index: one.partition_index, error_code: why })
+        }
+        out.topics.push(kafka.messages.OffsetCommitResponse.OffsetCommitResponseTopic { name: topic.name.clone(), topic_id: topic.topic_id, partitions: parts })
+    }
+    out
+}
+
+fn Broker.keep(mut b: Broker, one: Offset) {
+    b.offsets.retain({ o => !(o.group == one.group && o.topic == one.topic && o.partition == one.partition) })
+    b.offsets.push(one.clone())
+}
+
+fn Broker.offsets_of(b: Broker, call: Call, q: kafka.messages.OffsetFetchRequest) -> kafka.messages.OffsetFetchResponse {
+    let out = kafka.messages.OffsetFetchResponse {}
+    for g in q.groups {
+        let code = call.code
+        if code == 0 && g.member_id is .Some(id) && g.member_epoch >= 0 && b.groups.modern.find({ x => x.id == g.group_id }) is .Some(group) {
+            code = if group.members.find({ m => m.id == id }) is .Some(m) { if m.epoch == g.member_epoch { 0 } else { STALE_EPOCH } } else { UNKNOWN_MEMBER }
+        }
+        let topics: Vec<kafka.messages.OffsetFetchResponse.OffsetFetchResponseTopics> = []
+        if code == 0 { for t in g.topics.clone() ?? b.all_offsets(g.group_id) {
+            let at = b.find(t.name, t.topic_id)
+            let parts: Vec<kafka.messages.OffsetFetchResponse.OffsetFetchResponsePartitions> = []
+            for p in t.partition_indexes {
+                let part = kafka.messages.OffsetFetchResponse.OffsetFetchResponsePartitions { partition_index: p, committed_offset: -1 }
+                if at is .Some(i) {
+                    let name = b.topics[i].name.clone()
+                    if q.require_stable && b.transactions.any({ x => x.offsets.any({ o => o.group == g.group_id && o.topic == name && o.partition == p }) }) {
+                        part.error_code = UNSTABLE_OFFSET
+                    } else if b.offsets.find({ o => o.group == g.group_id && o.topic == name && o.partition == p }) is .Some(o) {
+                        part.committed_offset = o.offset
+                        part.committed_leader_epoch = o.epoch
+                        part.metadata = .Some(o.metadata.clone())
+                    }
+                } else if call.version >= 10 { part.error_code = UNKNOWN_TOPIC_ID }
+                parts.push(part)
+            }
+            topics.push(kafka.messages.OffsetFetchResponse.OffsetFetchResponseTopics { name: t.name.clone(), topic_id: t.topic_id, partitions: parts })
+        } }
+        out.groups.push(kafka.messages.OffsetFetchResponse.OffsetFetchResponseGroup { group_id: g.group_id.clone(), topics, error_code: code })
+    }
+    out
+}
+
+fn Broker.all_offsets(b: Broker, group: str) -> Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics> {
+    let out: Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics> = []
+    for t in b.topics {
+        let parts = b.offsets.filter({ o => o.group == group && o.topic == t.name }).map({ o => o.partition })
+        if parts.len() > 0 { out.push(kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics { name: t.name.clone(), topic_id: t.id, partition_indexes: parts }) }
+    }
+    out
+}
+
+/// Whether a read has to wait for records, as `max_wait_ms` and `min_bytes` say.
+fn Broker.holds(mut b: Broker, node: i32, frame: [u8], now: i64) -> bool {
+    if frame.len() < 8 || std.bytes.load_u16_be(frame, 0) != 1 || b.faults.any({ f => f.0 == 1 }) { return false }
+    let call = Call { api: 1, version: std.bytes.load_u16_be(frame, 2).to_i16(), correlation: 0, code: 0, now }
+    let q = read<kafka.messages.FetchRequest>(frame.to_vec(), kafka.messages.FetchRequest.API, call.version) catch { _ => return false }
+    let bytes = 0u64
+    let has_error = false
+    for t in b.fetch(node, call, q).responses { for p in t.partitions {
+        bytes += if p.records is .Some(r) { r.len() } else { 0 }
+        if p.error_code != 0 { has_error = true }
+    } }
+    let at = b.groups.reads.find_index({ r => r.0 == node && r.1 == frame })
+    let until = if at is .Some(i) { b.groups.reads[i].2 } else { now + q.max_wait_ms.to_i64() }
+    let waits = !has_error && q.session_epoch != -1 && bytes.to_i64() < q.min_bytes.to_i64() && now < until
+    if waits && at.is_none() { b.groups.reads.push((node, frame.to_vec(), until)) }
+    // Those whose client has gone are never asked for again.
+    b.groups.reads.retain({ r => r.2 + 1000 > now && (waits || r.0 != node || r.1 != frame) })
+    waits
+}

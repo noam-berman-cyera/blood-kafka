@@ -1,0 +1,467 @@
+/// What a consumer is subscribed to, and where it stands in each partition. The rules are derived
+/// from Apache Kafka 4.4.0 (Apache License 2.0), `SubscriptionState`.
+namespace kafka.consumer
+
+/// How a consumer gets its partitions. The ways cannot be mixed.
+pub enum Subscribed {
+    Nothing
+    Topics
+    Pattern { pattern: Pattern }
+    /// An RE2/J pattern, which the broker evaluates.
+    BrokerPattern { pattern: str }
+    Assigned
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Initializing, Fetching, AwaitReset, AwaitValidation }
+
+@derive(Eq)
+pub struct Position { pub offset: i64, pub epoch: Option<i32> = .None, pub leader: kafka.cluster.Leader = kafka.cluster.Leader { node: .None, epoch: .None } }
+
+impl Show for Position {
+    fn show(p: Position, mut out: str) {
+        let epoch = if p.epoch is .Some(e) { "Optional[$e]" } else { "Optional.empty" }
+        let node = if p.leader.node is .Some(n) { "Optional[${n.host}:${n.port} (id: ${n.id} rack: ${n.rack ?? "null"} isFenced: false)]" } else { "Optional.empty" }
+        let current = if p.leader.epoch is .Some(e) { "$e" } else { "absent" }
+        out.push("FetchPosition{offset=${p.offset}, offsetEpoch=$epoch, currentLeader=LeaderAndEpoch{leader=$node, epoch=$current}}")
+    }
+}
+
+priv struct Held {
+    tp: kafka.cluster.TopicPartition
+    /// Partitions are fetched in the order of this number, so that each gets its turn.
+    turn: u64
+    stage: Stage = .Initializing
+    position: Option<Position> = .None
+    high_watermark: Option<i64> = .None
+    log_start: Option<i64> = .None
+    last_stable: Option<i64> = .None
+    paused: bool = false
+    being_revoked: bool = false
+    awaits_callback: bool = false
+    reset: Reset = .None
+    retry_at: Option<i64> = .None
+    replica: Option<i32> = .None
+    replica_until: Option<i64> = .None
+    end_asked: bool = false
+}
+
+pub struct Positions {
+    pub by: Subscribed = .Nothing
+    /// The topics subscribed to, or those of the assigned partitions.
+    pub topics: Vec<str> = []
+    /// The leader of a classic group needs metadata for the topics of all its members.
+    pub group_topics: Vec<str> = []
+    /// What the broker assigned for its own pattern; these have no name yet.
+    pub topic_ids: Vec<kafka.wire.Uuid> = []
+    pub default_reset: Reset
+    /// Counts changes of the assignment.
+    pub assignment_id: u64 = 0
+    priv held: Vec<Held> = []
+    priv at: Map<kafka.cluster.TopicPartition, u64>
+    priv turns: u64 = 0
+}
+
+pub fn Positions.new(default_reset: Reset) -> Positions { Positions { default_reset, at: Map.new<kafka.cluster.TopicPartition, u64>() } }
+
+priv const MIXED: str = "Subscription to topics, partitions and pattern are mutually exclusive"
+
+priv fn same_topics(a: [str], b: [str]) -> bool { a.len() == b.len() && !a.any({ t => !b.any({ u => u == t }) }) }
+
+/// Whether the subscription changed.
+pub fn Positions.subscribe(mut s: Positions, topics: [str]) -> bool fails { kafka.Error } {
+    match s.by {
+        .Nothing | .Topics => {}
+        _ => fail problem(.IllegalState, MIXED)
+    }
+    s.by = .Topics
+    s.change_topics(topics)
+}
+
+pub fn Positions.subscribe_pattern(mut s: Positions, move pattern: Pattern) fails { kafka.Error } {
+    match s.by {
+        .Nothing | .Pattern { .. } => {}
+        _ => fail problem(.IllegalState, MIXED)
+    }
+    s.by = .Pattern { pattern: move pattern }
+}
+
+pub fn Positions.subscribe_broker_pattern(mut s: Positions, pattern: str) fails { kafka.Error } {
+    match s.by {
+        .Nothing | .BrokerPattern { .. } => {}
+        _ => fail problem(.IllegalState, MIXED)
+    }
+    s.by = .BrokerPattern { pattern: pattern.clone() }
+}
+
+/// The topics that match the pattern now.
+pub fn Positions.matched(mut s: Positions, topics: [str]) -> bool { s.change_topics(topics) }
+
+priv fn Positions.change_topics(mut s: Positions, topics: [str]) -> bool {
+    let sorted = topics.to_vec()
+    sorted.sort()
+    sorted.dedup()
+    if same_topics(s.topics, sorted) { return false }
+    s.topics = sorted
+    true
+}
+
+/// Whether the group needs metadata for topics that this member did not subscribe to.
+pub fn Positions.group_subscribe(mut s: Positions, topics: [str]) -> bool {
+    s.group_topics = topics.to_vec()
+    s.group_topics.any({ t => !s.topics.contains(t) })
+}
+
+/// Whether the topics changed, so that new metadata is needed.
+pub fn Positions.assign(mut s: Positions, partitions: [kafka.cluster.TopicPartition]) -> bool fails { kafka.Error } {
+    match s.by {
+        .Nothing | .Assigned => {}
+        _ => fail problem(.IllegalState, MIXED)
+    }
+    s.by = .Assigned
+    let distinct: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+    for tp in partitions { let _ = distinct.insert(tp.clone()) }
+    if distinct.len() == s.held.len() && !partitions.any({ tp => !s.at.contains(tp) }) { return false }
+    s.hold(partitions)
+    let topics: Vec<str> = []
+    for tp in partitions { topics.push(tp.topic.clone()) }
+    s.change_topics(topics)
+}
+
+/// The partitions that the group gave to this member. Those that it had keep their state.
+pub fn Positions.assign_from_group(mut s: Positions, partitions: [kafka.cluster.TopicPartition]) { s.hold(partitions) }
+
+priv fn Positions.hold(mut s: Positions, partitions: [kafka.cluster.TopicPartition]) {
+    s.assignment_id += 1
+    let topics: Vec<str> = []
+    let known: Set<str> = Set.new<str>()
+    for tp in partitions { if known.insert(tp.topic.clone()) { topics.push(tp.topic.clone()) } }
+    let by_topic: Map<str, Vec<Held>> = Map.new<str, Vec<Held>>()
+    let seen: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+    for tp in partitions {
+        if !seen.insert(tp.clone()) { continue }
+        let one = if s.at.lookup(tp) is .Some(i) { s.held[i].clone() } else { Held { tp: tp.clone(), turn: 0 } }
+        let group = by_topic.remove(tp.topic) ?? []
+        group.push(one)
+        by_topic.insert(tp.topic.clone(), group)
+    }
+    s.held = []
+    s.at = Map.new<kafka.cluster.TopicPartition, u64>()
+    for topic in topics {
+        for one in by_topic.lookup(topic) ?? [] {
+            let next = one.clone()
+            s.turns += 1
+            next.turn = s.turns
+            s.at.insert(next.tp.clone(), s.held.len())
+            s.held.push(next)
+        }
+    }
+}
+
+pub fn Positions.unsubscribe(mut s: Positions) {
+    s.by = .Nothing
+    s.topics = []
+    s.group_topics = []
+    s.topic_ids = []
+    s.hold([])
+}
+
+/// Whether a group manages the assignment.
+pub fn Positions.is_auto(s: Positions) -> bool { s.by is .Topics | .Pattern { .. } | .BrokerPattern { .. } }
+
+/// Java's `subscription()`: empty when the partitions were assigned by hand.
+pub fn Positions.subscription(s: Positions) -> Vec<str> { if s.is_auto() { s.topics.clone() } else { [] } }
+
+pub fn Positions.needs_metadata(s: Positions, topic: str) -> bool { s.topics.contains(topic) || s.group_topics.contains(topic) }
+
+pub fn Positions.metadata_topics(s: Positions) -> Vec<str> {
+    let topics = s.topics.clone()
+    for t in s.group_topics { if !topics.contains(t) { topics.push(t.clone()) } }
+    topics
+}
+
+/// Whether every partition is one that this member still wants.
+pub fn Positions.fits(s: Positions, partitions: [kafka.cluster.TopicPartition]) -> bool {
+    match s.by {
+        .Pattern { pattern } => !partitions.any({ tp => !(pattern.matches(tp.topic) catch { _ => false }) })
+        _ => !partitions.any({ tp => !s.topics.contains(tp.topic) })
+    }
+}
+
+pub fn Positions.assigned(s: Positions) -> Vec<kafka.cluster.TopicPartition> { s.held.map({ h => h.tp.clone() }) }
+
+pub fn Positions.is_assigned(s: Positions, tp: kafka.cluster.TopicPartition) -> bool { s.at.contains(tp) }
+
+pub fn Positions.count(s: Positions) -> u64 { s.held.len() }
+
+priv fn Positions.index(s: Positions, tp: kafka.cluster.TopicPartition) -> u64 fails { kafka.Error } {
+    s.at.lookup(tp) ?? fail problem(.IllegalState, "No current assignment for partition $tp")
+}
+
+priv fn Positions.pick(s: Positions, wanted: |Held| -> bool) -> Vec<kafka.cluster.TopicPartition> {
+    let out: Vec<kafka.cluster.TopicPartition> = []
+    for h in s.held { if wanted(h) { out.push(h.tp.clone()) } }
+    out
+}
+
+priv fn Held.has_valid_position(h: Held) -> bool { h.stage == .Fetching }
+
+/// The move to a new stage, when it is allowed from the present one.
+priv fn Held.enter(mut h: Held, stage: Stage, position: Option<Position>) -> bool {
+    if h.stage == .AwaitReset && stage == .AwaitValidation { return false }
+    h.stage = stage
+    h.position = position.clone()
+    h.retry_at = .None
+    true
+}
+
+priv fn Held.validate(mut h: Held, position: Position) {
+    let stage: Stage = if position.epoch is .Some(_) && position.leader.epoch is .Some(_) { .AwaitValidation } else { .Fetching }
+    let _ = h.enter(stage, .Some(position.clone()))
+}
+
+/// Goes on at a position that needs no check.
+pub fn Positions.seek_validated(mut s: Positions, tp: kafka.cluster.TopicPartition, position: Position) fails { kafka.Error } {
+    let i = s.index(tp)?
+    let _ = s.held[i].enter(.Fetching, .Some(position.clone()))
+    s.held[i].reset = .None
+}
+
+/// Goes on at a position whose epoch the leader must confirm first, if both epochs are known.
+pub fn Positions.seek(mut s: Positions, tp: kafka.cluster.TopicPartition, position: Position) fails { kafka.Error } {
+    s.seek_validated(tp, position)?
+    let i = s.index(tp)?
+    s.held[i].validate(position)
+}
+
+/// Goes on at the offset that a reset asked for, unless something else happened to the partition.
+pub fn Positions.reset_to(mut s: Positions, tp: kafka.cluster.TopicPartition, position: Position, asked: Reset) {
+    let .Some(i) = s.at.lookup(tp) else { return }
+    if s.held[i].stage != .AwaitReset || s.held[i].reset != asked { return }
+    let _ = s.held[i].enter(.Fetching, .Some(position.clone()))
+    s.held[i].reset = .None
+    s.held[i].validate(position)
+}
+
+/// The position after records were taken.
+pub fn Positions.advance(mut s: Positions, tp: kafka.cluster.TopicPartition, position: Position) fails { kafka.Error } {
+    let i = s.index(tp)?
+    if !s.held[i].has_valid_position() { fail problem(.IllegalState, "Cannot set a new position without a valid current position") }
+    s.held[i].position = .Some(position.clone())
+}
+
+pub fn Positions.valid_position(s: Positions, tp: kafka.cluster.TopicPartition) -> Option<Position> fails { kafka.Error } {
+    let i = s.index(tp)?
+    if s.held[i].has_valid_position() { s.held[i].position.clone() } else { .None }
+}
+
+pub fn Positions.position(s: Positions, tp: kafka.cluster.TopicPartition) -> Option<Position> {
+    if s.at.lookup(tp) is .Some(i) { s.held[i].position.clone() } else { .None }
+}
+
+pub fn Positions.request_reset(mut s: Positions, tp: kafka.cluster.TopicPartition, how: Reset) fails { kafka.Error } {
+    let i = s.index(tp)?
+    if s.held[i].enter(.AwaitReset, .None) { s.held[i].reset = how }
+}
+
+pub fn Positions.pause(mut s: Positions, tp: kafka.cluster.TopicPartition, paused: bool) fails { kafka.Error } {
+    let i = s.index(tp)?
+    s.held[i].paused = paused
+}
+
+pub fn Positions.is_paused(s: Positions, tp: kafka.cluster.TopicPartition) -> bool { if s.at.lookup(tp) is .Some(i) { s.held[i].paused } else { false } }
+
+pub fn Positions.paused(s: Positions) -> Vec<kafka.cluster.TopicPartition> { s.pick({ h => h.paused }) }
+
+/// These are about to go: nothing more is fetched from them.
+pub fn Positions.mark_revoked(mut s: Positions, partitions: [kafka.cluster.TopicPartition]) {
+    for tp in partitions { if s.at.lookup(tp) is .Some(i) { s.held[i].being_revoked = true } }
+}
+
+/// Partitions that the user was not told about yet give no records.
+pub fn Positions.await_callback(mut s: Positions, partitions: [kafka.cluster.TopicPartition], waits: bool) {
+    for tp in partitions { if s.at.lookup(tp) is .Some(i) { s.held[i].awaits_callback = waits } }
+}
+
+priv fn Positions.can_fetch(s: Positions, h: Held) -> bool {
+    if s.by is .Topics && !s.topics.contains(h.tp.topic) { return false }
+    !h.paused && !h.being_revoked && !h.awaits_callback && h.has_valid_position()
+}
+
+pub fn Positions.is_fetchable(s: Positions, tp: kafka.cluster.TopicPartition) -> bool { if s.at.lookup(tp) is .Some(i) { s.can_fetch(s.held[i]) } else { false } }
+
+/// Those to fetch, the longest waiting first.
+pub fn Positions.fetchable(s: Positions) -> Vec<kafka.cluster.TopicPartition> {
+    let ready: Vec<(u64, u64)> = []
+    for i in 0..s.held.len() { if s.can_fetch(s.held[i]) { ready.push((s.held[i].turn, i)) } }
+    ready.sort_by({ a, b => a.0.cmp(b.0) })
+    ready.map({ r => s.held[r.1].tp.clone() })
+}
+
+pub fn Positions.move_to_end(mut s: Positions, tp: kafka.cluster.TopicPartition) {
+    if s.at.lookup(tp) is .Some(i) {
+        s.turns += 1
+        s.held[i].turn = s.turns
+    }
+}
+
+pub fn Positions.has_all(s: Positions) -> bool { !s.held.any({ h => !h.has_valid_position() }) }
+
+pub fn Positions.has_valid(s: Positions, tp: kafka.cluster.TopicPartition) -> bool { if s.at.lookup(tp) is .Some(i) { s.held[i].has_valid_position() } else { false } }
+
+/// Those that never had a position.
+pub fn Positions.initializing(s: Positions) -> Vec<kafka.cluster.TopicPartition> { s.pick({ h => h.stage == .Initializing && !h.being_revoked }) }
+
+/// Partitions without a committed offset start where `auto.offset.reset` says.
+pub fn Positions.reset_initializing(mut s: Positions, only: Option<Vec<kafka.cluster.TopicPartition>>) fails { kafka.Error } {
+    let without: Vec<kafka.cluster.TopicPartition> = []
+    for tp in s.initializing() {
+        if only is .Some(some) && !some.contains(tp) { continue }
+        let how = s.default_reset
+        if how == .None { without.push(tp.clone()) } else { s.request_reset(tp, how)? }
+    }
+    if without.len() > 0 { fail problem(.NoOffsetForPartition, "Undefined offset with no reset policy for partitions: ${show_partitions(without)}") }
+}
+
+priv fn Held.may_retry(h: Held, now: i64) -> bool { if h.retry_at is .Some(at) { now >= at } else { true } }
+
+pub fn Positions.to_reset(s: Positions, now: i64) -> Vec<(kafka.cluster.TopicPartition, Reset)> {
+    let out: Vec<(kafka.cluster.TopicPartition, Reset)> = []
+    for h in s.held { if h.stage == .AwaitReset && h.may_retry(now) { out.push((h.tp.clone(), h.reset)) } }
+    out
+}
+
+pub fn Positions.to_validate(s: Positions, now: i64) -> Vec<(kafka.cluster.TopicPartition, Position)> {
+    let out: Vec<(kafka.cluster.TopicPartition, Position)> = []
+    for h in s.held { if h.stage == .AwaitValidation && h.may_retry(now) { if h.position is .Some(p) { out.push((h.tp.clone(), p.clone())) } } }
+    out
+}
+
+pub fn Positions.retry_at(mut s: Positions, partitions: [kafka.cluster.TopicPartition], at: i64) {
+    for tp in partitions { if s.at.lookup(tp) is .Some(i) { s.held[i].retry_at = .Some(at) } }
+}
+
+/// The earliest moment at which a waiting reset or check may be tried again.
+pub fn Positions.next_retry(s: Positions, now: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    for h in s.held {
+        if h.stage != .AwaitReset && h.stage != .AwaitValidation { continue }
+        if h.retry_at is .Some(at) && at > now && at < (best ?? i64.MAX) { best = .Some(at) }
+    }
+    best
+}
+
+/// Looks at the leader of a partition. When it changed, the position must be checked again, if the
+/// leader can do that. Whether the position waits for a check now.
+pub fn Positions.saw_leader(mut s: Positions, tp: kafka.cluster.TopicPartition, leader: kafka.cluster.Leader, can_check: bool) -> bool {
+    let .Some(i) = s.at.lookup(tp) else { return false }
+    if leader.node is .Some(_) && !can_check {
+        if s.held[i].position is .Some(p) { let _ = s.held[i].enter(.Fetching, .Some(Position { offset: p.offset, epoch: p.epoch, leader: leader.clone() })) }
+        return false
+    }
+    if s.held[i].stage == .AwaitReset || leader.node is .None { return false }
+    if s.held[i].position is .Some(p) && p.leader != leader {
+        s.held[i].validate(Position { offset: p.offset, epoch: p.epoch, leader: leader.clone() })
+        s.held[i].replica = .None
+    }
+    s.held[i].stage == .AwaitValidation
+}
+
+/// The log of the leader ends before the position: records were lost with an earlier leader.
+pub struct Truncation { pub tp: kafka.cluster.TopicPartition, pub at: Position, pub diverged: Option<OffsetAndMetadata> }
+
+/// The position is confirmed as far as `epoch` and `end` say, where -1 stands for not known.
+pub fn Positions.checked(mut s: Positions, tp: kafka.cluster.TopicPartition, asked: Position, epoch: i32, end: i64) -> Option<Truncation> {
+    let .Some(i) = s.at.lookup(tp) else { return .None }
+    if s.held[i].stage != .AwaitValidation || s.held[i].position != .Some(asked.clone()) { return .None }
+    let has_policy = s.default_reset != .None
+    if end == -1 || epoch == -1 {
+        if !has_policy { return .Some(Truncation { tp: tp.clone(), at: asked.clone(), diverged: .None }) }
+        if s.held[i].enter(.AwaitReset, .None) { s.held[i].reset = s.default_reset }
+    } else if end < asked.offset {
+        if !has_policy { return .Some(Truncation { tp: tp.clone(), at: asked.clone(), diverged: .Some(OffsetAndMetadata { offset: end, epoch: .Some(epoch) }) }) }
+        let _ = s.held[i].enter(.Fetching, .Some(Position { offset: end, epoch: .Some(epoch), leader: asked.leader.clone() }))
+        s.held[i].reset = .None
+    } else {
+        let _ = s.held[i].enter(.Fetching, .Some(asked.clone()))
+    }
+    .None
+}
+
+/// The leader cannot check a position: it is taken as it is.
+pub fn Positions.skip_check(mut s: Positions, tp: kafka.cluster.TopicPartition) {
+    let .Some(i) = s.at.lookup(tp) else { return }
+    if s.held[i].position is .Some(p) { let _ = s.held[i].enter(.Fetching, .Some(p.clone())) }
+}
+
+/// Everything that was read, to commit.
+pub fn Positions.consumed(s: Positions) -> Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)> {
+    let out: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)> = []
+    for h in s.held {
+        if h.has_valid_position() { if h.position is .Some(p) { out.push((h.tp.clone(), OffsetAndMetadata { offset: p.offset, epoch: p.epoch })) } }
+    }
+    out
+}
+
+/// What a broker said about the ends of a partition.
+pub struct Ends { pub high_watermark: Option<i64> = .None, pub log_start: Option<i64> = .None, pub last_stable: Option<i64> = .None }
+
+pub fn Positions.saw_ends(mut s: Positions, tp: kafka.cluster.TopicPartition, ends: Ends) {
+    let .Some(i) = s.at.lookup(tp) else { return }
+    if ends.high_watermark is .Some(_) { s.held[i].high_watermark = ends.high_watermark }
+    if ends.log_start is .Some(_) { s.held[i].log_start = ends.log_start }
+    if ends.last_stable is .Some(_) { s.held[i].last_stable = ends.last_stable }
+    if ends.high_watermark is .Some(_) || ends.last_stable is .Some(_) { s.held[i].end_asked = false }
+}
+
+pub fn Positions.end(s: Positions, tp: kafka.cluster.TopicPartition, isolation: Isolation) -> Option<i64> fails { kafka.Error } {
+    let i = s.index(tp)?
+    if isolation == .ReadCommitted { s.held[i].last_stable } else { s.held[i].high_watermark }
+}
+
+/// How many records are left to read, when that is known.
+pub fn Positions.lag(s: Positions, tp: kafka.cluster.TopicPartition, isolation: Isolation) -> Option<i64> fails { kafka.Error } {
+    let end = s.end(tp, isolation)?
+    let i = s.index(tp)?
+    if s.held[i].position is .Some(p) && end is .Some(e) { .Some(e - p.offset) } else { .None }
+}
+
+/// How many records there are before the position.
+fn Positions.lead(s: Positions, tp: kafka.cluster.TopicPartition) -> Option<i64> {
+    let .Some(i) = s.at.lookup(tp) else { return .None }
+    let .Some(position) = s.held[i].position else { return .None }
+    if s.held[i].log_start is .Some(first) { .Some(position.offset - first) } else { .None }
+}
+
+/// Whether the end of a partition must be asked for: true once, until it is known or the request ended.
+pub fn Positions.ask_end(mut s: Positions, tp: kafka.cluster.TopicPartition) -> bool {
+    let .Some(i) = s.at.lookup(tp) else { return false }
+    if s.held[i].end_asked { return false }
+    s.held[i].end_asked = true
+    true
+}
+
+pub fn Positions.end_answered(mut s: Positions, tp: kafka.cluster.TopicPartition) { if s.at.lookup(tp) is .Some(i) { s.held[i].end_asked = false } }
+
+/// The leader prefers that this consumer reads from another replica, until a time.
+pub fn Positions.prefer(mut s: Positions, tp: kafka.cluster.TopicPartition, replica: i32, until: i64) {
+    let .Some(i) = s.at.lookup(tp) else { return }
+    if s.held[i].replica == .Some(replica) { return }
+    s.held[i].replica = .Some(replica)
+    s.held[i].replica_until = .Some(until)
+}
+
+pub fn Positions.preferred(mut s: Positions, tp: kafka.cluster.TopicPartition, now: i64) -> Option<i32> {
+    let .Some(i) = s.at.lookup(tp) else { return .None }
+    if s.held[i].replica_until is .Some(until) && now > until { s.held[i].replica = .None }
+    s.held[i].replica
+}
+
+/// The replica that was preferred until now.
+pub fn Positions.forget_preferred(mut s: Positions, tp: kafka.cluster.TopicPartition) -> Option<i32> {
+    let .Some(i) = s.at.lookup(tp) else { return .None }
+    let was = s.held[i].replica
+    s.held[i].replica = .None
+    s.held[i].replica_until = .None
+    was
+}

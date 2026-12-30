@@ -1,0 +1,19 @@
+namespace kafka.cluster
+
+/// `testdata/throttles.txt` is from `java/Throttles.java`: kind, version, version of the header, how long
+/// Java's client waits, the answer.
+test "every kind of answer holds the client back as in Java" {
+    provide { kafka.Host } {
+        let seen = 0u64
+        for line in std.sys.Fs.read_text("kafka/testdata/throttles.txt")?.lines() {
+            let part = line.split(" ")
+            let (key, version) = (std.num.parse_i64(part[0])?.to_i16(), std.num.parse_i64(part[1])?.to_i16())
+            // The producer and the first request of a connection read theirs with the rest of the answer.
+            if key == 0 || key == 18 { continue }
+            let waits = throttle_of(key, version, part[2] == "1", std.enc.hex_decode_vec(part[4])?)
+            std.test.assert_eq_str("kind $key version $version", "$waits", part[3])
+            seen += 1
+        }
+        assert seen > 250
+    }
+}

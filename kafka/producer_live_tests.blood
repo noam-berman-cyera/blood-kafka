@@ -1,0 +1,164 @@
+/// The producer as programs use it, with its thread, over a cluster in memory.
+namespace kafka.producer_tests
+
+fn text(topic: str, value: str) -> kafka.Record { kafka.Record { topic: topic.clone(), value: .Some(std.bytes.of_str(value)) } }
+
+fn read(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, topic: str) -> Vec<str> {
+    std.sync.Shared.with_mutex(broker, { mut b => b.records(topic, 0).map({ r => str.from_utf8_lossy(r.value ?? []) }) })
+}
+
+fn memory() -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> { std.sync.Shared.new_mutex(kafka.memory.Broker.new(1)) }
+
+test "a program sends records and hears where they are" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "0")]) } {
+        let first = kafka.Producer.send(text("a", "one"))?
+        assert first.get()?.offset == 0
+        kafka.Producer.send(text("a", "two"))?.forget()
+        kafka.Producer.flush()
+        let third = kafka.Producer.send(text("a", "three"))?.get()?
+        assert third.offset == 2 && third.partition == 0 && third.value_size == 5 && third.key_size == -1
+        assert kafka.Producer.partitions_for("a")?.len() == 1
+    }
+    assert read(broker, "a") == ["one", "two", "three"]
+}
+
+test "what was sent is delivered when the producer ends" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("delivery.timeout.ms", "120000")]) } {
+        for i in 0i32..100 { kafka.Producer.send(text("a", "$i"))?.forget() }
+    }
+    assert read(broker, "a").len() == 100
+}
+
+test "outcomes come through an inbox in order" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+        let inbox = kafka.Producer.inbox()
+        for i in 0u64..50 { kafka.Producer.send_into(text("a", "$i"), inbox, i)? }
+        for i in 0u64..50 {
+            let .Some(next) = kafka.Producer.next_delivery(inbox, 5000) else { assert false }
+            assert next.tag == i && next.result is .Ok(_)
+        }
+    }
+}
+
+test "a transaction from a program" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("transactional.id", "x")]) } {
+        kafka.Producer.init_transactions()?
+        kafka.Producer.begin_transaction()?
+        kafka.Producer.send(text("a", "lost"))?.forget()
+        kafka.Producer.abort_transaction()?
+        kafka.Producer.begin_transaction()?
+        kafka.Producer.send(text("a", "kept"))?.forget()
+        kafka.Producer.commit_transaction()?
+    }
+    assert read(broker, "a") == ["kept"]
+}
+
+test "a topic that nobody has makes send fail in time" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.block.ms", "300")]) } {
+        let answer = try { kafka.Producer.send(text("no", "x"))?.get()? }
+        assert answer is .Err(e) && e.kind == .Timeout && e.message == "Topic no not present in metadata after 300 ms."
+    }
+}
+
+test "a record that is too large is refused with the words that Java uses" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.request.size", "100")]) } {
+        let answer = try { kafka.Producer.send(kafka.Record { topic: "a", value: .Some(std.Vec.filled(200, 7u8)) })?.get()? }
+        assert answer is .Err(e) && e.kind == .RecordTooLarge && e.message == "The message is 286 bytes when serialized which is larger than 100, which is the value of the max.request.size configuration."
+    }
+}
+
+test "senders wait for memory instead of failing" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("buffer.memory", "40000"), ("linger.ms", "1000"), ("delivery.timeout.ms", "60000")]) } {
+        for i in 0i32..200 { kafka.Producer.send(kafka.Record { topic: "a", value: .Some(std.Vec.filled(1000, 7u8)) })?.forget() }
+        kafka.Producer.flush()
+    }
+    assert read(broker, "a").len() == 200
+}
+
+/// Java's `ProducerInterceptor` as a layer.
+priv layer Stamped: kafka.Producer needs { kafka.Producer } {
+    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } {
+        let changed = record.clone()
+        changed.headers.push(kafka.records.Header { key: "by", value: .Some(std.bytes.of_str("me")) })
+        kafka.Producer.send(changed)?
+    }
+    ..
+}
+
+test "a layer around the producer changes records on their way" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []), Stamped } {
+        let _ = kafka.Producer.send(text("a", "one"))?.get()?
+    }
+    std.sync.Shared.with_mutex(broker, { mut b => { assert b.records("a", 0)[0].headers[0].key == "by" } })
+}
+
+/// What Java does with a `ProducerInterceptor` and a `Partitioner`: a layer that needs a producer and is one.
+layer Marked(mark: str): kafka.Producer needs { kafka.Producer } {
+    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } { kafka.Producer.send(marked(record, mark))? }
+    ..
+}
+
+fn marked(record: kafka.Record, mark: str) -> kafka.Record {
+    let changed = record.clone()
+    changed.partition = .Some(1)
+    changed.headers.push(kafka.records.Header { key: "mark", value: .Some(std.bytes.of_str(mark)) })
+    changed
+}
+
+test "a layer around the producer changes records and chooses partitions" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.create_topic("p", 2) })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []), Marked("m") } {
+        assert kafka.Producer.send(kafka.record("p", "key", 7i64)?)?.get()?.partition == 1
+    }
+    let kept = std.sync.Shared.with_mutex(broker, { mut b => b.records("p", 1) })
+    assert kept.len() == 1 && kept[0].headers.len() == 1 && kafka.read<i64>(.Some(kept[0].value ?? []))? == 7
+}
+
+test "a topic that is not there yet is asked for with pauses" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.block.ms", "600")]) } {
+        let why = try { let _ = kafka.Producer.send(text("none", "x"))?.get()?; "" } catch { e => e.kind.name() }
+        std.test.assert_eq_str("", why, "TimeoutException")
+    }
+    let asked = std.sync.Shared.with_mutex(broker, { mut b => b.seen.filter({ s => s.0 == kafka.messages.MetadataRequest.API.key }).len() })
+    // retry.backoff.ms is 100 and doubles, with up to 20 % more or less.
+    assert asked >= 2 && asked <= 6
+}
+
+test "a refused client tries again with pauses" {
+    let broker = memory()
+    defer std.sync.Shared.release_mutex(move broker)
+    std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })
+    let started = std.sync.wait_clock_ns()
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+        for _ in 0i32..5 {
+            let why = try { let _ = kafka.Producer.send(text("a", "x"))?.get()?; "" } catch { e => e.kind.name() }
+            std.test.assert_eq_str("", why, "SaslAuthenticationException")
+        }
+    }
+    let took_ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    let looks = std.sync.Shared.with_mutex(broker, { mut b => b.looks })
+    // The client looks twice in a round, and has a round every reconnect.backoff.ms, which is 50, and a few around each attempt.
+    assert looks <= (took_ms / 50 + 30) * 2
+}
