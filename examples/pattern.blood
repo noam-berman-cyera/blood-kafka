@@ -1,0 +1,43 @@
+namespace examples
+
+/// Reads every topic whose name matches, also one that is made later.
+fn pattern(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let settings: Vec<(str, str)> = [
+        ("bootstrap.servers", broker.clone())
+        ("group.id", topic.clone())
+        ("group.protocol", "consumer")
+        ("auto.offset.reset", "earliest")
+        ("metadata.max.age.ms", "500")
+    ]
+    let later = "$topic-later"
+    provide {
+        kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())])
+        kafka.Producer.Live([("bootstrap.servers", broker.clone())])
+        kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?)
+        kafka.Consumer.Live(settings)
+        kafka.consumer.NoCalls
+    } {
+        // The client looks for topics each time it asks for metadata. With `subscribe_re2j` and the new group protocol
+        // the broker looks for them, and does so at most every 10 seconds.
+        kafka.Consumer.subscribe_matching("$topic.*")?
+        let _ = kafka.Producer.send(kafka.record(topic, "a", "in the first topic")?)?.get()?
+        read_one()?
+
+        create(later, 1)?
+        defer { let _ = kafka.admin.delete_topics([later.clone()]) }
+        let _ = kafka.Producer.send(kafka.record(later, "b", "in the topic that came later")?)?.get()?
+        read_one()?
+        // Before the topics are deleted: a consumer that cannot commit any more tries for 30 seconds, as in Java.
+        kafka.Consumer.close(.None, .Default)?
+    }
+}
+
+fn read_one() needs { kafka.Consumer, kafka.consumer.NoCalls, std.sys.Stdio } fails { kafka.Error } {
+    let is_read = false
+    while !is_read {
+        for r in kafka.Consumer.poll<str, str>(1000)?.records {
+            say("${r.topic}: ${r.value}")
+            is_read = true
+        }
+    }
+}

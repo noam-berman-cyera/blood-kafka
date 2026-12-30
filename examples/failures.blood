@@ -1,0 +1,27 @@
+namespace examples
+
+/// Failures have Java's names, and say whether another try can help.
+fn failures(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    // A wrong setting fails before anything starts.
+    let wrong = try { provide { kafka.Producer.Live([("bootstrap.servers", broker.clone()), ("acks", "two")]) } { kafka.Producer.flush() } }
+    if wrong is .Err(e) { tell("a wrong setting", e) }
+
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone()), ("max.request.size", "1000")]) } {
+        let large = try { kafka.Producer.send(kafka.record(topic, (), std.text.repeat("x", 2000))?)?.get()? }
+        if large is .Err(e) { tell("a record that is too large", e) }
+
+        let bad_name = try { kafka.Producer.send(kafka.record("not a topic!", (), "x")?)?.get()? }
+        if bad_name is .Err(e) { tell("a name that no topic can have", e) }
+    }
+
+    // Nobody listens on this port. The producer tries until the time is over.
+    provide { kafka.Producer.Live([("bootstrap.servers", "localhost:1"), ("max.block.ms", "500")]) } {
+        let nobody = try { kafka.Producer.send(kafka.record(topic, (), "x")?)?.get()? }
+        if nobody is .Err(e) { tell("no broker", e) }
+    }
+}
+
+fn tell(what: str, e: kafka.Error) needs { std.sys.Stdio } {
+    say("$what: ${e.kind.name()}, ${if e.kind.is_retriable() { "trying again can help" } else { "trying again does not help" }}")
+    say("    ${e.message}")
+}

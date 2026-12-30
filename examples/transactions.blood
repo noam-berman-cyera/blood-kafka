@@ -1,0 +1,47 @@
+namespace examples
+
+/// Reads payments, writes a receipt for each, and commits both in one transaction: each payment gets
+/// exactly one receipt, also when the program ends in the middle.
+fn transactions(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+        for i in 1..6 { let _ = kafka.Producer.send(kafka.record(topic, "payment$i", "${i * 100}")?)?.get()? }
+    }
+
+    // The receipts go to the same topic, so that one topic is enough here.
+    let reading: Vec<(str, str)> = [
+        ("bootstrap.servers", broker.clone())
+        ("group.id", topic.clone())
+        ("auto.offset.reset", "earliest")
+        ("isolation.level", "read_committed")
+        ("enable.auto.commit", "false")
+    ]
+    let writing: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("transactional.id", topic.clone())]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(reading)?), kafka.Consumer.Live(reading), kafka.consumer.NoCalls, kafka.Producer.Live(writing) } {
+        kafka.Producer.init_transactions()?
+
+        // Nobody who reads only what is committed sees this one.
+        kafka.Producer.begin_transaction()?
+        let _ = kafka.Producer.send(kafka.record(topic, "receipt-lost", "never seen")?)?.get()?
+        kafka.Producer.abort_transaction()?
+
+        kafka.Consumer.subscribe([topic.clone()])?
+        let receipts: Vec<str> = []
+        while receipts.len() < 5 {
+            let got = kafka.Consumer.poll<str, str>(1000)?
+            if got.records.len() == 0 { continue }
+            kafka.Producer.begin_transaction()?
+            for r in got.records {
+                if r.key.starts_with("receipt") {
+                    receipts.push(r.key.clone())
+                } else {
+                    kafka.Producer.send(kafka.record(topic, "receipt-for-${r.key}", r.value.clone())?)?.forget()
+                }
+            }
+            // How far the consumer got belongs to the transaction as well.
+            kafka.Producer.send_offsets(got.next, kafka.Consumer.group_metadata()?)?
+            kafka.Producer.commit_transaction()?
+        }
+        receipts.sort()
+        say("committed: ${std.text.join(receipts, ", ")}")
+    }
+}

@@ -1,0 +1,32 @@
+namespace examples
+
+/// Another thread ends a consumer that waits for records, as a handler of a signal would. The consumer then
+/// commits and leaves its group, so that the others do not have to wait for it.
+fn shutdown(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("group.id", topic.clone())]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
+        kafka.Consumer.subscribe([topic.clone()])?
+        // The handle is the only part of a consumer that another thread can have.
+        match std.sys.Thread.spawn(kafka.Consumer.wakeup(), { move bell => ring(move bell) }) {
+            .Ok(helper) => {
+                say("waiting for records")
+                let ended = try { while true { for r in kafka.Consumer.poll<str, str>(60_000)?.records { say(r.value) } } }
+                std.sys.Thread.join(move helper)
+                if ended is .Err(e) && e.kind != .Wakeup { fail e.clone() }
+                say("asked to stop")
+            }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                kafka.consumer.Wakeup.release(move arg)
+            }
+        }
+        kafka.Consumer.close(.Some(5000), .Default)?
+        say("left the group")
+    }
+}
+
+fn ring(move bell: kafka.consumer.Wakeup) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(1000))
+    bell.wakeup()
+    kafka.consumer.Wakeup.release(move bell)
+}

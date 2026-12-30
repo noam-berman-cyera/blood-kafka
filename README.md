@@ -13,12 +13,36 @@ provide { kafka.Producer.Live([("bootstrap.servers", "localhost:9092")]) } {
 }
 ```
 
-[`example/main.blood`](example/main.blood) writes three records and reads them back:
+## Examples
+
+Each file in [`examples`](examples) shows one thing and runs by itself:
+
+| Example | What it shows |
+| --- | --- |
+| [`hello`](examples/hello.blood) | Write three records, read them back |
+| [`typed`](examples/typed.blood) | Your own type as a value, and going on after a record that cannot be read |
+| [`many`](examples/many.blood) | 10,000 records without waiting for each: an inbox, batches and compression |
+| [`layers`](examples/layers.blood) | Headers, your own partitioner and interceptors as layers around the client |
+| [`failures`](examples/failures.blood) | What failures look like, and whether trying again can help |
+| [`transactions`](examples/transactions.blood) | Read, write and commit in one transaction, each record exactly once |
+| [`group`](examples/group.blood) | Two members share a topic, commit their work and hear about their partitions |
+| [`positions`](examples/positions.blood) | Seek by offset and by time, pause, resume, lag |
+| [`pattern`](examples/pattern.blood) | Every topic that matches a pattern, also later ones |
+| [`shutdown`](examples/shutdown.blood) | Stop a waiting consumer from another thread, and leave the group |
+| [`share`](examples/share.blood) | A share group as a queue: done, again, no good |
+| [`admin`](examples/admin.blood) | Topics, settings, the lag of a group, moving a group |
+| [`metrics`](examples/metrics.blood) | The client's metrics and your own |
+| [`secure`](examples/secure.blood) | TLS and SASL, with the password from the environment |
+| [`ship_tests`](examples/ship_tests.blood) | Tests without a broker, also for an answer that gets lost |
+
+They need Blood 0.0.26 and a broker, for example `docker run -d -p 9092:9092 apache/kafka:4.4.0`. Each makes its own topic and deletes it at the end.
 
 ```sh
-blood build example -o build/example
-build/example localhost:9092 orders
+blood run examples -- transactions localhost:9092
+blood test examples
 ```
+
+## Test your program
 
 Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.Broker`, for tests without Kafka.
 
@@ -30,9 +54,7 @@ Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.B
 - What needs more than one broker (a new leader, reading from the closest replica) is only tested without a real broker.
 - Speed and memory have not been measured.
 
-## Test
-
-Blood 0.0.26 is needed.
+## Test this client
 
 ```sh
 blood test kafka

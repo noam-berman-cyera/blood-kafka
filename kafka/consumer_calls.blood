@@ -30,6 +30,10 @@ pub service Interceptors default Interceptors.None {
 
 pub layer Interceptors.None: Interceptors { fn is_there() -> bool { false } }
 
+/// None of the three, by one name: `provide { .., kafka.Consumer.Live(settings), kafka.consumer.NoCalls }`. A function
+/// that polls can say `needs { kafka.Consumer, kafka.consumer.NoCalls }`; other layers for them fit there too.
+pub layer NoCalls = { Listener.None, Commits.None, Interceptors.None }
+
 /// The records of one poll, partition by partition.
 pub struct Records<K, V> {
     pub records: Vec<ConsumerRecord<K, V>>

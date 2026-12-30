@@ -1,0 +1,18 @@
+namespace examples
+
+/// The client counts under the same names as Java. A program can add numbers of its own: as in Java they are not
+/// in `metrics()`, but go to brokers that collect the metrics of clients.
+fn metrics(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone()), ("client.id", "shop")]) } {
+        let carts = kafka.metrics.Name { name: "carts-total", group: "shop-metrics", description: "Carts that were paid" }
+        kafka.Producer.register_metric(carts, .Total)
+        for i in 0..50 {
+            let _ = kafka.Producer.send(kafka.record(topic, "cart$i", "paid")?)?.get()?
+            kafka.Producer.record_metric(carts, 1.0)
+        }
+        for (name, value) in kafka.Producer.metrics() {
+            let is_shown = name.group == "producer-metrics" && name.name is "record-send-total" | "record-error-total" | "request-latency-avg" | "batch-size-avg"
+            if is_shown { say("${name.group} ${name.name} ${name.tags.map({ t => "${t.0}=${t.1}" })}: $value") }
+        }
+    }
+}

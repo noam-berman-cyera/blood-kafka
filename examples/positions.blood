@@ -1,0 +1,44 @@
+namespace examples
+
+/// Reads one partition without a group and moves around in it.
+fn positions(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let place = kafka.cluster.TopicPartition { topic: topic.clone(), partition: 0 }
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+        for i in 0i64..10 {
+            // One record for each second after this moment in 2023.
+            let _ = kafka.Producer.send(kafka.Record { topic: topic.clone(), partition: .Some(0), timestamp: .Some(1_700_000_000_000 + i * 1000), value: .Some(std.bytes.of_str("v$i")) })?.get()?
+        }
+    }
+
+    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("max.poll.records", "3")]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
+        let all = [place.clone()]
+        kafka.Consumer.assign(all)?
+        say("offsets ${kafka.Consumer.beginning_offsets(all, .None)?[0].1} to ${kafka.Consumer.end_offsets(all, .None)?[0].1}")
+
+        kafka.Consumer.seek_to_beginning(all)?
+        say("from the start: ${next_values()?}")
+        kafka.Consumer.seek(place, 7)?
+        say("from offset 7: ${next_values()?}")
+
+        let found = kafka.Consumer.offsets_for_times([(place.clone(), 1_700_000_004_500)], .None)?
+        if found[0].1 is .Some(at) {
+            kafka.Consumer.seek(place, at.offset)?
+            say("from half past the fourth second: ${next_values()?}")
+        }
+
+        kafka.Consumer.pause(all)?
+        say("while it is paused: ${kafka.Consumer.poll<(), str>(300)?.records.len()} records")
+        kafka.Consumer.resume(all)?
+        say("after that: ${next_values()?}")
+        if kafka.Consumer.current_lag(place)? is .Some(lag) { say("$lag records are left") }
+    }
+}
+
+/// The values of the next poll that has some.
+fn next_values() -> Vec<str> needs { kafka.Consumer, kafka.consumer.NoCalls } fails { kafka.Error } {
+    loop {
+        let records = kafka.Consumer.poll<(), str>(1000)?.records
+        if records.len() > 0 { return records.map({ r => r.value.clone() }) }
+    }
+}

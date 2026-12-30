@@ -1,0 +1,54 @@
+/// Runs one example against a broker: `blood run examples -- typed localhost:9092`.
+/// Each gets a new topic with three partitions, which is deleted at the end.
+namespace examples
+
+const NAMES: Vec<str> = ["hello", "typed", "many", "layers", "failures", "transactions", "group", "positions", "pattern", "shutdown", "share", "admin", "metrics", "secure"]
+
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+    let args = std.os.args()
+    if args.len() < 2 || !NAMES.contains(args[0]) || (args[0] == "secure") != (args.len() == 3) {
+        std.sys.Stdio.eprintln("usage: <example> <broker>, or secure <broker> <file of settings>. The examples: ${std.text.join(NAMES, ", ")}")
+        return 2
+    }
+    let broker = args[1].clone()
+    try {
+        if args[0] == "secure" {
+            secure(broker, args[2])?
+        } else {
+            let topic = "examples-${args[0]}-${std.sys.Clock.now() / 1_000_000}"
+            provide { kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())]) } {
+                create(topic, 3)?
+                defer { let _ = kafka.admin.delete_topics([topic.clone()]) }
+                run(args[0], broker, topic)?
+            }
+        }
+        0
+    } catch { e => {
+        std.sys.Stdio.eprintln("$e")
+        1
+    } }
+}
+
+fn run(name: str, broker: str, topic: str) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error } {
+    match name {
+        "hello" => hello(broker, topic)?
+        "typed" => typed(broker, topic)?
+        "many" => many(broker, topic)?
+        "layers" => layers(broker, topic)?
+        "failures" => failures(broker, topic)?
+        "transactions" => transactions(broker, topic)?
+        "group" => group(broker, topic)?
+        "positions" => positions(broker, topic)?
+        "pattern" => pattern(broker, topic)?
+        "shutdown" => shutdown(broker, topic)?
+        "share" => share(broker, topic)?
+        "admin" => admin(broker, topic)?
+        _ => metrics(broker, topic)?
+    }
+}
+
+fn create(topic: str, partitions: i32) needs { kafka.admin.Admin } fails { kafka.Error } {
+    let _ = result_of(kafka.admin.create_topics([kafka.admin.NewTopic { name: topic.clone(), partitions: .Some(partitions) }]), topic)?
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }

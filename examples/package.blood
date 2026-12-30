@@ -1,6 +1,6 @@
 Package {
-    name: "example"
-    entry: "example.main"
+    name: "examples"
+    entry: "examples.main"
     deps: [
         Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

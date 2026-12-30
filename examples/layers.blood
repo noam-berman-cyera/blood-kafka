@@ -1,0 +1,50 @@
+namespace examples
+
+/// What Java does with an interceptor: every record gets a header. The rest of the producer stays as it is.
+layer Stamped: kafka.Producer needs { kafka.Producer } {
+    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } {
+        let stamped = record.clone()
+        stamped.headers.push(kafka.records.Header { key: "source", value: .Some(std.bytes.of_str("examples")) })
+        kafka.Producer.send(stamped)?
+    }
+    ..
+}
+
+/// What Java does with a partitioner: keys that start with `vip` have the first partition for themselves.
+layer VipFirst: kafka.Producer needs { kafka.Producer } {
+    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } {
+        let key = record.key.clone() ?? []
+        let others = kafka.Producer.partitions_for(record.topic)?.len() - 1
+        let placed = record.clone()
+        placed.partition = .Some(if kafka.wire.text_of(key).starts_with("vip") { 0 } else { 1 + (std.hash.crc32c(key).to_u64() % others).to_i32() })
+        kafka.Producer.send(placed)?
+    }
+    ..
+}
+
+/// Interceptors of a consumer see the bytes before the program sees the values.
+layer Counted: kafka.consumer.Interceptors needs { std.sys.Stdio } {
+    fn consume(move records: Vec<kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>) -> Vec<kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> {
+        if records.len() > 0 { say("(${records.len()} records came in)") }
+        records
+    }
+}
+
+/// Layers go around the client. The code that sends and reads does not know of them.
+fn layers(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]), Stamped, VipFirst } {
+        for key in ["vip-ada", "bob", "vip-grace", "carol"] { let _ = kafka.Producer.send(kafka.record(topic, key.clone(), "hi")?)?.get()? }
+    }
+
+    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("group.id", topic.clone()), ("auto.offset.reset", "earliest")]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, Counted } {
+        kafka.Consumer.subscribe([topic.clone()])?
+        let left = 4i32
+        while left > 0 {
+            for r in kafka.Consumer.poll<str, str>(1000)?.records {
+                say("partition ${r.partition}: ${r.key}, ${r.headers.map({ h => "${h.key}=${kafka.wire.text_of(h.value.clone() ?? [])}" })}")
+                left -= 1
+            }
+        }
+    }
+}

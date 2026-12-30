@@ -1,0 +1,33 @@
+namespace examples
+
+const MANY: u64 = 10_000
+
+/// Sends many records without waiting for each. An inbox gives what became of them, in the order they were written;
+/// the tag says which record it was.
+fn many(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let settings: Vec<(str, str)> = [
+        ("bootstrap.servers", broker.clone())
+        ("compression.type", "zstd")
+        ("linger.ms", "10")
+        ("batch.size", "65536")
+    ]
+    provide { kafka.Producer.Live(settings) } {
+        let inbox = kafka.Producer.inbox()
+        let written = 0u64
+        let failed: Vec<u64> = []
+        for i in 0..MANY {
+            kafka.Producer.send_into(kafka.record(topic, "user${i % 100}", "click $i")?, inbox, i)?
+            // Hears what is there already, without waiting for more.
+            while kafka.Producer.next_delivery(inbox, 0) is .Some(d) { if d.result is .Ok(_) { written += 1 } else { failed.push(d.tag) } }
+        }
+        kafka.Producer.flush()
+        while written + failed.len() < MANY {
+            let .Some(d) = kafka.Producer.next_delivery(inbox, 1000) else { break }
+            if d.result is .Ok(_) { written += 1 } else { failed.push(d.tag) }
+        }
+        say("$written written, ${failed.len()} failed")
+        for (name, value) in kafka.Producer.metrics() {
+            if name.group == "producer-metrics" && name.name is "records-per-request-avg" | "compression-rate-avg" { say("${name.name}: $value") }
+        }
+    }
+}

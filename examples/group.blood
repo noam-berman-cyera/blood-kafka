@@ -1,0 +1,58 @@
+namespace examples
+
+/// Hears which partitions this member gets and has to give back.
+layer Reports(name: str): kafka.consumer.Listener needs { std.sys.Stdio } {
+    fn assigned(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { if partitions.len() > 0 { say("$name got ${numbers(partitions)}") } }
+    fn revoked(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { if partitions.len() > 0 { say("$name gave back ${numbers(partitions)}") } }
+}
+
+fn numbers(partitions: [kafka.cluster.TopicPartition]) -> str { "partitions ${partitions.to_vec().map({ tp => tp.partition })}" }
+
+/// Two members share the partitions of a topic. Each is a task with its own consumer; `all` ends when the tasks are done.
+fn group(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let ready = std.sync.Latch.new(2)
+    let done = std.sync.Atomic.new(0u64)
+    provide { std.tasks.PoolTasks } {
+        let _ = all {
+            member("one", broker, topic, ready, done)?
+            member("two", broker, topic, ready, done)?
+            fill(broker, topic, ready)?
+        }
+    }
+    say("${done.load(.Relaxed)} records in all")
+}
+
+/// Writes when both members have partitions, so that both have something to do.
+fn fill(broker: str, topic: str, ready: std.sync.Latch) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+    let _ = ready.wait_timeout(std.time.seconds(20))
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+        for i in 0..30 { let _ = kafka.Producer.send(kafka.record(topic, "key$i", "value$i")?)?.get()? }
+    }
+}
+
+fn member(name: str, broker: str, topic: str, ready: std.sync.Latch, done: std.sync.Atomic<u64>) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let settings: Vec<(str, str)> = [
+        ("bootstrap.servers", broker.clone())
+        ("group.id", topic.clone())
+        ("client.id", name.clone())
+        ("group.protocol", "consumer")
+        ("auto.offset.reset", "earliest")
+        ("enable.auto.commit", "false")
+    ]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), Reports(name), kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        kafka.Consumer.subscribe([topic.clone()])?
+        while kafka.Consumer.assignment()?.len() == 0 { let _ = kafka.Consumer.poll<str, str>(200)? }
+        ready.count_down()
+        let mine = 0u64
+        while done.load(.Relaxed) < 30 {
+            let got = kafka.Consumer.poll<str, str>(200)?
+            if got.records.len() == 0 { continue }
+            mine += got.records.len()
+            // Only what was worked on is committed. A member that stops before this leaves its records to the other.
+            kafka.Consumer.commit_sync(.Some(got.next.clone()), .None)?
+            let _ = done.fetch_add(got.records.len(), .Relaxed)
+        }
+        say("$name read $mine")
+        kafka.Consumer.close(.None, .Default)?
+    }
+}

@@ -1,0 +1,24 @@
+namespace examples
+
+/// Takes its settings from a file like the one below, with the password from the environment, so that it is not in the file.
+///
+/// ```
+/// security.protocol=SASL_SSL
+/// sasl.mechanism=SCRAM-SHA-512
+/// sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="alice" password="${env:KAFKA_PASSWORD}";
+/// ssl.truststore.type=PEM
+/// ssl.truststore.location=/etc/kafka/ca.pem
+/// config.providers=env
+/// config.providers.env.class=org.apache.kafka.common.config.provider.EnvVarConfigProvider
+/// ```
+fn secure(broker: str, file: str) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error } {
+    let text = std.sys.Fs.read_text(file) catch { _ => fail kafka.Error { kind: .Config, message: "$file cannot be read" } }
+    let given: Vec<(str, str)> = [("bootstrap.servers", broker.clone())]
+    for (name, value) in kafka.config.properties(text)?.entries() { given.push((name.clone(), value.clone())) }
+    let settings = kafka.config.resolve(given)?
+
+    provide { kafka.admin.Admin.Live(settings) } {
+        let cluster = kafka.admin.describe_cluster()?
+        say("signed in, the cluster has ${cluster.nodes.len()} broker(s)")
+    }
+}

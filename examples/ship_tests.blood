@@ -1,0 +1,39 @@
+namespace examples
+
+/// Tests without a broker: `blood test examples`. The real client works on a cluster in memory.
+fn cluster() -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> {
+    let broker = kafka.memory.Broker.new(1)
+    broker.create_topic("orders", 1)
+    std.sync.Shared.new_mutex(broker)
+}
+
+test "every order is written" {
+    let broker = cluster()
+    defer std.sync.Shared.release_mutex(move broker)
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+        assert ship("orders", ["a", "b"])? == 2
+        let keys = broker.with_mutex({ mut b => b.records("orders", 0) }).map({ r => kafka.wire.text_of(r.key.clone() ?? []) })
+        assert keys == ["a", "b"]
+    }
+}
+
+test "an answer that is lost does not write an order twice" {
+    let broker = cluster()
+    defer std.sync.Shared.release_mutex(move broker)
+    // The broker writes the record, but its answer never comes, so the client sends it again.
+    broker.with_mutex({ mut b => b.fail_next(kafka.messages.ProduceRequest.API, .NoAnswer) })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("request.timeout.ms", "200"), ("delivery.timeout.ms", "5000"), ("linger.ms", "0")]) } {
+        assert ship("orders", ["a"])? == 1
+        assert broker.with_mutex({ mut b => b.records("orders", 0).len() }) == 1
+    }
+}
+
+test "a refused order is told to the program" {
+    let broker = cluster()
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex({ mut b => b.fail_next(kafka.messages.ProduceRequest.API, .Code { code: kafka.Kind.TopicAuthorization.code() }) })
+    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+        let ended = try { ship("orders", ["a"])? }
+        assert ended is .Err(e) && e.kind == .TopicAuthorization
+    }
+}

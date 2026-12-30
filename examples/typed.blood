@@ -1,0 +1,50 @@
+namespace examples
+
+@derive(Eq, std.Json)
+struct Order { customer: str, cents: i64 }
+
+/// A type of your own as the value of a record: here as JSON.
+impl kafka.Serializer for Order {
+    fn write(value: Order) -> Option<Vec<u8>> fails { kafka.Error } { .Some(std.bytes.of_str(std.json.encode(value))) }
+    fn width() -> Option<i32> { .None }
+}
+
+impl kafka.Deserializer for Order {
+    fn read(bytes: Option<[u8]>) -> Order fails { kafka.Error } {
+        let .Some(b) = bytes else { fail kafka.Error { kind: .Serialization, message: "an order cannot be null" } }
+        std.json.decode_bytes<Order>(b) catch { e => fail kafka.Error { kind: .Serialization, message: "not an order", cause: "$e" } }
+    }
+    fn size() -> Option<i32> { .None }
+}
+
+/// The key is an `i64` and the value an `Order`. One record is damaged, and the consumer goes on after it.
+fn typed(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+    let place = kafka.cluster.TopicPartition { topic: topic.clone(), partition: 0 }
+    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+        for record in [
+            kafka.record(topic, 1i64, Order { customer: "ada", cents: 1250 })?
+            kafka.record(topic, 2i64, "this is not JSON")?
+            kafka.record(topic, 3i64, Order { customer: "grace", cents: 990 })?
+        ] {
+            // All in one partition, so that they are read in this order.
+            let here = record.clone()
+            here.partition = .Some(place.partition)
+            let _ = kafka.Producer.send(here)?.get()?
+        }
+    }
+
+    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("auto.offset.reset", "earliest")]
+    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
+        kafka.Consumer.assign([place.clone()])?
+        while kafka.Consumer.position(place, .None)? < 3 {
+            let records = kafka.Consumer.poll<i64, Order>(1000)?.records catch { e => {
+                if e.kind != .RecordDeserialization { fail e }
+                let at = kafka.Consumer.position(place, .None)?
+                say("offset $at cannot be read, going on after it")
+                kafka.Consumer.seek(place, at + 1)?
+                continue
+            } }
+            for r in records { say("order ${r.key}: ${r.value.customer} pays ${r.value.cents} cents") }
+        }
+    }
+}
