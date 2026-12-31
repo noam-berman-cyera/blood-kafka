@@ -36,8 +36,8 @@ fn failure_of_poll(wait_ms: i64) -> str needs { kafka.ShareConsumer } {
 test "a program reads typed records and says what became of them" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["00000001", "00000002"])? }
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["00000001", "00000002"])? }
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
         kafka.ShareConsumer.subscribe(["t"])?
         kafka.ShareConsumer.watch_commits(true)?
         let got = some_records()?
@@ -54,8 +54,8 @@ test "a program reads typed records and says what became of them" {
 test "a record that cannot be read ends the poll, and can be rejected by its number" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["short"])? }
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } { write(["short"])? }
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), EXPLICIT]) } {
         kafka.ShareConsumer.subscribe(["t"])?
         assert failure_of_poll(5000).starts_with("RecordDeserializationException: Error deserializing VALUE for partition t-0 at offset 0.")
         kafka.ShareConsumer.acknowledge_offset("t", 0, 0, .Reject)?
@@ -66,7 +66,7 @@ test "a record that cannot be read ends the poll, and can be rejected by its num
 test "another thread ends a poll that waits" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
         kafka.ShareConsumer.subscribe(["t"])?
         let why = ""
         match std.sys.Thread.spawn(kafka.ShareConsumer.wakeup(), { move w => {
@@ -91,7 +91,7 @@ test "settings that a share group does not have are refused" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
     let why = ""
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), ("isolation.level", "read_committed")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g"), ("isolation.level", "read_committed")]) } {
         kafka.ShareConsumer.subscribe(["t"])?
     } catch { e => { why = "$e" } }
     assert why == "ConfigException: isolation.level cannot be set when using a share group."
@@ -102,7 +102,7 @@ test "refused credentials end each call with the reason, and the client tries ag
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })
     let started = std.sync.wait_clock_ns()
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, [("group.id", "g")]) } {
         kafka.ShareConsumer.subscribe(["t"])?
         for _ in 0i32..3 {
             assert failure_of_poll(5000) == "SaslAuthenticationException: no"
@@ -118,6 +118,6 @@ test "a consumer without a group cannot be made" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
     let why = ""
-    provide { kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, []) } { kafka.ShareConsumer.subscribe(["t"])? } catch { e => { why = "$e because of ${e.cause}" } }
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.ShareConsumer.Memory(broker, []) } { kafka.ShareConsumer.subscribe(["t"])? } catch { e => { why = "$e because of ${e.cause}" } }
     assert why == "KafkaException: Failed to construct Kafka share consumer because of InvalidGroupIdException: You must provide a valid group.id in the consumer configuration."
 }

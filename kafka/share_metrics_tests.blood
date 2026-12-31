@@ -40,7 +40,7 @@ fn failure_of_id(wait_ms: i64) -> str needs { kafka.ShareConsumer } {
 }
 
 test "a share consumer counts records, acknowledgements, heartbeats and polls" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -72,7 +72,7 @@ test "a share consumer counts records, acknowledgements, heartbeats and polls" {
 }
 
 test "acknowledgements that a broker refuses are counted" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -97,7 +97,7 @@ fn text(push: kafka.messages.PushTelemetryRequest) -> str fails { kafka.records.
 }
 
 test "brokers that want to know get the metrics, the last ones at the end" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = memory(["org.apache.kafka.consumer.share", "org.apache.kafka.my.app"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -123,7 +123,7 @@ test "brokers that want to know get the metrics, the last ones at the end" {
 }
 
 test "a share consumer without telemetry has no id" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = memory(["*"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?

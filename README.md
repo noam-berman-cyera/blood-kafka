@@ -2,9 +2,20 @@
 
 A Kafka client for [Blood](https://github.com/anomalyco/blood): producer, transactions, consumer (classic and new group protocol), share consumer and admin. To a broker and to a user it behaves like the Java client `kafka-clients` 4.4.0, with the same configs, errors, metrics and requests. Inside it is ordinary Blood: services and layers, typed failures and generated messages.
 
-**Early work.** Blood itself is pre-alpha, and it calls its own TLS and cryptography unaudited. Do not use this in production.
+**Early work.** Blood itself is pre-alpha, and it calls its own cryptography unaudited. Do not use this in production.
 
 ## Use
+
+TLS is OpenSSL, so building needs a C compiler and OpenSSL 3 or 4, also when you use no TLS:
+
+- Linux: `clang` and `libssl-dev` on Ubuntu
+- macOS with Apple silicon: `brew install openssl`. Macs with an Intel processor are not covered
+
+The package of your program allows the C code:
+
+```blood
+Dep { name: "kafka", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
 
 ```blood
 provide { kafka.Producer.Live([("bootstrap.servers", "localhost:9092")]) } {
@@ -13,7 +24,7 @@ provide { kafka.Producer.Live([("bootstrap.servers", "localhost:9092")]) } {
 }
 ```
 
-A `main` that starts a client needs `kafka.security.Engine` beside `std.sys.Host`, `std.Log` and `std.sys.Threads`, as in [`examples/main.blood`](examples/main.blood). It stands for the TLS of the client, which is Blood's own unless the program provides another.
+A `main` that starts a client needs `kafka.security.Engine` beside `std.sys.Host`, `std.Log` and `std.sys.Threads`, as in [`examples/main.blood`](examples/main.blood). It stands for the TLS of the client.
 
 ## Examples
 
@@ -52,7 +63,7 @@ Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.B
 
 [`kafka/DESIGN.md`](kafka/DESIGN.md) says for each part how far it is, how it was compared with Java, and what differs. The main limits:
 
-- Blood's own TLS cannot do client certificates, TLS 1.2 or turning off host name checks. On Linux [`kafka/openssl`](kafka/openssl), a prototype, does these with OpenSSL 3; without it these settings fail at the start.
+- TLS is 1.2 and 1.3, with client certificates. A broker certificate signed with SHA-1 is refused, which Java accepts. [`kafka/openssl`](kafka/openssl) says what the configs do.
 - Kerberos and `client.dns.lookup=resolve_canonical_bootstrap_servers_only` do not work, and fail at the start.
 - What needs more than one broker (a new leader, reading from the closest replica) is only tested without a real broker.
 - Speed and memory have not been measured.
@@ -63,12 +74,10 @@ Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.B
 blood test kafka
 ```
 
-On Linux this also runs the tests of `kafka/openssl`, which need a C compiler and the headers of OpenSSL (`clang` and `libssl-dev` on Ubuntu). On macOS they are skipped.
-
 The scripts in `kafka/java` run the same steps with the Java client and with this one against a throwaway broker, and show where they differ. They need Docker, Python 3, a folder with `kafka-clients-4.4.0.jar` and the jars it depends on, and the comparison program:
 
 ```sh
-blood build kafka/compare/main -o build/compare
+blood build kafka/compare -o build/compare
 sh kafka/java/traffic.sh <folder of jars> build/compare
 ```
 

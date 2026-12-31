@@ -1,4 +1,4 @@
-namespace kafka_compare_steps
+namespace kafka_compare
 
 /// The same steps as `java/ShareCases.java`, to compare what a program sees and what the broker gets.
 pub fn share(port: u16, prefix: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {

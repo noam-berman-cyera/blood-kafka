@@ -362,10 +362,7 @@ pub fn Settings.admin(given: [(str, str)]) -> Settings fails { kafka.Error } { S
 
 /// Reads and checks the configs of a client. Java counts the clients of each sort that it has to name itself, and
 /// calls them `producer-1`, `producer-2` and so on: `number` is that count. When a name is given twice, the last wins.
-pub fn Settings.of(client: Client, given: [(str, str)], number: u64) -> Settings fails { kafka.Error } { Settings.with_engine(client, given, number, .None)? }
-
-/// The same for a program that has chosen another TLS than Blood's, by its name.
-pub fn Settings.with_engine(client: Client, given: [(str, str)], number: u64, engine: Option<str>) -> Settings fails { kafka.Error } {
+pub fn Settings.of(client: Client, given: [(str, str)], number: u64) -> Settings fails { kafka.Error } {
     let s = Settings { client, values: Map.new(), given: Map.new(), addresses: [], warnings: [], without_effect: [], unknown: [], numbered: false }
     for (name, value) in given { let _ = s.given.insert(name.clone(), value.clone()) }
     if client == .ShareConsumer { refuse_any(s.given_among(SHARE_REFUSES), "using a share group.")? }
@@ -379,7 +376,7 @@ pub fn Settings.with_engine(client: Client, given: [(str, str)], number: u64, en
         .Consumer | .ShareConsumer => s.settle_consumer(number)?
         .Admin => s.settle_admin(number)?
     }
-    s.check_security(engine)?
+    s.check_security()?
     s.note_without_effect()
     s
 }
@@ -625,40 +622,18 @@ priv fn Settings.check_class_list(s: Settings, name: str) fails { kafka.Error } 
 
 priv fn cannot(name: str, why: str) -> kafka.Error { failure("Configuration '$name' cannot be honoured: $why.") }
 
-priv fn Settings.check_security(mut s: Settings, engine: Option<str>) fails { kafka.Error } {
+/// The rest, such as the certificate of the client, is checked where it is read.
+priv fn Settings.check_security(s: Settings) fails { kafka.Error } {
     if s.uses_sasl() && s.text("sasl.mechanism") == "GSSAPI" { fail cannot("sasl.mechanism", "Blood has no Kerberos, so GSSAPI, which is the default, is not available") }
     if !s.uses_tls() { return }
-    if engine is .Some(name) { return s.check_engine(name)? }
-    for name in ["ssl.keystore.location", "ssl.keystore.key", "ssl.keystore.certificate.chain", "ssl.keystore.password", "ssl.key.password"] {
-        if s.given_more_than_blank(name) { fail cannot(name, "the TLS of Blood cannot present a client certificate") }
-    }
     let check = s.text("ssl.endpoint.identification.algorithm")
-    if check.is_empty() { fail cannot("ssl.endpoint.identification.algorithm", "the TLS of Blood always checks that the certificate names the host") }
-    if !std.text.eq_ignore_ascii_case(check, "https") { fail cannot("ssl.endpoint.identification.algorithm", "the TLS of Blood checks the name of the host only in the way of https") }
+    if !check.is_empty() && !std.text.eq_ignore_ascii_case(check, "https") { fail cannot("ssl.endpoint.identification.algorithm", "OpenSSL checks the name of the host only in the way of https") }
     let version = s.upper("ssl.protocol")
-    if version != "TLS" && version != "TLSV1.3" { fail cannot("ssl.protocol", "the TLS of Blood is only TLSv1.3") }
-    let versions = s.list("ssl.enabled.protocols")
-    if versions.len() > 0 && !versions.contains("TLSv1.3") { fail cannot("ssl.enabled.protocols", "the TLS of Blood is only TLSv1.3") }
-    let ciphers = s.list("ssl.cipher.suites")
-    for suite in ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"] {
-        if ciphers.len() > 0 && !ciphers.contains(suite) { fail cannot("ssl.cipher.suites", "the TLS of Blood always offers $suite") }
-    }
-    if s.upper("ssl.trustmanager.algorithm") != "PKIX" { fail cannot("ssl.trustmanager.algorithm", "the TLS of Blood checks certificates only in the way of PKIX") }
-}
-
-/// The rest, such as the certificate of the client, is checked where it is read.
-priv fn Settings.check_engine(mut s: Settings, engine: str) fails { kafka.Error } {
-    let check = s.text("ssl.endpoint.identification.algorithm")
-    if !check.is_empty() && !std.text.eq_ignore_ascii_case(check, "https") { fail cannot("ssl.endpoint.identification.algorithm", "$engine checks the name of the host only in the way of https") }
-    let version = s.upper("ssl.protocol")
-    if version != "TLS" && version != "TLSV1.2" && version != "TLSV1.3" { fail cannot("ssl.protocol", "$engine is only TLSv1.2 and TLSv1.3 here") }
+    if version != "TLS" && version != "TLSV1.2" && version != "TLSV1.3" { fail cannot("ssl.protocol", "OpenSSL is only TLSv1.2 and TLSv1.3 here") }
     for version in s.list("ssl.enabled.protocols") {
-        if version != "TLSv1.2" && version != "TLSv1.3" { fail cannot("ssl.enabled.protocols", "$engine is only TLSv1.2 and TLSv1.3 here") }
+        if version != "TLSv1.2" && version != "TLSv1.3" { fail cannot("ssl.enabled.protocols", "OpenSSL is only TLSv1.2 and TLSv1.3 here") }
     }
-    if s.upper("ssl.trustmanager.algorithm") != "PKIX" { fail cannot("ssl.trustmanager.algorithm", "$engine checks certificates only in the way of PKIX here") }
-    if s.uses_sasl() && std.text.ascii_lower_str(s.text("sasl.oauthbearer.token.endpoint.url")).starts_with("https:") {
-        s.warnings.push("sasl.oauthbearer.token.endpoint.url is reached with the TLS of Blood, not with $engine: it is only TLSv1.3 and shows no client certificate")
-    }
+    if s.upper("ssl.trustmanager.algorithm") != "PKIX" { fail cannot("ssl.trustmanager.algorithm", "OpenSSL checks certificates only in the way of PKIX here") }
 }
 
 priv fn Settings.note_without_effect(mut s: Settings) {
@@ -682,8 +657,8 @@ priv fn Settings.note_without_effect(mut s: Settings) {
 pub fn not_made(what: str, e: kafka.Error) -> kafka.Error { kafka.Error { kind: .Kafka, message: what.clone(), cause: "$e" } }
 
 /// The checked configs of a client. What is odd about them goes to the log.
-pub fn read(client: Client, given: [(str, str)], what: str) -> Settings needs { std.Log, kafka.security.Engine } fails { kafka.Error } {
-    let made = try { Settings.with_engine(client, given, 1, kafka.security.Engine.name())? } catch { e => fail if is_found_late(e) { not_made(what, e) } else { e } }
+pub fn read(client: Client, given: [(str, str)], what: str) -> Settings needs { std.Log } fails { kafka.Error } {
+    let made = try { Settings.of(client, given, 1)? } catch { e => fail if is_found_late(e) { not_made(what, e) } else { e } }
     made.report()
     made
 }

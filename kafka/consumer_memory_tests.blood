@@ -8,7 +8,7 @@ test "a consumer reads what a producer wrote, seeks and tells where it is" {
     broker.with_mutex({ mut b => b.create_topic("orders", 2) })
     let none: Vec<(str, str)> = []
     let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest")]
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         provide { kafka.Producer.Memory(broker, none), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
             for i in 0i32..5 { kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(i % 2), key: .Some(std.bytes.of_str("k$i")), value: .Some(std.bytes.of_str("v$i")) })?.get()? }
             kafka.Consumer.assign([tp(0), tp(1)])?
@@ -37,7 +37,7 @@ test "a refused consumer says why and tries again with pauses" {
     } })
     let started = std.sync.wait_clock_ns()
     let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest"), ("metadata.recovery.rebootstrap.trigger.ms", "100")]
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
             for _ in 0i32..3 {
                 let why = try { let _ = kafka.Consumer.end_offsets([tp(0)], .Some(1000))?; "" } catch { e => "$e" }
@@ -60,7 +60,7 @@ test "calls end in time when no broker can be reached, also while the client sta
     } })
     let settings: Vec<(str, str)> = [("metadata.recovery.rebootstrap.trigger.ms", "50"), ("default.api.timeout.ms", "500")]
     let started = std.sync.wait_clock_ns()
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
             let _ = try { let _ = kafka.Consumer.end_offsets([tp(0)], .None)? }
             let _ = try { let _ = kafka.Consumer.partitions_for("orders", .None)? }
@@ -92,7 +92,7 @@ test "a record that cannot be read stops the consumer there until it seeks past 
     broker.with_mutex({ mut b => b.create_topic("orders", 1) })
     let none: Vec<(str, str)> = []
     let settings: Vec<(str, str)> = [("auto.offset.reset", "earliest")]
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         provide { kafka.Producer.Memory(broker, none), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None } {
             say(0, [0, 0, 0, 7])?
             say(0, std.bytes.of_str("seven"))?

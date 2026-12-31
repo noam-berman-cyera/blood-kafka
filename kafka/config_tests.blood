@@ -152,13 +152,8 @@ priv fn why_not(given: str) -> str fails { std.Malformed } {
     match try { Settings.producer(all)? } { .Ok(_) => "", .Err(e) => "$e" }
 }
 
-test "what the TLS of Blood cannot do is refused, but only where TLS is used" {
-    let asked = [
-        "ssl.keystore.location=/k", "ssl.keystore.key=k", "ssl.keystore.certificate.chain=c", "ssl.keystore.password=p", "ssl.key.password=p",
-        "ssl.endpoint.identification.algorithm=", "ssl.endpoint.identification.algorithm=ldaps", "ssl.protocol=TLSv1.2", "ssl.enabled.protocols=TLSv1.2",
-        "ssl.cipher.suites=TLS_AES_256_GCM_SHA384", "ssl.trustmanager.algorithm=SunX509",
-    ]
-    for config in asked {
+test "what the TLS cannot do is refused, but only where TLS is used" {
+    for config in ["ssl.endpoint.identification.algorithm=ldaps", "ssl.protocol=TLSv1.1", "ssl.enabled.protocols=TLSv1.2,TLSv1.1", "ssl.trustmanager.algorithm=SunX509"] {
         let start = "ConfigException: Configuration '${config.split("=")[0]}' cannot be honoured: "
         assert why_not("security.protocol=SSL&$config")?.starts_with(start)
         assert why_not("security.protocol=sasl_ssl&sasl.mechanism=PLAIN&$config")?.starts_with(start)
@@ -166,35 +161,13 @@ test "what the TLS of Blood cannot do is refused, but only where TLS is used" {
         assert why_not(config)? == ""
     }
     let fine = [
-        "ssl.keystore.location= ", "ssl.endpoint.identification.algorithm=HTTPS", "ssl.protocol=TLS", "ssl.enabled.protocols=TLSv1.3", "ssl.enabled.protocols=",
-        "ssl.cipher.suites=TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256", "ssl.engine.factory.class=org.apache.kafka.common.security.ssl.DefaultSslEngineFactory",
+        "ssl.keystore.location= ", "ssl.keystore.location=/k", "ssl.keystore.key=k&ssl.keystore.certificate.chain=c", "ssl.key.password=p",
+        "ssl.endpoint.identification.algorithm=HTTPS", "ssl.endpoint.identification.algorithm=", "ssl.protocol=TLS", "ssl.protocol=TLSv1.2",
+        "ssl.enabled.protocols=", "ssl.enabled.protocols=TLSv1.3", "ssl.enabled.protocols=TLSv1.2", "ssl.enabled.protocols=TLSv1.3,TLSv1.2",
+        "ssl.cipher.suites=TLS_AES_256_GCM_SHA384", "ssl.engine.factory.class=org.apache.kafka.common.security.ssl.DefaultSslEngineFactory",
+        "sasl.oauthbearer.token.endpoint.url=https://login.test/token",
     ]
     for config in fine { assert "$config ${why_not("security.protocol=SSL&$config")?}" == "$config " }
-}
-
-/// What a producer whose program has chosen another TLS says of these configs: why it does not start, or its warnings.
-priv fn with_pretended(given: str) -> str fails { std.Malformed } {
-    let all = pairs("bootstrap.servers=broker:9092&$given")?
-    match try { Settings.with_engine(.Producer, all, 1, .Some("Pretend"))? } {
-        .Ok(s) => std.text.join(s.warnings, "; ")
-        .Err(e) => "$e"
-    }
-}
-
-test "another TLS than Blood's takes client certificates and TLS 1.2, and its limits are told" {
-    let fine = [
-        "ssl.keystore.location=/k", "ssl.keystore.key=k&ssl.keystore.certificate.chain=c", "ssl.key.password=p", "ssl.endpoint.identification.algorithm=", "ssl.protocol=TLSv1.2",
-        "ssl.enabled.protocols=TLSv1.2", "ssl.enabled.protocols=TLSv1.3,TLSv1.2", "ssl.cipher.suites=TLS_AES_256_GCM_SHA384", "sasl.oauthbearer.token.endpoint.url=https://login.test/token",
-    ]
-    for config in fine { assert "$config ${with_pretended("security.protocol=SSL&$config")?}" == "$config " }
-    for config in ["ssl.endpoint.identification.algorithm=ldaps", "ssl.protocol=TLSv1.1", "ssl.enabled.protocols=TLSv1.2,TLSv1.1", "ssl.trustmanager.algorithm=SunX509"] {
-        let said = with_pretended("security.protocol=SSL&$config")?
-        assert said.starts_with("ConfigException: Configuration '${config.split("=")[0]}' cannot be honoured: ")
-        assert said.contains("Pretend")
-    }
-    let bearer = "security.protocol=SASL_SSL&sasl.mechanism=OAUTHBEARER&sasl.oauthbearer.token.endpoint.url"
-    assert with_pretended("$bearer=https://login.test/token")?.contains("is reached with the TLS of Blood, not with Pretend")
-    assert with_pretended("$bearer=http://login.test/token")? == ""
 }
 
 test "a password is in no text that is made of the settings" {

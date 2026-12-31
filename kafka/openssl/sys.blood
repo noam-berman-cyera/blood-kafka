@@ -165,8 +165,8 @@ priv fn empty_open_out() -> RawOpenOut {
 
 /// Narrow `extern service` binding the exact 13 `kafka_tls_*` symbols exported by `tls_shim.c`.
 ///
-/// All operations are package-private; wire `provide { kafka.openssl.Sys, kafka.openssl.Live }` at an
-/// authorized root to expose `kafka.security.Engine`.
+/// All operations are package-private. `kafka.openssl.Live` makes `kafka.security.Engine` of it, and is the default of that service:
+/// a `main` that needs `kafka.security.Engine` has both. A program that provides `kafka.Host` itself also provides this.
 pub shareable extern service Sys {
     priv fn ctx() -> Option<CtxHandle> = "kafka_tls_ctx_shared"
 

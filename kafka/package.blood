@@ -1,3 +1,5 @@
+/// The TLS of the client is OpenSSL, through `openssl/tls_shim.c`: it runs as native code with all rights of the process.
+/// On macOS it is the OpenSSL of Homebrew, `brew install openssl`.
 Package {
     name: "kafka"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -9,4 +11,30 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
+    ffi: Ffi {
+        symbols: [
+            "kafka_tls_ctx_shared",
+            "kafka_tls_conn_new",
+            "kafka_tls_conn_add_anchor",
+            "kafka_tls_conn_add_own_cert",
+            "kafka_tls_conn_set_own_key",
+            "kafka_tls_conn_cert_use",
+            "kafka_tls_conn_step",
+            "kafka_tls_conn_chain_cert",
+            "kafka_tls_conn_open_record",
+            "kafka_tls_conn_seal_pair",
+            "kafka_tls_conn_take_tx",
+            "kafka_tls_conn_shutdown",
+            "kafka_tls_conn_free",
+        ]
+        common: Link {
+            c_sources: ["openssl/tls_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
 }

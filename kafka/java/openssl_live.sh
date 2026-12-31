@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compares how the Java client and this one with OpenSSL connect to a broker with TLS 1.2 and 1.3, with and without certificates of the client:
-# openssl_live.sh <folder of jars> <empty folder to work in> <program of kafka/openssl/compare>.
+# Compares how the Java client and this one connect to a broker with TLS 1.2 and 1.3, with and without certificates of the client:
+# openssl_live.sh <folder of jars> <empty folder to work in> <program of kafka/compare>.
 # At the same time a producer sends and a consumer reads for 14 and 18 seconds with a client certificate, over each version, and Java reads the records too.
 # A program for Linux runs in the image of Java, which has OpenSSL 3. Keys and passwords are made for the run. It starts one broker and removes it at the end.
 set -eu
@@ -34,6 +34,14 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out curve521.key
 signed broker ca "${leaf}subjectAltName=DNS:localhost\n" -days 30
 signed misnamed ca "${leaf}subjectAltName=DNS:other.test\n" -days 30
 signed client ca "$leaf" -days 30
+openssl req -x509 -newkey rsa:2048 -nodes -keyout authority.key -subj /CN=authority -days 30 -addext basicConstraints=critical,CA:TRUE -addext subjectAltName=DNS:localhost -out authority.crt 2>/dev/null
+cat authority.key authority.crt >authority.pem
+for bits in 1024 2048; do
+    n=short; [ $bits = 1024 ] || n=sha1
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:$bits -out $n.key 2>/dev/null
+done
+signed short ca "${leaf}subjectAltName=DNS:localhost\n" -days 30
+signed sha1 ca "${leaf}subjectAltName=DNS:localhost\n" -days 30 -sha1
 for n in curve curve521; do signed $n ca 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n' -days 30; done
 signed stranger unknown "$leaf" -days 30
 signed middle ca 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n' -days 30
@@ -93,23 +101,27 @@ echo "ssl.cipher.suites=TLS_NO_SUCH_SUITE" | run "unknown-suite" 29297
 echo "ssl.enabled.protocols=TLSv1.1" | run "only-1.1" 29297
 printf 'security.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="alice" password="%s";\n' "$secret" | run "1.2-sasl" 29298
 run "to-clear" 29299 </dev/null
+echo "ssl.truststore.location=/work/keys/authority.crt" | run "broker-certificate-is-of-an-authority" 29280
+run "broker-certificate-is-of-an-authority-untrusted" 29280 </dev/null
+run "broker-key-of-1024-bits" 29281 </dev/null
+run "broker-certificate-with-sha1" 29282 </dev/null
 
 docker network create --label blood-kafka=1 $name >/dev/null
-all="OLD NEW OLDMUTUAL NEWMUTUAL OLDNAME NEWNAME BOTH OLDSASL"
-listeners="OLD://:29290,NEW://:29291,OLDMUTUAL://:29293,NEWMUTUAL://:29294,OLDNAME://:29295,NEWNAME://:29296,BOTH://:29297,OLDSASL://:29298,CLEAR://:29299"
+all="OLD NEW OLDMUTUAL NEWMUTUAL OLDNAME NEWNAME BOTH OLDSASL AUTHORITY SHORT SHA1"
+listeners="OLD://:29290,NEW://:29291,OLDMUTUAL://:29293,NEWMUTUAL://:29294,OLDNAME://:29295,NEWNAME://:29296,BOTH://:29297,OLDSASL://:29298,CLEAR://:29299,AUTHORITY://:29280,SHORT://:29281,SHA1://:29282"
 set -- -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e CLUSTER_ID="$cluster" -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
     -e KAFKA_INTER_BROKER_LISTENER_NAME=CLEAR -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9095 -e KAFKA_LISTENERS="$listeners,CONTROLLER://:9095" \
     -e KAFKA_ADVERTISED_LISTENERS="$(echo "$listeners" | sed "s|://:|://localhost:|g")" \
-    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=OLD:SSL,NEW:SSL,OLDMUTUAL:SSL,NEWMUTUAL:SSL,OLDNAME:SSL,NEWNAME:SSL,BOTH:SSL,OLDSASL:SASL_SSL,CLEAR:PLAINTEXT,CONTROLLER:PLAINTEXT \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=OLD:SSL,NEW:SSL,OLDMUTUAL:SSL,NEWMUTUAL:SSL,OLDNAME:SSL,NEWNAME:SSL,BOTH:SSL,AUTHORITY:SSL,SHORT:SSL,SHA1:SSL,OLDSASL:SASL_SSL,CLEAR:PLAINTEXT,CONTROLLER:PLAINTEXT \
     -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_HEAP_OPTS="-Xms256m -Xmx512m" -e KAFKA_LISTENER_NAME_OLDSASL_SASL_ENABLED_MECHANISMS=PLAIN \
     -e KAFKA_LISTENER_NAME_OLDSASL_PLAIN_SASL_JAAS_CONFIG="org.apache.kafka.common.security.plain.PlainLoginModule required user_alice=\"$secret\";" \
     -e KAFKA_LISTENER_NAME_BOTH_SSL_CLIENT_AUTH=requested -e KAFKA_LISTENER_NAME_OLDMUTUAL_SSL_CLIENT_AUTH=required -e KAFKA_LISTENER_NAME_NEWMUTUAL_SSL_CLIENT_AUTH=required
 ports=
-for p in 0 1 3 4 5 6 7 8 9; do ports="$ports -p 127.0.0.1:2929$p:2929$p"; done
+for p in 80 81 82 90 91 93 94 95 96 97 98 99; do ports="$ports -p 127.0.0.1:292$p:292$p"; done
 for l in $all; do
     file=broker versions=TLSv1.2,TLSv1.3
     case $l in OLD*) versions=TLSv1.2 ;; NEW*) versions=TLSv1.3 ;; esac
-    case $l in *NAME) file=misnamed ;; esac
+    case $l in *NAME) file=misnamed ;; AUTHORITY) file=authority ;; SHORT) file=short ;; SHA1) file=sha1 ;; esac
     set -- "$@" -e KAFKA_LISTENER_NAME_${l}_SSL_KEYSTORE_TYPE=PEM -e KAFKA_LISTENER_NAME_${l}_SSL_KEYSTORE_LOCATION=/work/keys/$file.pem \
         -e KAFKA_LISTENER_NAME_${l}_SSL_TRUSTSTORE_TYPE=PEM -e KAFKA_LISTENER_NAME_${l}_SSL_TRUSTSTORE_LOCATION=/work/keys/ca.crt -e KAFKA_LISTENER_NAME_${l}_SSL_ENABLED_PROTOCOLS=$versions
 done

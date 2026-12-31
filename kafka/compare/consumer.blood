@@ -1,4 +1,4 @@
-namespace kafka_compare_steps.consumer
+namespace kafka_compare.consumer
 
 /// The same scripts as `../java/Consume.java`, with the consumer that is written in Blood.
 priv service Script { fn rule(what: str) -> Option<str>; fn set(what: str, todo: str); fn clear(); fn clear_one(what: str);

@@ -7,8 +7,8 @@ pub struct Login {
     module: LoginModule
     /// Of OAUTHBEARER only.
     source: Option<Source>
-    /// What an https token endpoint must be signed by. None: the system's certificates.
-    roots: Option<Vec<Vec<u8>>>
+    /// None: the token does not come over https.
+    endpoint_tls: Option<EndpointTls>
     window: RefreshWindow
     scope_claim: str
     sub_claim: str
@@ -39,12 +39,12 @@ pub fn Login.new(s: Settings) -> Login needs { std.sys.Fs } fails { kafka.Error 
     } else {
         source = .Some(.Unsecured)
     }
-    let roots: Option<Vec<Vec<u8>>> = if source is .Some(.Endpoint { endpoint }) && std.text.ascii_lower_str(endpoint.url).starts_with("https:") { endpoint_roots(module.options)? } else { .None }
+    let endpoint_tls: Option<EndpointTls> = if source is .Some(.Endpoint { endpoint }) && std.text.ascii_lower_str(endpoint.url).starts_with("https:") { .Some(EndpointTls.of(module.options)?) } else { .None }
     Login {
         mechanism
         module
         source
-        roots
+        endpoint_tls
         window: RefreshWindow {
             factor: s.fraction("sasl.login.refresh.window.factor")?
             jitter: s.fraction("sasl.login.refresh.window.jitter")?
@@ -88,14 +88,13 @@ priv fn check_validator(s: Settings) fails { kafka.Error } {
 /// The credentials to connect with. For OAUTHBEARER this gets a token, from its endpoint or a file,
 /// and sleeps between attempts: call it away from the threads that must not wait.
 pub fn Login.fetch(l: Login) -> Credentials
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { kafka.Error }
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, Engine } fails { kafka.Error }
 {
+    // It needs `Threads` only because Blood lets no other function make this HTTP client.
     // Java's client goes to any address, and over http when the url says so.
-    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    match l.roots {
-        .Some(certificates) => provide { GivenRoots(certificates.clone()), http.DnsLookup, http.ClientFetch(policy) } { l.fetch_with()? }
-        .None => provide { http.DnsLookup, http.ClientFetch(policy) } { l.fetch_with()? }
-    }
+    let policy = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    let terms: Option<Terms> = if l.endpoint_tls is .Some(e) { .Some(e.terms()?) } else { .None }
+    provide { std.tasks.Tasks.Deterministic, http.DnsLookup, EndpointConnections(terms), http.Client.ReactorWithTls(policy) } { l.fetch_with()? }
 }
 
 /// `fetch` over the `http.Client` of the caller.

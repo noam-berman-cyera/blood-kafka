@@ -8,7 +8,7 @@ The message definitions in kafka/definitions are copied from Apache Kafka withou
 kafka/messages is generated from them. Rules, error texts and tables elsewhere are derived from
 Kafka's source and rewritten in Blood. Kafka's own licence and notice are in kafka/definitions.
 
-The OpenSSL package in kafka/openssl is derived from pkg/tls/openssl of Blood (https://github.com/anomalyco/blood),
+The code in kafka/openssl, which connects the client to OpenSSL, is derived from pkg/tls/openssl of Blood (https://github.com/anomalyco/blood),
 Copyright (c) 2026 Anomaly, under the MIT License in kafka/openssl/LICENSE. Its README says what was changed.
 
 This project is not affiliated with or endorsed by the Apache Software Foundation.

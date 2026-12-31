@@ -6,7 +6,7 @@ layer Nowhere: std.sys.Dns {
 }
 
 test "a client whose addresses cannot be found is not made" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let why = try {
             provide { Nowhere, kafka.Producer.Live([("bootstrap.servers", "no.test:9092")]) } {}
             kafka.Error { kind: .Kafka, message: "made" }
@@ -17,7 +17,7 @@ test "a client whose addresses cannot be found is not made" {
 }
 
 test "with time to look for its addresses, every call of a client fails once that is over" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         provide { Nowhere, kafka.Producer.Live([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]) } {
             for _ in 0i32..3 {
                 let why = try { let _ = kafka.Producer.send(kafka.Record { topic: "a", value: .Some([1]) })?.get()?; "" } catch { e => "$e" }
@@ -28,7 +28,7 @@ test "with time to look for its addresses, every call of a client fails once tha
 }
 
 test "an admin client gives up on its addresses too" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         provide { Nowhere, kafka.admin.Admin.Live([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]) } {
             for _ in 0i32..2 {
                 let why = try { let _ = kafka.admin.list_topics()?; "" } catch { e => e.kind.name() }
@@ -39,7 +39,7 @@ test "an admin client gives up on its addresses too" {
 }
 
 test "a share consumer gives up on its addresses too" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         provide { Nowhere, kafka.ShareConsumer.Live([("bootstrap.servers", "no.test:9092"), ("group.id", "g"), ("bootstrap.resolve.timeout.ms", "250")]) } {
             kafka.ShareConsumer.subscribe(["a"])?
             for _ in 0i32..2 {
@@ -55,7 +55,7 @@ test "a share consumer gives up on its addresses too" {
 test "a consumer gives up on its addresses too, whatever is asked of it" {
     let settings: Vec<(str, str)> = [("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]
     let tp = kafka.cluster.TopicPartition { topic: "a", partition: 0 }
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         for protocol in ["classic", "consumer"] {
             let given = settings.clone()
             given.push(("group.protocol", protocol.clone()))

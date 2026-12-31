@@ -25,7 +25,7 @@ const INVALID_RECORD: i16 = 87
 test "a producer counts records, requests and connections" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("client.id", "p"), ("compression.type", "gzip")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("client.id", "p"), ("compression.type", "gzip")]) } {
         for i in 0i32..10 { kafka.Producer.send(text("a", "a value that repeats a value that repeats $i"))?.forget() }
         kafka.Producer.flush()
         for i in 0i32..4 { kafka.Producer.send(text("b", "$i"))?.forget() }
@@ -53,7 +53,7 @@ test "a producer counts records, requests and connections" {
 test "a producer counts what went wrong" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("retry.backoff.ms", "1"), ("max.request.size", "5000")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("retry.backoff.ms", "1"), ("max.request.size", "5000")]) } {
         fail_next(broker, INVALID_RECORD)
         for i in 0i32..3 { kafka.Producer.send(text("a", "$i"))?.forget() }
         kafka.Producer.flush()
@@ -74,7 +74,7 @@ test "a producer counts what went wrong" {
 test "a producer notes how long callers wait for memory" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("buffer.memory", "20000"), ("max.block.ms", "150"), ("linger.ms", "60000")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("buffer.memory", "20000"), ("max.block.ms", "150"), ("linger.ms", "60000")]) } {
         std.sync.Shared.with_mutex(broker, { mut b => b.fail_next(kafka.messages.ProduceRequest.API, .NoAnswer) })
         kafka.Producer.send(text("a", "x"))?.forget()
         kafka.Producer.send(kafka.Record { topic: "b", value: .Some([1]) })?.forget()
@@ -88,7 +88,7 @@ test "a producer notes how long callers wait for memory" {
 test "a producer adds up the time of transactions" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("transactional.id", "x")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("transactional.id", "x")]) } {
         kafka.Producer.init_transactions()?
         kafka.Producer.begin_transaction()?
         kafka.Producer.send(text("a", "kept"))?.forget()
@@ -130,7 +130,7 @@ fn wait_until(is_so: || -> bool) -> bool {
 test "a producer pushes the metrics that brokers want" {
     let broker = wanting(["org.apache.kafka.producer.record", "org.apache.kafka.my.app"], 40)
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "0"), ("client.rack", "r1"), ("transactional.id", "tx")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "0"), ("client.rack", "r1"), ("transactional.id", "tx")]) } {
         let own = kafka.metrics.Name { name: "seen", group: "my-app-metrics", tags: [("kind", "x")] }
         kafka.Producer.register_metric(own, .Total)
         kafka.Producer.record_metric(own, 3.0)
@@ -159,7 +159,7 @@ test "the last push of a producer that still has records to send" {
         b.create_topic("a", 20)
         for i in 0u64..20 { b.move_leader("a", i, 0) }
     } })
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "30000"), ("max.request.size", "300")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "30000"), ("max.request.size", "300")]) } {
         assert kafka.Producer.client_instance_id(5000)?.is_some()
         // At the end each goes in a request of its own, and there is time for the push between them, on the other broker.
         for i in 0i32..20 { kafka.Producer.send(kafka.Record { topic: "a", partition: .Some(i), value: .Some(std.bytes.of_str(std.text.repeat("x", 150))) })?.forget() }
@@ -173,13 +173,13 @@ test "a new subscription after an error, and none when brokers do not offer tele
     let broker = wanting(["*"], 30)
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.fail_next(kafka.messages.PushTelemetryRequest.API, .Code { code: 117 }) })
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
         assert wait_until({ => asked(broker, 71) >= 2 && asked(broker, 72) >= 2 })
         assert kafka.Producer.client_instance_id(0)? == .Some(kafka.wire.Uuid { hi: 0, lo: 1 })
     }
     let plain = memory()
     defer std.sync.Shared.release_mutex(move plain)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(plain, []) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(plain, []) } {
         kafka.Producer.send(text("a", "x"))?.get()?
         assert kafka.Producer.client_instance_id(50)?.is_none()
         assert asked(plain, 71) == 0
@@ -189,7 +189,7 @@ test "a new subscription after an error, and none when brokers do not offer tele
 test "a producer without telemetry says so" {
     let broker = wanting(["*"], 30)
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("enable.metrics.push", "false")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("enable.metrics.push", "false")]) } {
         kafka.Producer.send(text("a", "x"))?.get()?
         let id = try { kafka.Producer.client_instance_id(0)? }
         assert id is .Err(e) && e.kind == .IllegalState && e.message == "Telemetry is not enabled. Set config `enable.metrics.push` to `true`."

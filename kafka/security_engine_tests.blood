@@ -2,7 +2,6 @@ namespace kafka.security
 
 /// Refuses every connection with a text that says what it was asked, so that a test can see it.
 layer Pretended: Engine {
-    fn name() -> Option<str> { .Some("Pretend") }
     fn check(t: Terms) fails { kafka.Error } {
         let who = if t.identity is .Some(who) { "a key of ${who.key.len()} bytes and ${who.chain.len()} certificates" } else { "no key" }
         fail kafka.Error { kind: .Kafka, message: "${std.text.join(t.versions, "+")}, suites [${std.text.join(t.suites, " ")}], ${if t.checks_name { "name" } else { "any name" }}, ${t.anchors.len()} trusted, $who" }
@@ -26,7 +25,7 @@ priv fn asked(more: [(str, str)]) -> str needs { std.sys.Fs, std.sys.TlsRoots, E
     match try { Trust.new(s)? } { .Ok(_) => "a client", .Err(e) => e.message }
 }
 
-test "another TLS is asked for what the configs say" {
+test "the TLS is asked for what the configs say" {
     provide { std.sys.SystemFs, std.sys.TlsRoots.Empty, Pretended } {
         assert asked([])? == "TLSv1.2+TLSv1.3, suites [], name, 1 trusted, no key"
         assert asked([("ssl.endpoint.identification.algorithm", ""), ("ssl.enabled.protocols", "TLSv1.2")])? == "TLSv1.2, suites [], any name, 1 trusted, no key"
@@ -45,7 +44,7 @@ priv fn with(key: str, chain: str, password: str) -> Vec<(str, str)> {
     all
 }
 
-test "a client certificate from PEM reaches the other TLS, and no error shows the key" {
+test "a client certificate from PEM reaches the TLS, and no error shows the key" {
     provide { std.sys.SystemFs, std.sys.TlsRoots.Empty, Pretended } {
         let key = std.text.from_utf8(tls.p256_pkcs8_pem(LEAF_KEY)?)?
         let own = std.text.from_utf8(tls.cert_pem(tls.cert_leaf_p256("client.test", days(0, 9000), authority(CA_KEY)?, CA_KEY, LEAF_KEY, [2; 16])?))?

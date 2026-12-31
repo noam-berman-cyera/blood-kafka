@@ -1,5 +1,5 @@
 /// What a share consumer records about itself, after the same steps as `java/ShareMetrics.java`.
-namespace kafka_compare_steps
+namespace kafka_compare
 
 pub fn share_metrics(port: u16, prefix: str, more: Vec<(str, str)>) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error, std.sys.IoError } {
     let settings: Vec<(str, str)> = [("bootstrap.servers", "localhost:$port"), ("client.id", "${prefix}s"), ("client.rack", "r1"), ("group.id", "${prefix}g")]

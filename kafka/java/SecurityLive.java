@@ -1,6 +1,7 @@
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
 import java.io.FileInputStream;
 import java.net.InetSocketAddress;
@@ -21,6 +22,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManagerFactory;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.ScramCredentialInfo;
 import org.apache.kafka.clients.admin.ScramMechanism;
@@ -52,7 +55,7 @@ public class SecurityLive {
         Files.writeString(Path.of("/work/keys/token"), token());
         publishKey();
         while (!Files.exists(Path.of("/work/broker-runs"))) Thread.sleep(200);
-        System.setProperty("org.apache.kafka.sasl.oauthbearer.allowed.urls", "file:/keys/token,http://" + own + ":29297/token,https://" + own + ":29299/token,http://" + own + ":29297/refused");
+        System.setProperty("org.apache.kafka.sasl.oauthbearer.allowed.urls", "file:/keys/token,http://" + own + ":29297/token,https://" + own + ":29299/token,https://" + own + ":29291/token,http://" + own + ":29297/refused");
         System.setProperty("org.apache.kafka.sasl.oauthbearer.allowed.files", "/keys/token");
 
         DelegationToken delegated;
@@ -91,6 +94,9 @@ public class SecurityLive {
         signed("bearer-http", client + ";", source("http://" + own + ":29297/token"));
         signed("bearer-https", client + " ssl.truststore.type=\"PEM\" ssl.truststore.location=\"/keys/ca.pem\";", source("https://" + own + ":29299/token"));
         signed("bearer-https-not-trusted", client + " ssl.truststore.type=\"PEM\" ssl.truststore.location=\"/keys/other.pem\";", source("https://" + own + ":29299/token"));
+        String mutual = client + " ssl.truststore.type=\"PEM\" ssl.truststore.location=\"/keys/ca.pem\"";
+        signed("bearer-https-own-certificate", mutual + " ssl.keystore.type=\"PKCS12\" ssl.keystore.location=\"/keys/signed.p12\" ssl.keystore.password=\"" + secret + "\";", source("https://" + own + ":29291/token"));
+        signed("bearer-https-no-certificate", mutual + ";", source("https://" + own + ":29291/token"));
         signed("bearer-refused", client + ";", source("http://" + own + ":29297/refused"));
 
         for (String[] store : new String[][] {{"pem", pem}, {"p12", p12}, {"jks", jks}}) {
@@ -215,5 +221,23 @@ public class SecurityLive {
         safe.setHttpsConfigurator(new HttpsConfigurator(context));
         safe.createContext("/token", good);
         safe.start();
+        KeyStore trusted = KeyStore.getInstance("PKCS12");
+        trusted.load(new FileInputStream("/keys/trust.p12"), secret.toCharArray());
+        TrustManagerFactory t = TrustManagerFactory.getInstance("PKIX");
+        t.init(trusted);
+        SSLContext both = SSLContext.getInstance("TLS");
+        both.init(k.getKeyManagers(), t.getTrustManagers(), null);
+        HttpsServer mutual = HttpsServer.create(new InetSocketAddress(29291), 0);
+        mutual.setHttpsConfigurator(new HttpsConfigurator(both) {
+            @Override
+            public void configure(HttpsParameters p) {
+                SSLParameters s = both.getDefaultSSLParameters();
+                s.setProtocols(new String[] {"TLSv1.2"});
+                s.setNeedClientAuth(true);
+                p.setSSLParameters(s);
+            }
+        });
+        mutual.createContext("/token", good);
+        mutual.start();
     }
 }

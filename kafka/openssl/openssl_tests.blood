@@ -1,5 +1,5 @@
 /// OpenSSL against the server of Blood's TLS, in memory. That server speaks only TLS 1.3 and never asks for a certificate:
-/// `../java/openssl_live.sh` has the cases with TLS 1.2 and with certificates of the client. macOS has no link for OpenSSL here.
+/// `../java/openssl_live.sh` has the cases with TLS 1.2 and with certificates of the client.
 namespace kafka.openssl
 
 const CA_KEY: [u8; 32] = [7; 32]
@@ -91,7 +91,6 @@ priv fn exchange(id: u64, move session: tls.Session, mut received: Vec<u8>) -> s
 
 const ALL_SAID: str = "TLSv1.3 TLS_AES_128_GCM_SHA256, ping0 ping1 ping2 ping3 ping4 pong0 pong1 pong2 pong3 pong4 , said goodbye"
 
-@target(os: "linux")
 test "OpenSSL talks to Blood's TLS, also when it changes its key all the time" {
     provide { Sys } {
         assert meeting(terms()?, "broker.test", ROTATE_AFTER)? == ALL_SAID
@@ -99,7 +98,6 @@ test "OpenSSL talks to Blood's TLS, also when it changes its key all the time" {
     }
 }
 
-@target(os: "linux")
 test "a broker is known by its certificate" {
     provide { Sys } {
         assert meeting(terms()?, "other.test", ROTATE_AFTER)?.contains("NameMismatch")
@@ -121,7 +119,6 @@ priv fn why_not(t: kafka.security.Terms) -> str needs { Sys } {
     "fine"
 }
 
-@target(os: "linux")
 test "terms that cannot work are refused at the start, without the key in the text" {
     provide { Sys } {
         let key = key_der(LEAF_KEY)?
@@ -153,7 +150,6 @@ test "terms that cannot work are refused at the start, without the key in the te
     }
 }
 
-@target(os: "linux")
 test "a connection that has ended is not used again" {
     provide { Sys } {
         let t = terms()?

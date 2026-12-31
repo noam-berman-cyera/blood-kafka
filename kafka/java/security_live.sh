@@ -67,7 +67,7 @@ for pair in SAFE:signed OWN:own OLD:signed MUTUAL:signed OTHER:other SELF:self; 
 done
 ports=
 for p in 29290 29292 29293 29294 29295 29296 29298; do ports="$ports -p 127.0.0.1:$p:$p"; done
-docker run -d --name $name-java --label blood-kafka=1 --network $name -p 127.0.0.1:29297:29297 -p 127.0.0.1:29299:29299 -e WRONG="$wrong" \
+docker run -d --name $name-java --label blood-kafka=1 --network $name -p 127.0.0.1:29291:29291 -p 127.0.0.1:29297:29297 -p 127.0.0.1:29299:29299 -e WRONG="$wrong" \
     -v "$jars:/jars:ro" -v "$java:/java:ro" -v "$work:/work" -v "$work/keys:/keys:ro" $image \
     java -cp '/jars/*' -Dorg.slf4j.simpleLogger.defaultLogLevel=off /java/SecurityLive.java $name $name-java >/dev/null
 until [ -e "$work/keys/jwks.json" ]; do

@@ -1,4 +1,4 @@
-namespace kafka_compare_steps
+namespace kafka_compare
 
 /// The same steps as `java/Traffic.java`, to compare what both clients send.
 pub fn traffic(port: u16, prefix: str) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error } {

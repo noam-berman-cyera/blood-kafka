@@ -41,7 +41,7 @@ fn failure_of_id(wait_ms: i64) -> str needs { kafka.Consumer } {
 }
 
 test "a consumer counts records, bytes and how far behind it is" {
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -83,7 +83,7 @@ fn text(push: kafka.messages.PushTelemetryRequest) -> str fails { kafka.records.
 }
 
 test "brokers that want to know get a consumer's metrics, the last ones at the end" {
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         let broker = memory(["org.apache.kafka.consumer", "org.apache.kafka.my.app"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -116,7 +116,7 @@ test "brokers that want to know get a consumer's metrics, the last ones at the e
 }
 
 test "a consumer without telemetry has no id" {
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         let broker = memory(["*"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
@@ -133,7 +133,7 @@ test "a consumer without telemetry has no id" {
 }
 
 test "the new protocol goes on looking for its coordinator when no broker lets it in" {
-    provide { kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })

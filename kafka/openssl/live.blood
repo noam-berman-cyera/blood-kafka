@@ -1,5 +1,5 @@
 // Derived from pkg/tls/openssl/live.blood of Blood (MIT License, Copyright (c) 2026 Anomaly, see LICENSE). README.md lists the changes.
-/// Linux OpenSSL 3.0+ provider (`Live`) of `kafka.security.Engine`, for TLS 1.2 and 1.3.
+/// The OpenSSL layer (`Live`, from version 3.0) of `kafka.security.Engine`, for TLS 1.2 and 1.3.
 /// Tests: openssl_tests.blood, and `../java/openssl_live.sh` against a broker.
 namespace kafka.openssl
 
@@ -485,12 +485,8 @@ priv fn store_client(handle: ConnHandle, terms: kafka.security.Terms) -> kafka.s
     }
 }
 
-/// OpenSSL as the TLS of the Kafka clients inside, by `provide { kafka.openssl.Sys, kafka.openssl.Live }`.
-///
-/// It has no state, so that the threads of a client reach it. A failure never leads to another TLS or to none.
+/// OpenSSL as the TLS of the clients. It has no state, so that the threads of a client reach it.
 pub layer Live: kafka.security.Engine needs { Sys, std.sys.Clock } {
-    fn name() -> Option<str> { .Some("OpenSSL") }
-
     fn check(t: kafka.security.Terms) fails { kafka.Error } {
         Sys.conn_free(start_client(t, .Dns { name: "localhost" }, std.sys.Clock.wall(), ROTATE_AFTER)?)
     }

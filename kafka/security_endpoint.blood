@@ -1,0 +1,107 @@
+/// The TLS of the token endpoint: `Engine` as `http.ClientTls`, so that the client of the package `http` does not use Blood's own TLS.
+namespace kafka.security
+
+/// None: this client has no url with https, and refuses one.
+layer EndpointConnections(terms: Option<Terms>): http.ClientTls needs { Engine } {
+    let issuer: http.ClientTls.Issuer = http.ClientTls.Issuer.next()
+
+    fn uses_platform_roots() -> bool { true }
+
+    fn open(host: http.ClientTlsHost, _port: u16, _alpn: [str], _roots: http.ClientTlsRoots, _seed: [u8; 32], _now: std.time.Timestamp) -> http.ClientTls.Conn fails { http.ClientTlsError } {
+        let .Some(t) = terms else { fail http.ClientTlsError.of(.Disabled) }
+        let name: tls.ServerName = match host {
+            .Dns { name } => .Dns { name: name.clone() }
+            .Ip4 { addr } => .Ip4 { addr }
+            .Ip6 { hi, lo } => .Ip6 { hi, lo }
+        }
+        let conn = Engine.open(t, name) catch { _ => fail http.ClientTlsError.of(.BadCert) }
+        let id = EngineConn.end(move conn)
+        http.ClientTls.Conn.mint(issuer, (id >> 32).to_u32(), (id & 0xffff_ffff).to_u32())
+    }
+
+    fn step(handle: http.ClientTls.Conn, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> http.ClientTlsStep fails { http.ClientTlsError } {
+        let conn = engine_conn(issuer, handle)?
+        let (received, outgoing): (Vec<u8>, Vec<u8>) = (taken(mut rx), [])
+        let result = try { Engine.step(conn, mut received, mut outgoing)? }
+        let _ = EngineConn.end(move conn)
+        rx = std.bytes.Bytes.from_vec(received)
+        tx.push_bytes(outgoing)
+        match result {
+            .Ok(.Some(_)) => .Established { alpn: .None }
+            .Ok(.None) => .NeedMore
+            .Err(e) => fail http.ClientTlsError.of(kind_of(e))
+        }
+    }
+
+    fn open_record(handle: http.ClientTls.Conn, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> http.ClientTlsOpen fails { http.ClientTlsError } {
+        let conn = engine_conn(issuer, handle)?
+        let (received, text, outgoing): (Vec<u8>, Vec<u8>, Vec<u8>) = (taken(mut rx), [], [])
+        let result = try { Engine.receive(conn, mut received, mut text, mut outgoing)? }
+        let _ = EngineConn.end(move conn)
+        rx = std.bytes.Bytes.from_vec(received)
+        plain.push_bytes(text)
+        tx.push_bytes(outgoing)
+        match result {
+            .Ok(.Data) => .Data
+            .Ok(.Handled) => .Handled
+            .Ok(.NeedMore) => .NeedMore
+            .Ok(.PeerClosed) => .PeerClosed
+            .Err(e) => fail http.ClientTlsError.of(kind_of(e))
+        }
+    }
+
+    fn seal_pair(handle: http.ClientTls.Conn, head: [u8], body: [u8], mut tx: std.bytes.Bytes) fails { http.ClientTlsError } {
+        let conn = engine_conn(issuer, handle)?
+        let outgoing: Vec<u8> = []
+        let result = try {
+            Engine.send(conn, head, mut outgoing)?
+            Engine.send(conn, body, mut outgoing)?
+        }
+        let _ = EngineConn.end(move conn)
+        tx.push_bytes(outgoing)
+        if result is .Err(e) { fail http.ClientTlsError.of(kind_of(e)) }
+    }
+
+    fn close_notify(move handle: http.ClientTls.Conn, mut tx: std.bytes.Bytes) -> bool {
+        match http.ClientTls.Conn.into_parts(move handle, issuer) {
+            .Ok((high, low)) => {
+                let last: Vec<u8> = []
+                Engine.close_notify(EngineConn.of(joined(high, low)), mut last)
+                tx.push_bytes(last)
+                !last.is_empty()
+            }
+            .Err(other) => {
+                http.ClientTls.Conn.abandon(move other)
+                false
+            }
+        }
+    }
+
+    fn close(move handle: http.ClientTls.Conn) {
+        match http.ClientTls.Conn.into_parts(move handle, issuer) {
+            .Ok((high, low)) => Engine.close(EngineConn.of(joined(high, low)))
+            .Err(other) => http.ClientTls.Conn.abandon(move other)
+        }
+    }
+}
+
+priv fn joined(high: u32, low: u32) -> u64 { (high.to_u64() << 32) | low.to_u64() }
+
+priv fn engine_conn(issuer: http.ClientTls.Issuer, handle: http.ClientTls.Conn) -> EngineConn fails { http.ClientTlsError } {
+    let .Some((high, low)) = http.ClientTls.Conn.parts(handle, issuer) else { fail http.ClientTlsError.of(.Closed) }
+    EngineConn.of(joined(high, low))
+}
+
+priv fn taken(mut bytes: std.bytes.Bytes) -> Vec<u8> { std.mem.replace<std.bytes.Bytes>(mut bytes, std.bytes.Bytes.new()).into_vec() }
+
+priv fn kind_of(e: tls.Error) -> http.TlsErrorKind {
+    match e {
+        .Cert { fault: .Expired | .NotYetValid, .. } => .Expired
+        .Cert { fault: .UnknownIssuer, .. } => .UnknownCa
+        .Cert { fault: .NameMismatch, .. } => .HostnameMismatch
+        .Cert { .. } => .BadCert
+        .Alert { code: 0, .. } | .Truncated { .. } | .Io { .. } => .Closed
+        .Alert { .. } => .Handshake
+        .Protocol { .. } => .Protocol
+    }
+}

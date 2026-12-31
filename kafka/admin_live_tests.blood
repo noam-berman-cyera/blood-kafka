@@ -5,7 +5,7 @@ test "a program manages topics, and a producer beside it uses them" {
     let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(3))
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
-    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []), kafka.Producer.Memory(broker, [("max.block.ms", "300")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []), kafka.Producer.Memory(broker, [("max.block.ms", "300")]) } {
         let made = kafka.admin.create_topics([kafka.admin.NewTopic { name: "orders", partitions: .Some(2) }])
         assert made.get_cloned("orders") is .Some(.Ok(.Ok(topic))) && topic.partitions == 2
         let again = kafka.admin.create_topics([kafka.admin.NewTopic { name: "orders" }])
@@ -28,7 +28,7 @@ test "an admin client counts its requests by node, and pushes what it has counte
     let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.telemetry = .Some(kafka.messages.GetTelemetrySubscriptionsResponse { subscription_id: 5, push_interval_ms: 20, telemetry_max_bytes: 1_000_000, requested_metrics: [""], accepted_compression_types: [0i8] }) })
-    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, [("enable.metrics.push", "true")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, [("enable.metrics.push", "true")]) } {
         assert kafka.admin.client_instance_id(5000)? == .Some(kafka.wire.Uuid { hi: 0, lo: 1 })
         let _ = kafka.admin.list_topics()?
         for _ in 0i32..500 {
@@ -47,7 +47,7 @@ test "an admin client counts its requests by node, and pushes what it has counte
         assert sent >= 5.0
         assert slowest.len() == 2 && slowest.all({ ms => ms >= 0.0 && ms < 60000.0 })
     }
-    provide { kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []) } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.admin.Admin.Memory(broker, []) } {
         assert (try kafka.admin.client_instance_id(0)) is .Err(off) && off.kind == .IllegalState
         assert (try kafka.admin.client_instance_id(-1)) is .Err(wrong) && wrong.kind == .IllegalArgument
     }

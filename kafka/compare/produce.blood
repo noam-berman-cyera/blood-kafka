@@ -1,4 +1,4 @@
-namespace kafka_compare_steps
+namespace kafka_compare
 
 /// Sends records of every sort and prints where each one is, as `partition offset key value`. The
 /// records of the aborted transaction are not printed: a reader must not see them.

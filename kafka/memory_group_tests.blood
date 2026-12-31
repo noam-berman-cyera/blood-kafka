@@ -94,15 +94,15 @@ fn two_members(protocol: str) needs { kafka.Host, std.sys.Threads, std.test.Asse
 }
 
 test "two members of the classic protocol share a topic" {
-    provide { kafka.Host, std.sys.Threads.Live } { two_members("classic")? }
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } { two_members("classic")? }
 }
 
 test "two members of the new protocol share a topic" {
-    provide { kafka.Host, std.sys.Threads.Live } { two_members("consumer")? }
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } { two_members("consumer")? }
 }
 
 test "a transaction commits what the consumer read, but not for a member that is no longer in the group" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
         defer std.sync.Shared.release_mutex(move broker)
         fill(broker)?
@@ -132,7 +132,7 @@ test "a transaction commits what the consumer read, but not for a member that is
 }
 
 test "a read waits for records as long as the consumer says" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
         defer std.sync.Shared.release_mutex(move broker)
         broker.with_mutex({ mut b => b.create_topic("orders", 1) })
@@ -147,7 +147,7 @@ test "a read waits for records as long as the consumer says" {
 }
 
 test "the brokers look for the topics of a pattern, also for those that come later" {
-    provide { kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
         defer std.sync.Shared.release_mutex(move broker)
         broker.with_mutex({ mut b => {

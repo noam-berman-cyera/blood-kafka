@@ -1,5 +1,5 @@
 /// Prints what `../java/AdminCases.java` prints, with the admin client of this package.
-namespace kafka_compare_steps
+namespace kafka_compare
 
 priv const SIDE: str = "blood"
 

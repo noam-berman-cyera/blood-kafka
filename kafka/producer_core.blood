@@ -108,7 +108,7 @@ linear struct Work { core: std.sync.Shared<std.sync.Mutex<Core>>, net: kafka.net
 const NOT_MADE: str = "Failed to construct kafka producer"
 
 /// The checked configs.
-pub fn settings(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log, kafka.security.Engine } fails { kafka.Error } {
+pub fn settings(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
     kafka.config.read(.Producer, given, NOT_MADE)?
 }
 

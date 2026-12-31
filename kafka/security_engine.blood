@@ -1,4 +1,4 @@
-/// Another TLS than Blood's own, for a program that chooses one.
+/// What a client asks of its TLS, which is OpenSSL.
 namespace kafka.security
 
 /// What is the same for all connections of a client.
@@ -54,13 +54,10 @@ pub fn EngineConn.end(move c: EngineConn) -> u64 {
     id
 }
 
-/// A program chooses the TLS of its clients by providing a layer of this service around them. Without one it is
-/// Blood's own. A client asks once, when it is made, and never goes to another TLS when one fails.
+/// The TLS of the clients: `kafka.openssl.Live`, or in a test a layer that pretends. A failure never leads to another TLS or to none.
 ///
 /// Works on bytes and touches no socket. A layer must have no state, or the threads of a client cannot reach it. An `EngineConn` ends with `close_notify` or `close`, also after a failure.
-pub shareable service Engine default BloodTls {
-    /// None: the client uses Blood's own TLS, and nothing else here is called.
-    fn name() -> Option<str>
+pub shareable service Engine default kafka.openssl.Live {
     /// Fails for terms with which no connection could begin.
     fn check(t: Terms) fails { kafka.Error }
     fn open(t: Terms, host: tls.ServerName) -> EngineConn fails { kafka.Error }
@@ -73,19 +70,4 @@ pub shareable service Engine default BloodTls {
     fn certificate_use(c: EngineConn) -> CertificateUse
     fn close_notify(move c: EngineConn, mut outgoing: Vec<u8>)
     fn close(move c: EngineConn)
-}
-
-const UNUSED: tls.Error = tls.Error.Protocol { rule: .InternalError, at: .ClientHello }
-
-/// Blood's own TLS: 1.3 only, and without a certificate of the client.
-pub layer BloodTls: Engine {
-    fn name() -> Option<str> { .None }
-    fn check(_t: Terms) fails { kafka.Error } { fail kafka.Error { kind: .IllegalState, message: "No other TLS was provided" } }
-    fn open(_t: Terms, _host: tls.ServerName) -> EngineConn fails { kafka.Error } { fail kafka.Error { kind: .IllegalState, message: "No other TLS was provided" } }
-    fn step(_c: EngineConn, mut _received: Vec<u8>, mut _outgoing: Vec<u8>) -> Option<Agreed> fails { tls.Error } { fail UNUSED }
-    fn receive(_c: EngineConn, mut _received: Vec<u8>, mut _plain: Vec<u8>, mut _outgoing: Vec<u8>) -> tls.Opened fails { tls.Error } { fail UNUSED }
-    fn send(_c: EngineConn, _plain: [u8], mut _outgoing: Vec<u8>) fails { tls.Error } { fail UNUSED }
-    fn certificate_use(_c: EngineConn) -> CertificateUse { .NotAsked }
-    fn close_notify(move c: EngineConn, mut _outgoing: Vec<u8>) { let _ = EngineConn.end(move c) }
-    fn close(move c: EngineConn) { let _ = EngineConn.end(move c) }
 }

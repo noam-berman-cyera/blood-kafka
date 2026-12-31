@@ -101,7 +101,7 @@ priv fn end(move w: Renewal) {
     std.sync.Shared.release_mutex(move credentials)
 }
 
-priv fn renew(move w: Renewal) needs { kafka.Host } {
+priv fn renew(move w: Renewal) needs { kafka.Host, std.sys.Threads } {
     let due: Option<i64> = .Some(w.due)
     while due is .Some(at) {
         let wait = std.num.max<i64>(at - wall_ms(), 0)

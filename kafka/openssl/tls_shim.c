@@ -751,6 +751,8 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
             return RULE_RECORD_OVERFLOW;
         case SSL_R_BAD_RECORD_TYPE:
         case SSL_R_RECORD_LENGTH_MISMATCH:
+        /* Of the header of a record: what a broker without TLS answers ends here. */
+        case SSL_R_WRONG_VERSION_NUMBER:
         case SSL_R_UNEXPECTED_RECORD:
             return RULE_BAD_RECORD;
         case SSL_R_BAD_CHANGE_CIPHER_SPEC:
@@ -770,7 +772,6 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
         case SSL_R_UNSUPPORTED_PROTOCOL:
         case SSL_R_VERSION_TOO_LOW:
         case SSL_R_VERSION_TOO_HIGH:
-        case SSL_R_WRONG_VERSION_NUMBER:
         case SSL_R_NO_PROTOCOLS_AVAILABLE:
         case SSL_R_INAPPROPRIATE_FALLBACK:
             return RULE_VERSION_DOWNGRADE;
@@ -891,17 +892,9 @@ static int extract_peer_info(kafka_tls_conn *c, uint8_t *cipher_out, size_t ciph
         set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
         return 0;
     }
-    /* Match pkg/tls: reject any CA certificate as the leaf, including a pinned anchor.
-     * X509_check_ca returns 0 for CA:TRUE when keyUsage omits keyCertSign, so also check
-     * EXFLAG_CA (and EXFLAG_INVALID) via X509_get_extension_flags. */
-    int is_ca = X509_check_ca(leaf);
-    uint32_t ex_flags = X509_get_extension_flags(leaf);
-    if ((ex_flags & EXFLAG_INVALID) != 0u) {
+    /* Java accepts a CA certificate as that of the server, so this does too. */
+    if ((X509_get_extension_flags(leaf) & EXFLAG_INVALID) != 0u) {
         set_cert_err(err, CERT_BAD_ENCODING, 0u);
-        return 0;
-    }
-    if (is_ca != 0 || (ex_flags & EXFLAG_CA) != 0u) {
-        set_cert_err(err, CERT_CA_AS_LEAF, 0u);
         return 0;
     }
     const SSL_CIPHER *cipher = SSL_get_current_cipher(c->ssl);
@@ -1135,9 +1128,8 @@ kafka_tls_conn *kafka_tls_conn_new(kafka_tls_ctx *ctx,
 
     c->ssl_ctx = SSL_CTX_new_ex(libctx, NULL, TLS_client_method());
     if (c->ssl_ctx == NULL) goto fail;
-    if (SSL_CTX_get_security_level(c->ssl_ctx) < 2) {
-        SSL_CTX_set_security_level(c->ssl_ctx, 2);
-    }
+    /* Java refuses RSA and DH keys below 1024 bits, which is level 1. */
+    SSL_CTX_set_security_level(c->ssl_ctx, 1);
     if (!configure_versions(c->ssl_ctx, speaks, ciphers, ciphers_len, err) ||
         SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1 ||
         SSL_CTX_set1_sigalgs_list(c->ssl_ctx, SIGALGS) != 1) {

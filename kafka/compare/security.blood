@@ -1,4 +1,4 @@
-namespace kafka_compare_steps
+namespace kafka_compare
 
 /// One connection that waits, with or without TLS.
 linear struct Wire {
@@ -65,7 +65,7 @@ priv fn settings_in(path: str) -> kafka.security.Settings needs { std.sys.Fs } f
 /// Connects as the configs in the file say and prints how it ended. With `again` it also authenticates
 /// a second time, while the answer to another request is still on its way.
 pub fn secure(host: str, port: u16, path: str, again: bool)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, kafka.security.Engine } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, kafka.security.Engine } fails { std.sys.IoError, std.Malformed }
 {
     let s = settings_in(path)?
     let end = match try { meet(host, port, s, again)? } { .Ok(text) => text, .Err(e) => "$e" }
@@ -73,7 +73,7 @@ pub fn secure(host: str, port: u16, path: str, again: bool)
 }
 
 priv fn meet(host: str, port: u16, s: kafka.security.Settings, again: bool) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, kafka.security.Engine } fails { kafka.Error }
+    needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, kafka.security.Engine } fails { kafka.Error }
 {
     let protocol = s.get("security.protocol") ?? ""
     let login: Option<kafka.security.Login> = if protocol.starts_with("SASL") { .Some(kafka.security.Login.new(s)?) } else { .None }
