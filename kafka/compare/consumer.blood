@@ -1,4 +1,4 @@
-namespace kafka_compare.consumer
+namespace kafka_compare_steps.consumer
 
 /// The same scripts as `../java/Consume.java`, with the consumer that is written in Blood.
 priv service Script { fn rule(what: str) -> Option<str>; fn set(what: str, todo: str); fn clear(); fn clear_one(what: str);
@@ -276,7 +276,7 @@ priv fn ring(move x: Alarm) -> bool needs { std.sys.Clock } {
 }
 
 /// `consume <broker> <name> [k=v ..]` with the script on standard input.
-pub fn run(args: [str]) -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } {
     let name = args[1].clone()
     let settings: Vec<(str, str)> = [("bootstrap.servers", args[0].clone())]
     for given in args[2..args.len()] {

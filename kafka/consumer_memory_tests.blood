@@ -117,3 +117,10 @@ test "a record that cannot be read stops the consumer there until it seeks past 
         }
     }
 }
+
+priv fn at(partition: i32) -> kafka.consumer.OffsetAndTimestamp { kafka.consumer.OffsetAndTimestamp { offset: partition.to_i64(), timestamp: -1, epoch: .None } }
+
+test "offsets come in the order in which they were asked for, whichever broker is first" {
+    let got = kafka.consumer.as_asked([(tp(0), 1), (tp(1), 1), (tp(2), 1)], [(tp(2), at(2)), (tp(0), at(0))])
+    assert got.map({ f => f.1.offset }) == [0, 2]
+}

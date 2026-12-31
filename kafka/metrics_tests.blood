@@ -187,3 +187,17 @@ test "the connections with each cipher are counted, and a cipher that none has a
     }
     std.test.assert_eq_str("counts", std.text.join(seen, "; "), "A TLSv1.3 1; A TLSv1.3 2; A TLSv1.3 2,B TLSv1.3 1; A TLSv1.3 2,B TLSv1.3 0; A TLSv1.3 1,B TLSv1.3 0")
 }
+
+test "a cipher is counted for each version of TLS on its own" {
+    let m = kafka.metrics.Metrics.new("c", kafka.metrics.Windows {}, 0, 0)
+    let links = kafka.metrics.Links.open(mut m, "producer", 0)
+    for version in ["TLSv1.2", "TLSv1.3", "TLSv1.2"] {
+        links.record(mut m, kafka.cluster.Readings { ciphers: [kafka.cluster.Secured { cipher: "A", version: version.clone(), has_begun: true, at: 1 }] })
+    }
+    let texts: Vec<str> = []
+    for (name, value) in m.snapshot(1) {
+        if name.name == "connections" { texts.push("${std.text.join([tag.1.clone() for tag in name.tags if tag.0 != "client-id"], " ")} $value") }
+    }
+    texts.sort()
+    assert texts == ["A TLSv1.2 2", "A TLSv1.3 1"]
+}

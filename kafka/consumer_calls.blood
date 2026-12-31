@@ -80,8 +80,15 @@ pub fn wait_of(wait_ms: Option<i64>) -> i64 needs { kafka.Consumer } fails { kaf
     ms
 }
 
+/// The brokers answer in any order.
+fn as_asked(wanted: [(kafka.cluster.TopicPartition, i64)], found: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)>) -> Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> {
+    let out: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> = []
+    for (tp, _) in wanted { if found.find_index({ f => f.0 == tp }) is .Some(i) { out.push(found[i].clone()) } }
+    out
+}
+
 pub fn search(wanted: [(kafka.cluster.TopicPartition, i64)], wait_ms: Option<i64>) -> Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> needs { kafka.Consumer } fails { kafka.Error } {
-    match move kafka.Consumer.ask(.Search { wanted: wanted.to_vec(), wait_ms: wait_of(wait_ms)? })? { .Found { offsets } => offsets, _ => [] }
+    match move kafka.Consumer.ask(.Search { wanted: wanted.to_vec(), wait_ms: wait_of(wait_ms)? })? { .Found { offsets } => as_asked(wanted, offsets), _ => [] }
 }
 
 /// Reads keys and values. When a record cannot be read, it and what comes after it go back, and only

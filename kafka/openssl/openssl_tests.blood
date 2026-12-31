@@ -1,0 +1,170 @@
+/// OpenSSL against the server of Blood's TLS, in memory. That server speaks only TLS 1.3 and never asks for a certificate:
+/// `../java/openssl_live.sh` has the cases with TLS 1.2 and with certificates of the client. macOS has no link for OpenSSL here.
+namespace kafka.openssl
+
+const CA_KEY: [u8; 32] = [7; 32]
+const LEAF_KEY: [u8; 32] = [9; 32]
+const OTHER_KEY: [u8; 32] = [11; 32]
+const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn valid() -> tls.CertValidity { tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 9000 * DAY_NS } } }
+
+priv fn authority() -> Vec<u8> fails { tls.CertWriteError } { tls.cert_ca_p256(tls.CertAuthority { common_name: "test", key: CA_KEY, serial: [1; 16], validity: valid() })? }
+
+priv fn leaf(host: str) -> Vec<u8> fails { tls.CertWriteError } { tls.cert_leaf_p256(host, valid(), authority()?, CA_KEY, LEAF_KEY, [2; 16])? }
+
+priv fn key_der(key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError, std.Malformed } {
+    let text = std.text.from_utf8(tls.p256_pkcs8_pem(key)?)?
+    std.enc.base64_decode_vec_with(std.bytes.of_str(std.text.join([line.clone() for line in text.lines() if !line.starts_with("-----")], "")), .Standard, .Lenient)?
+}
+
+priv fn terms() -> kafka.security.Terms fails { tls.CertWriteError } {
+    kafka.security.Terms { anchors: [authority()?], denied: tls.TrustStore.new(), versions: ["TLSv1.2", "TLSv1.3"], suites: [], checks_name: true, identity: .None }
+}
+
+priv fn broker() -> tls.ServerHandshake fails { tls.CertWriteError, tls.ServerConfigError } {
+    let id = tls.ServerIdentity.from_pem(tls.cert_pem(leaf("broker.test")?), tls.p256_pkcs8_pem(LEAF_KEY)?, ["broker.test"])?
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], fallback: .Some(0) })?
+    let hs = server.handshake([5; 32])
+    server.close()
+    hs
+}
+
+/// Connects to `broker.test`, sends 5 texts each way and says how it went.
+priv fn meeting(t: kafka.security.Terms, name: str, rotate_after: u64) -> str needs { Sys } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError } {
+    let conn = store_client(start_client(t, .Dns { name: name.clone() }, std.time.Timestamp { ns: DAY_NS }, rotate_after)?, t)?
+    let id = conn.end()
+    let said = talk(id, broker()?)
+    let bye: Vec<u8> = []
+    close_slot(id, true, mut bye)
+    "$said${if bye.is_empty() { "" } else { ", said goodbye" }}"
+}
+
+priv fn talk(id: u64, move hs: tls.ServerHandshake) -> str needs { Sys } {
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let received: Vec<u8> = []
+    let waiting = move hs
+    loop {
+        let up: Vec<u8> = []
+        let agreed = step_handshake(id, mut received, mut up) catch { e => {
+            let _ = waiting.abort()
+            return "$e, ${if failed_use(id) == .NotAsked { "not asked" } else { "asked" }}"
+        } }
+        to_server.push_bytes(up)
+        match try { waiting.step(mut to_server, mut to_client)? } {
+            .Err(e) => return "server: $e"
+            .Ok(.NeedMore { hs: next }) => waiting = move next
+            .Ok(.Established { session, peer: _ }) => {
+                let how = if agreed is .Some(a) { "${a.version} ${a.suite}" } else { "early" }
+                return "$how, ${exchange(id, move session, mut received)}"
+            }
+        }
+        for b in std.mem.replace<std.bytes.Bytes>(mut to_client, std.bytes.Bytes.new()).into_vec() { received.push(b) }
+    }
+}
+
+priv fn exchange(id: u64, move session: tls.Session, mut received: Vec<u8>) -> str needs { Sys } {
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let heard = std.bytes.Bytes.new()
+    let plain: Vec<u8> = []
+    let outcome = try {
+        for i in 0u64..5 {
+            let up: Vec<u8> = []
+            seal(id, std.bytes.of_str("ping$i "), mut up)?
+            to_server.push_bytes(up)
+            while session.open(mut to_server, mut heard, mut to_client)? != tls.Opened.NeedMore {}
+            to_client.reserve(tls.sealed_len(6))
+            let _ = session.seal(std.bytes.of_str("pong$i "), mut to_client)
+            for b in std.mem.replace<std.bytes.Bytes>(mut to_client, std.bytes.Bytes.new()).into_vec() { received.push(b) }
+            let back: Vec<u8> = []
+            while open_one_record(id, mut received, mut plain, mut back)? != tls.Opened.NeedMore {}
+        }
+    }
+    session.abort()
+    match outcome {
+        .Ok(_) => "${std.text.from_utf8(heard.into_vec()) ?? "?"}${std.text.from_utf8(plain) ?? "?"}"
+        .Err(e) => "$e"
+    }
+}
+
+const ALL_SAID: str = "TLSv1.3 TLS_AES_128_GCM_SHA256, ping0 ping1 ping2 ping3 ping4 pong0 pong1 pong2 pong3 pong4 , said goodbye"
+
+@target(os: "linux")
+test "OpenSSL talks to Blood's TLS, also when it changes its key all the time" {
+    provide { Sys } {
+        assert meeting(terms()?, "broker.test", ROTATE_AFTER)? == ALL_SAID
+        assert meeting(terms()?, "broker.test", 1)? == ALL_SAID
+    }
+}
+
+@target(os: "linux")
+test "a broker is known by its certificate" {
+    provide { Sys } {
+        assert meeting(terms()?, "other.test", ROTATE_AFTER)?.contains("NameMismatch")
+        let unchecked = terms()?
+        unchecked.checks_name = false
+        assert meeting(unchecked, "other.test", ROTATE_AFTER)? == ALL_SAID
+        let stranger = terms()?
+        stranger.anchors = [tls.cert_ca_p256(tls.CertAuthority { common_name: "stranger", key: OTHER_KEY, serial: [3; 16], validity: valid() })?]
+        assert meeting(stranger, "broker.test", ROTATE_AFTER)?.contains("UnknownIssuer")
+        let denied = terms()?
+        denied.denied.insert_denied_der(authority()?)
+        assert meeting(denied, "broker.test", ROTATE_AFTER)?.contains("UnknownIssuer")
+    }
+}
+
+priv fn why_not(t: kafka.security.Terms) -> str needs { Sys } {
+    let handle = start_client(t, .Dns { name: "broker.test" }, std.time.Timestamp { ns: DAY_NS }, ROTATE_AFTER) catch { e => return "$e" }
+    Sys.conn_free(handle)
+    "fine"
+}
+
+@target(os: "linux")
+test "terms that cannot work are refused at the start, without the key in the text" {
+    provide { Sys } {
+        let key = key_der(LEAF_KEY)?
+        let broken = key.clone()
+        broken.truncate(broken.len() / 2)
+        let own = leaf("client.test")?
+        let cases: Vec<(Vec<Vec<u8>>, Vec<u8>, str)> = [
+            ([own.clone(), authority()?], key.clone(), "fine"),
+            ([own.clone()], key_der(OTHER_KEY)?, "InvalidConfigurationException: The private key of the client does not belong to its certificate"),
+            ([own.clone()], broken, "InvalidConfigurationException: OpenSSL cannot read the private key of the client"),
+            ([key.clone()], key.clone(), "InvalidConfigurationException: OpenSSL cannot read the certificate of the client (number 1 of its chain)"),
+        ]
+        for (chain, own, expected) in cases {
+            let t = terms()?
+            t.identity = .Some(kafka.security.Identity { chain: chain.clone(), key: own.clone() })
+            assert why_not(t) == expected
+        }
+        for (suites, versions, expected) in [
+            ("TLS_AES_256_GCM_SHA384", "TLSv1.2 TLSv1.3", "fine"), ("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLSv1.2", "fine"),
+            ("TLS_AES_256_GCM_SHA384 TLS_NO_SUCH", "TLSv1.3", "ConfigException: Invalid value TLS_NO_SUCH for configuration ssl.cipher.suites: OpenSSL does not have it or refuses it as too weak"),
+            ("TLS_RSA_WITH_NULL_SHA", "TLSv1.2", "ConfigException: Invalid value TLS_RSA_WITH_NULL_SHA for configuration ssl.cipher.suites: OpenSSL does not have it or refuses it as too weak"),
+            ("TLS_AES_256_GCM_SHA384", "TLSv1.2", "ConfigException: ssl.cipher.suites has no suite for TLSv1.2"),
+        ] {
+            let t = terms()?
+            t.suites = [s.clone() for s in suites.split(" ")]
+            t.versions = [v.clone() for v in versions.split(" ")]
+            assert why_not(t) == expected
+        }
+    }
+}
+
+@target(os: "linux")
+test "a connection that has ended is not used again" {
+    provide { Sys } {
+        let t = terms()?
+        let conn = store_client(start_client(t, .Dns { name: "broker.test" }, std.time.Timestamp { ns: DAY_NS }, ROTATE_AFTER)?, t)?
+        let id = conn.end()
+        let out: Vec<u8> = []
+        assert try { seal(id, [1], mut out)? } is .Err(_)
+        close_slot(id, true, mut out)
+        close_slot(id, true, mut out)
+        assert out.is_empty()
+        let got = try { step_handshake(id, mut [], mut out)? }
+        assert got is .Err(_)
+    }
+}

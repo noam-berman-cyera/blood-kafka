@@ -1,7 +1,7 @@
-namespace kafka_compare
+namespace kafka_compare_steps
 
 /// The same steps as `java/Traffic.java`, to compare what both clients send.
-pub fn traffic(port: u16, prefix: str) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error } {
+pub fn traffic(port: u16, prefix: str) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error } {
     let common = [("bootstrap.servers", "localhost:$port"), ("linger.ms", "50")].to_vec()
     provide { kafka.Producer.Live(with(common, [("client.id", "plain")])) } { five("${prefix}a")? }
     provide { kafka.Producer.Live(with(common, [("client.id", "one"), ("acks", "1"), ("enable.idempotence", "false"), ("compression.type", "gzip")])) } { five("${prefix}a")? }

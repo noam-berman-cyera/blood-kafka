@@ -1,4 +1,4 @@
-namespace kafka_compare
+namespace kafka_compare_steps
 
 /// The same steps as `java/LiveMetrics.java`, to compare what both clients say about themselves.
 pub fn metrics(what: str, port: u16, prefix: str, more: Vec<(str, str)>) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error, std.sys.IoError } {

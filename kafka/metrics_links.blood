@@ -6,6 +6,7 @@ pub struct Links {
     priv all: Set<Network>
     priv nodes: std.Map<i32, Set<Node>>
     /// How many connections have each cipher. One that no connection has any more stays, with 0.
+    /// By cipher and version.
     priv ciphers: std.Map<str, (Set<Cipher>, u64)>
 }
 
@@ -29,7 +30,7 @@ priv fn name_of(conn: i32) -> str { if conn > i32.MAX / 2 { "node-+${i32.MAX - c
 
 /// Records what a `Cluster` has noted. A node gets metrics of its own with its first connection.
 pub fn Links.record(mut l: Links, mut m: Metrics, readings: kafka.cluster.Readings) {
-    for c in readings.ciphers { l.record_cipher(mut m, c.cipher, c.has_begun, c.at) }
+    for c in readings.ciphers { l.record_cipher(mut m, c.cipher, c.version, c.has_begun, c.at) }
     for r in readings.all {
         m.record(l.all, r.what, r.value, r.at)
         match r.what {
@@ -43,12 +44,12 @@ pub fn Links.record(mut l: Links, mut m: Metrics, readings: kafka.cluster.Readin
     }
 }
 
-priv fn Links.record_cipher(mut l: Links, mut m: Metrics, cipher: str, has_begun: bool, now: i64) {
-    // TLS 1.3 is the only version that this client speaks.
-    let (set, count) = match move l.ciphers.remove(cipher) { .Some(known) => known, .None => (m.open<Cipher>(l.prefix, [("cipher", cipher.clone()), ("protocol", "TLSv1.3")], now), 0u64) }
+priv fn Links.record_cipher(mut l: Links, mut m: Metrics, cipher: str, version: str, has_begun: bool, now: i64) {
+    let key = "$cipher $version"
+    let (set, count) = match move l.ciphers.remove(key) { .Some(known) => known, .None => (m.open<Cipher>(l.prefix, [("cipher", cipher.clone()), ("protocol", version.clone())], now), 0u64) }
     let count = if has_begun { count + 1 } else { std.u64.saturating_sub(count, 1) }
     m.record(set, .Connections, count.to_f64(), now)
-    let _ = l.ciphers.insert(cipher.clone(), (set, count))
+    let _ = l.ciphers.insert(key, (set, count))
 }
 
 priv fn Links.record_node(l: Links, mut m: Metrics, conn: i32, sensor: Node, value: f64, now: i64) {

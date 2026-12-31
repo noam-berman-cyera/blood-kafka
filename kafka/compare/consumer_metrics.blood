@@ -1,5 +1,5 @@
 /// What a consumer records about itself, after the same steps as `java/ConsumerMetrics.java`.
-namespace kafka_compare
+namespace kafka_compare_steps
 
 priv const STEP_MS: i64 = 5000
 priv const DOTTED: str = "a.b"

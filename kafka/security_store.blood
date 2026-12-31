@@ -34,22 +34,28 @@ priv fn not_loaded(path: str, kind: str, why: str) -> kafka.Error {
 
 /// The certificates in a PEM text. Its line ends may have become spaces.
 priv fn pem_certificates(text: str) -> Vec<Vec<u8>> fails { kafka.Error } {
+    let out = pem_entries(text, "CERTIFICATE") catch { _ => fail wrong_store("Invalid PEM truststore configs") }
+    if out.is_empty() { fail wrong_store("No matching CERTIFICATE entries in PEM file") }
+    out
+}
+
+/// The DER of each entry whose marks have `name`.
+priv fn pem_entries(text: str, name: str) -> Vec<Vec<u8>> fails { Unreadable } {
     let out: Vec<Vec<u8>> = []
     let parts: Vec<str> = []
     for part in text.split("-") { if !part.is_empty() { parts.push(part.clone()) } }
     let i: u64 = 0
     while i + 2 < parts.len() {
-        if parts[i].starts_with("BEGIN") && parts[i].contains("CERTIFICATE") && parts[i + 2].starts_with("END") && parts[i + 2].contains("CERTIFICATE") {
+        if parts[i].starts_with("BEGIN") && parts[i].contains(name) && parts[i + 2].starts_with("END") && parts[i + 2].contains(name) {
             if pem_body(parts[i + 1]) is .Some(body) {
-                let certificate = std.enc.base64_decode_vec_with(body, .Standard, .Lenient) catch { _ => fail wrong_store("Invalid PEM truststore configs") }
-                let _ = der_sequence(certificate) catch { _ => fail wrong_store("Invalid PEM truststore configs") }
-                out.push(certificate)
+                let der = std.enc.base64_decode_vec_with(body, .Standard, .Lenient) catch { _ => fail Unreadable { why: "it is not base64" } }
+                let _ = der_sequence(der)?
+                out.push(der)
             }
             i += 2
         }
         i += 1
     }
-    if out.is_empty() { fail wrong_store("No matching CERTIFICATE entries in PEM file") }
     out
 }
 
@@ -112,7 +118,15 @@ fn Fields.certificate(mut f: Fields, version: u64) -> Vec<u8> fails { Unreadable
     f.take(size)?
 }
 
-priv fn jks_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } {
+struct JksEntries {
+    trusted: Vec<Vec<u8>> = []
+    /// Each key as it is stored, with its certificate and those above it.
+    locked: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+}
+
+priv fn jks_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } { jks_entries(bytes, password)?.trusted }
+
+priv fn jks_entries(bytes: Vec<u8>, password: Option<str>) -> JksEntries fails { Unreadable } {
     if bytes.len() < 32 { fail Unreadable { why: "it ends too early" } }
     let end = bytes.len() - 20
     if password is .Some(text) {
@@ -125,21 +139,21 @@ priv fn jks_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> 
     let f = Fields { bytes: bytes[..end].to_vec(), at: 4 }
     let version = f.number(4)?
     if version != 1 && version != 2 { fail Unreadable { why: "it has a version that this client does not know" } }
-    let out: Vec<Vec<u8>> = []
+    let out = JksEntries {}
     for _ in 0..f.number(4)? {
         let kind = f.number(4)?
         f.skip_text()?
         let _ = f.number(8)?
         if kind == 2 {
-            out.push(f.certificate(version)?)
+            out.trusted.push(f.certificate(version)?)
         } else if kind == 1 {
             // Java trusts the certificate of a key, but not those above it.
             let size = f.number(4)?
-            let _ = f.take(size)?
-            for i in 0..f.number(4)? {
-                let certificate = f.certificate(version)?
-                if i == 0 { out.push(certificate) }
-            }
+            let key = f.take(size)?
+            let chain: Vec<Vec<u8>> = []
+            for _ in 0..f.number(4)? { chain.push(f.certificate(version)?) }
+            if chain.len() > 0 { out.trusted.push(chain[0].clone()) }
+            out.locked.push((key, chain))
         } else { fail Unreadable { why: "it holds something that is neither a key nor a certificate" } }
     }
     out
@@ -157,12 +171,25 @@ const IN_CONTEXT_0: u8 = 0xa0
 
 struct Bag {
     kind: str
+    /// A certificate, or a key as it is stored.
     value: Vec<u8>
     is_trusted: bool = false
     key_id: str = ""
 }
 
 priv fn pkcs12_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8>> fails { Unreadable } {
+    let bags = pkcs12_bags(bytes, password)?
+    let out: Vec<Vec<u8>> = []
+    for bag in bags {
+        if bag.kind != CERTIFICATE_BAG { continue }
+        let of_key = false
+        for key in bags { of_key = of_key || key.kind != CERTIFICATE_BAG && key.key_id == bag.key_id && !bag.key_id.is_empty() }
+        if bag.is_trusted || of_key { out.push(bag.value.clone()) }
+    }
+    out
+}
+
+priv fn pkcs12_bags(bytes: Vec<u8>, password: Option<str>) -> Vec<Bag> fails { Unreadable } {
     let store = der_sequence(bytes)?
     let content = der_items(der_at(store, 1, DER_SEQUENCE)?)?
     if der_oid_at(content, 0)? != PKCS7_DATA { fail Unreadable { why: "it is signed in a way that this client does not know" } }
@@ -182,14 +209,7 @@ priv fn pkcs12_certificates(bytes: Vec<u8>, password: Option<str>) -> Vec<Vec<u8
             for bag in bags_in(open_with_password(algorithm, text, der_at(sealed, 2, 0x80)?)?)? { bags.push(bag.clone()) }
         } else { fail Unreadable { why: "it is encrypted for a public key" } }
     }
-    let out: Vec<Vec<u8>> = []
-    for bag in bags {
-        if bag.kind != CERTIFICATE_BAG { continue }
-        let of_key = false
-        for key in bags { of_key = of_key || key.kind != CERTIFICATE_BAG && key.key_id == bag.key_id && !bag.key_id.is_empty() }
-        if bag.is_trusted || of_key { out.push(bag.value.clone()) }
-    }
-    out
+    bags
 }
 
 priv fn bags_in(contents: Vec<u8>) -> Vec<Bag> fails { Unreadable } {
@@ -200,7 +220,9 @@ priv fn bags_in(contents: Vec<u8>) -> Vec<Bag> fails { Unreadable } {
         if bag.kind == CERTIFICATE_BAG {
             let certificate = der_sequence(der_at(parts, 1, IN_CONTEXT_0)?)?
             bag.value = der_at(der_items(der_at(certificate, 1, IN_CONTEXT_0)?)?, 0, DER_OCTETS)?
-        } else if bag.kind != KEY_BAG && bag.kind != LOCKED_KEY_BAG { continue }
+        } else if bag.kind == KEY_BAG || bag.kind == LOCKED_KEY_BAG {
+            bag.value = der_at(parts, 1, IN_CONTEXT_0)?
+        } else { continue }
         if parts.len() > 2 {
             for attribute in der_items(der_at(parts, 2, DER_SET)?)? {
                 let pair = der_items(attribute.body)?

@@ -215,7 +215,7 @@ pub layer Admin.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broke
 
 priv const NOT_MADE: str = "Failed to create new KafkaAdminClient"
 
-priv fn checked(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
+priv fn checked(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log, kafka.security.Engine } fails { kafka.Error } {
     kafka.config.read(.Admin, given, NOT_MADE)?
 }
 

@@ -1,0 +1,8 @@
+Package {
+    name: "kafka_compare"
+    entry: "kafka_compare.main"
+    deps: [
+        Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "kafka_compare_steps", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

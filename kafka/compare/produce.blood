@@ -1,8 +1,8 @@
-namespace kafka_compare
+namespace kafka_compare_steps
 
 /// Sends records of every sort and prints where each one is, as `partition offset key value`. The
 /// records of the aborted transaction are not printed: a reader must not see them.
-pub fn produce(port: u16, topic: str) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
+pub fn produce(port: u16, topic: str) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
     create(port, topic, 3)?
     for codec in ["none", "gzip", "snappy", "lz4", "zstd"].to_vec() {
         provide { kafka.Producer.Live([("bootstrap.servers", "localhost:$port"), ("compression.type", codec.clone()), ("batch.size", "2000")]) } {
@@ -47,7 +47,7 @@ fn create(port: u16, name: str, partitions: i32) needs { std.sys.Net, std.sys.Dn
 }
 
 /// Sends numbered records for some seconds, whatever happens to the broker meanwhile, and prints those that were written.
-pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
+pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
     // With configs from a file the topic is there already, because `create` connects without any.
     if more.len() == 0 { create(port, topic, 1)? }
     let settings = more.clone()
@@ -74,7 +74,7 @@ pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs 
 }
 
 /// Reads a topic as the only member of a group for some seconds, and prints its records like `../java/ReadAll.java`.
-pub fn follow(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads } fails { kafka.Error, std.sys.IoError } {
+pub fn follow(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error, std.sys.IoError } {
     let settings = more.clone()
     for one in [("bootstrap.servers", "localhost:$port"), ("group.id", "$topic-group"), ("auto.offset.reset", "earliest")] { settings.push((one.0.clone(), one.1.clone())) }
     provide { Printed, kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?) } { provide { kafka.Consumer.Live(settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {

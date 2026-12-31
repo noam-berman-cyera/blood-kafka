@@ -1,0 +1,520 @@
+// Derived from pkg/tls/openssl/live.blood of Blood (MIT License, Copyright (c) 2026 Anomaly, see LICENSE). README.md lists the changes.
+/// Linux OpenSSL 3.0+ provider (`Live`) of `kafka.security.Engine`, for TLS 1.2 and 1.3.
+/// Tests: openssl_tests.blood, and `../java/openssl_live.sh` against a broker.
+namespace kafka.openssl
+
+priv const MAX_PLAIN_RECORD: u64 = 16384
+priv const MAX_CIPHER_NAME: u64 = 64
+/// After so many records the write key of TLS 1.3 is changed, as `tls.Unaudited` does.
+priv const ROTATE_AFTER: u64 = 8_388_608
+priv const INITIAL_CERT_BUF: u64 = 2048
+priv const NANOS_PER_SEC: i64 = 1_000_000_000
+
+/// What a `kafka.security.EngineConn` stands for. It lies in a box of `std.hot`, whose handle is checked at every use: a
+/// client works on threads of its own, which cannot reach the state of a layer.
+priv enum Slot {
+    Live {
+        handle: ConnHandle,
+        /// Certificates that must not be in the chain of the broker, if there are any.
+        denied: Option<tls.TrustStore>,
+        is_open: bool,
+        peer_closed: bool,
+        has_pending: bool,
+    },
+    Failed { used: u32 },
+}
+
+priv fn internal_error(at: tls.Phase) -> tls.Error {
+    tls.Error.Protocol { rule: .InternalError, at }
+}
+
+priv fn decode_phase(tag: u32, fallback: tls.Phase) -> tls.Phase {
+    if tag == PHASE_CLIENT_HELLO { return .ClientHello }
+    if tag == PHASE_SERVER_HELLO { return .ServerHello }
+    if tag == PHASE_ENCRYPTED_EXTENSIONS { return .EncryptedExtensions }
+    if tag == PHASE_CERTIFICATE { return .Certificate }
+    if tag == PHASE_CERTIFICATE_VERIFY { return .CertificateVerify }
+    if tag == PHASE_FINISHED { return .Finished }
+    if tag == PHASE_CONNECTED { return .Connected }
+    fallback
+}
+
+priv fn decode_cert_error(tag: u32) -> tls.CertError {
+    if tag == CERT_BAD_ENCODING { return .BadEncoding }
+    if tag == CERT_NOT_VERSION3 { return .NotVersion3 }
+    if tag == CERT_UNSUPPORTED_KEY { return .UnsupportedKey }
+    if tag == CERT_UNSUPPORTED_SIGNATURE { return .UnsupportedSignature }
+    if tag == CERT_BAD_SIGNATURE { return .BadSignature }
+    if tag == CERT_NOT_YET_VALID { return .NotYetValid }
+    if tag == CERT_EXPIRED { return .Expired }
+    if tag == CERT_UNKNOWN_ISSUER { return .UnknownIssuer }
+    if tag == CERT_NOT_CA { return .NotCa }
+    if tag == CERT_CA_AS_LEAF { return .CaAsLeaf }
+    if tag == CERT_PATH_LEN_EXCEEDED { return .PathLenExceeded }
+    if tag == CERT_CHAIN_TOO_DEEP { return .ChainTooDeep }
+    if tag == CERT_KEY_USAGE { return .KeyUsage }
+    if tag == CERT_EXTENDED_KEY_USAGE { return .ExtendedKeyUsage }
+    if tag == CERT_UNKNOWN_CRITICAL_EXT { return .UnknownCriticalExtension }
+    if tag == CERT_NAME_MISMATCH { return .NameMismatch }
+    if tag == CERT_NAME_CONSTRAINTS { return .NameConstraints }
+    .BadEncoding
+}
+
+priv fn decode_rule(tag: u32) -> tls.Rule {
+    if tag == RULE_BAD_RECORD { return .BadRecord }
+    if tag == RULE_RECORD_OVERFLOW { return .RecordOverflow }
+    if tag == RULE_BAD_RECORD_MAC { return .BadRecordMac }
+    if tag == RULE_SEQ_OVERFLOW { return .SeqOverflow }
+    if tag == RULE_UNEXPECTED_MESSAGE { return .UnexpectedMessage }
+    if tag == RULE_DECODE { return .Decode }
+    if tag == RULE_ILLEGAL_PARAMETER { return .IllegalParameter }
+    if tag == RULE_VERSION_DOWNGRADE { return .VersionDowngrade }
+    if tag == RULE_UNSUPPORTED_EXTENSION { return .UnsupportedExtension }
+    if tag == RULE_MISSING_EXTENSION { return .MissingExtension }
+    if tag == RULE_NO_APPLICATION_PROTOCOL { return .NoApplicationProtocol }
+    if tag == RULE_NO_COMMON_SUITE { return .NoCommonSuite }
+    if tag == RULE_NO_COMMON_SIGNATURE { return .NoCommonSignature }
+    if tag == RULE_NO_COMMON_GROUP { return .NoCommonGroup }
+    if tag == RULE_BAD_KEY_SHARE { return .BadKeyShare }
+    if tag == RULE_BAD_SIGNATURE_SCHEME { return .BadSignatureScheme }
+    if tag == RULE_BAD_CERTIFICATE_VERIFY { return .BadCertificateVerify }
+    if tag == RULE_BAD_FINISHED { return .BadFinished }
+    if tag == RULE_CHAIN_TOO_LARGE { return .ChainTooLarge }
+    if tag == RULE_RENEGOTIATION { return .Renegotiation }
+    if tag == RULE_BAD_CHANGE_CIPHER_SPEC { return .BadChangeCipherSpec }
+    if tag == RULE_INTERNAL_ERROR { return .InternalError }
+    .InternalError
+}
+
+priv fn decode_error(raw: RawError, fallback: tls.Phase) -> tls.Error {
+    let at = decode_phase(raw.phase, fallback)
+    if raw.kind == ERR_KIND_CERT {
+        let depth: u8 = if raw.depth > 255 { 255 } else { raw.depth.to_u8() }
+        return .Cert { fault: decode_cert_error(raw.code), depth }
+    }
+    if raw.kind == ERR_KIND_ALERT && raw.code <= 255 {
+        return .Alert { code: raw.code.to_u8(), at }
+    }
+    if raw.kind == ERR_KIND_PROTOCOL {
+        return .Protocol { rule: decode_rule(raw.code), at }
+    }
+    if raw.kind == ERR_KIND_TRUNCATED {
+        return .Truncated { at }
+    }
+    internal_error(at)
+}
+
+priv fn floor_unix_seconds(now: std.time.Timestamp) -> i64 {
+    let whole = now.ns / NANOS_PER_SEC
+    if now.ns % NANOS_PER_SEC < 0 { whole - 1 } else { whole }
+}
+
+priv fn encode_server_name(server_name: tls.ServerName) -> (u32, Vec<u8>) {
+    match server_name {
+        .Dns { name } => (NAME_KIND_DNS, std.bytes.of_str(name))
+        .Ip4 { addr } => {
+            let bytes: Vec<u8> = Vec.filled(4, 0)
+            std.bytes.store_u32_be_slice(mut bytes.slice_mut(0, 4), 0, addr)
+            (NAME_KIND_IP4, bytes)
+        }
+        .Ip6 { hi, lo } => {
+            let bytes: Vec<u8> = Vec.filled(16, 0)
+            std.bytes.store_u64_be_slice(mut bytes.slice_mut(0, 16), 0, hi)
+            std.bytes.store_u64_be_slice(mut bytes.slice_mut(0, 16), 8, lo)
+            (NAME_KIND_IP6, bytes)
+        }
+    }
+}
+
+/// Drains all buffered outbound ciphertext from the C memory BIO into `tx`.
+priv fn drain_tx(handle: ConnHandle, initial_pending: u64, mut tx: Vec<u8>) -> bool needs { Sys } {
+    let pending = initial_pending
+    while pending > 0 {
+        if pending > std.u64.MAX - tx.len() { return false }
+        let start = tx.len()
+        tx.resize_u8(start + pending, 0)
+        let got: u64 = 0
+        let rem: u64 = 0
+        let end = start + pending
+        let rc = Sys.conn_take_tx(handle, mut tx.slice_mut(start, end), mut got, mut rem)
+        if rc != STATUS_OK || got > pending || (got == 0 && rem > 0) {
+            tx.truncate(start)
+            return false
+        }
+        tx.truncate(start + got)
+        pending = rem
+    }
+    true
+}
+
+/// Checks every certificate in OpenSSL's verified chain (leaf 0 through anchor) against the deny set
+/// of `store`.
+priv fn check_denied_chain(
+    handle: ConnHandle,
+    store: tls.TrustStore,
+    verified_count: u32,
+) needs { Sys } fails { tls.Error } {
+    if verified_count == 0 { fail .Cert { fault: .UnknownIssuer, depth: 0 } }
+    let buf: Vec<u8> = Vec.filled(INITIAL_CERT_BUF, 0)
+    for idx in 0..verified_count {
+        if idx > 255 { fail .Cert { fault: .ChainTooDeep, depth: 255 } }
+        let need: u64 = 0
+        let cap = buf.len()
+        let rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, cap), mut need)
+        if rc == STATUS_ERR_BUF_TOO_SMALL {
+            if need == 0 { fail internal_error(.Certificate) }
+            let new_cap = need
+            buf.resize_u8(new_cap, 0)
+            rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, new_cap), mut need)
+        }
+        if rc != STATUS_OK || need == 0 || need > buf.len() {
+            fail internal_error(.Certificate)
+        }
+        let cert_der = buf.view_range(0, need)
+        if store.is_denied(cert_der) { fail .Cert { fault: .UnknownIssuer, depth: idx.to_u8() } }
+    }
+}
+
+priv fn agreed_in(out: RawStepOut, cipher_buf: [u8]) -> kafka.security.Agreed fails { tls.Error } {
+    let size = out.cipher_len.to_u64()
+    if out.verified_count == 0 || size == 0 || size > cipher_buf.len() { fail internal_error(.Certificate) }
+    let suite = std.text.from_utf8_slice(cipher_buf[0..size]) catch { _ => fail internal_error(.ServerHello) }
+    let version = if out.version == VERSION_TLS13 { "TLSv1.3" } else if out.version == VERSION_TLS12 { "TLSv1.2" } else {
+        fail .Protocol { rule: .VersionDowngrade, at: .ServerHello }
+    }
+    kafka.security.Agreed { suite, version }
+}
+
+priv fn refused(why: str) -> kafka.Error {
+    kafka.Error { kind: .InvalidConfiguration, message: why.clone() }
+}
+
+/// Says what is wrong with the terms, and never what is in them.
+priv fn start_error(raw: RawError, terms: kafka.security.Terms, what: str) -> kafka.Error {
+    if raw.kind == ERR_KIND_IDENTITY {
+        if raw.code == IDENTITY_BAD_CERT { return refused("OpenSSL cannot read the certificate of the client ($what)") }
+        if raw.code == IDENTITY_BAD_KEY { return refused("OpenSSL cannot read the private key of the client") }
+        if raw.code == IDENTITY_MISMATCH { return refused("The private key of the client does not belong to its certificate") }
+        return refused("OpenSSL refuses the certificate or the private key of the client as too weak ($what)")
+    }
+    if raw.kind == ERR_KIND_CIPHER {
+        let i = raw.code.to_u64()
+        let name = if i < terms.suites.len() { terms.suites[i].clone() } else { "?" }
+        return kafka.Error { kind: .Config, message: "Invalid value $name for configuration ssl.cipher.suites: OpenSSL does not have it or refuses it as too weak" }
+    }
+    if raw.kind == ERR_KIND_PROTOCOL && raw.code == RULE_NO_COMMON_SUITE {
+        return kafka.Error { kind: .Config, message: "ssl.cipher.suites has no suite for ${std.text.join(terms.versions, " or ")}" }
+    }
+    if raw.kind == ERR_KIND_CERT { return kafka.Error { kind: .Kafka, message: "OpenSSL cannot read a trusted certificate ($what)" } }
+    kafka.Error { kind: .Kafka, message: "OpenSSL cannot begin a connection" }
+}
+
+priv fn load_terms(handle: ConnHandle, terms: kafka.security.Terms) needs { Sys } fails { kafka.Error } {
+    let i: u64 = 0
+    for der in terms.anchors {
+        i += 1
+        let err = empty_error()
+        if Sys.conn_add_anchor(handle, der.view_of(), mut err) != STATUS_OK { fail start_error(err, terms, "number $i") }
+    }
+    let .Some(who) = terms.identity else { return }
+    i = 0
+    for der in who.chain {
+        i += 1
+        let err = empty_error()
+        if Sys.conn_add_own_cert(handle, der.view_of(), mut err) != STATUS_OK { fail start_error(err, terms, "number $i of its chain") }
+    }
+    let err = empty_error()
+    if Sys.conn_set_own_key(handle, who.key.view_of(), mut err) != STATUS_OK { fail start_error(err, terms, "its key") }
+}
+
+priv fn start_client(
+    terms: kafka.security.Terms,
+    server_name: tls.ServerName,
+    now: std.time.Timestamp,
+    rotate_after: u64,
+) -> ConnHandle needs { Sys } fails { kafka.Error } {
+    let .Some(raw_ctx) = Sys.ctx() else { fail kafka.Error { kind: .Kafka, message: "OpenSSL cannot be set up" } }
+    let speaks: u32 = 0
+    for version in terms.versions {
+        if version == "TLSv1.2" { speaks = speaks | SPEAKS_TLS12 }
+        if version == "TLSv1.3" { speaks = speaks | SPEAKS_TLS13 }
+    }
+    let (name_kind, name_bytes) = encode_server_name(server_name)
+    let err = empty_error()
+    let created = Sys.conn_new(
+        raw_ctx,
+        name_kind,
+        name_bytes.view_of(),
+        if terms.checks_name { 1 } else { 0 },
+        speaks,
+        std.text.join(terms.suites, ","),
+        rotate_after,
+        floor_unix_seconds(now),
+        mut err,
+    )
+    let .Some(handle) = created else { fail start_error(err, terms, "") }
+    load_terms(handle, terms) catch { e => {
+        Sys.conn_free(handle)
+        fail e
+    } }
+    handle
+}
+
+/// Frames handshake input with `tls.record_frame`, feeding one whole record (or an offending
+/// 5-byte header so OpenSSL can emit its fatal alert) at a time and leaving trailing data in `rx`.
+priv fn drive_handshake(
+    handle: ConnHandle,
+    mut rx: Vec<u8>,
+    mut cipher_buf: Vec<u8>,
+) -> (i32, RawStepOut, RawError, Option<tls.Rule>, bool) needs { Sys } {
+    let cursor: u64 = 0
+    let first = true
+    let last_out = empty_step_out()
+    let last_err = empty_error()
+    loop {
+        let (feed_len, bad_rule): (u64, Option<tls.Rule>) = if first {
+            first = false
+            (0, .None)
+        } else {
+            match (try tls.record_frame(rx.view_range(cursor, rx.len()))) {
+                .Ok(.Partial) => {
+                    rx.consume(cursor)
+                    return (STATUS_NEED_MORE, last_out, last_err, .None, true)
+                }
+                .Ok(.Whole { len, .. }) => (tls.RECORD_HEADER_LEN + len, .None)
+                .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, .Some(rule))
+            }
+        }
+        let out = empty_step_out()
+        let err = empty_error()
+        let rc = Sys.conn_step(
+            handle,
+            rx.view_range(cursor, cursor + feed_len),
+            mut cipher_buf.slice_mut(0, MAX_CIPHER_NAME),
+            mut out,
+            mut err,
+        )
+        if out.consumed > feed_len {
+            rx.consume(cursor)
+            return (rc, out, err, bad_rule, false)
+        }
+        cursor += out.consumed
+        last_out = out
+        last_err = err
+        if rc != STATUS_NEED_MORE || bad_rule is .Some(_) {
+            rx.consume(cursor)
+            return (rc, out, err, bad_rule, true)
+        }
+    }
+}
+
+/// Frees the connection and leaves behind what became of the client's certificate.
+priv fn retire(id: u64, handle: ConnHandle) needs { Sys } {
+    let used = Sys.conn_cert_use(handle)
+    Sys.conn_free(handle)
+    let _ = std.hot.try_box_put<Slot>(id, .Failed { used })
+}
+
+priv fn step_handshake(id: u64, mut rx: Vec<u8>, mut tx: Vec<u8>) -> Option<kafka.security.Agreed> needs { Sys } fails { tls.Error } {
+    let .Some(taken) = std.hot.try_box_take<Slot>(id) else { fail internal_error(.ClientHello) }
+    let (handle, denied) = match taken {
+        .Live { handle, denied, is_open: false, .. } => (handle, denied)
+        other => {
+            let _ = std.hot.try_box_put<Slot>(id, other)
+            fail internal_error(.ClientHello)
+        }
+    }
+    let cipher_buf: Vec<u8> = Vec.filled(MAX_CIPHER_NAME, 0)
+    let (rc, out, err, bad_rule, consumed_ok) = drive_handshake(handle, mut rx, mut cipher_buf)
+    if !consumed_ok {
+        retire(id, handle)
+        fail internal_error(.ClientHello)
+    }
+    if bad_rule is .Some(rule) {
+        if rc != STATUS_ESTABLISHED { let _ = drain_tx(handle, out.tx_pending, mut tx) }
+        retire(id, handle)
+        if rc < 0 { fail decode_error(err, .ServerHello) }
+        fail .Protocol { rule, at: decode_phase(err.phase, .ServerHello) }
+    }
+    if rc == STATUS_NEED_MORE {
+        if !drain_tx(handle, out.tx_pending, mut tx) {
+            retire(id, handle)
+            fail internal_error(.ClientHello)
+        }
+        let _ = std.hot.try_box_put<Slot>(id, .Live { handle, denied, is_open: false, peer_closed: false, has_pending: false })
+        return .None
+    }
+    if rc != STATUS_ESTABLISHED {
+        let _ = drain_tx(handle, out.tx_pending, mut tx)
+        retire(id, handle)
+        fail decode_error(err, .ClientHello)
+    }
+    // The deny set comes before what is left to send: with TLS 1.3 the client's Finished. With TLS 1.2 that has gone
+    // already, but no data of the application has.
+    let agreed = try {
+        if denied is .Some(store) { check_denied_chain(handle, store, out.verified_count)? }
+        agreed_in(out, cipher_buf.view_of())?
+    } catch { e => {
+        retire(id, handle)
+        fail e
+    } }
+    if !drain_tx(handle, out.tx_pending, mut tx) {
+        retire(id, handle)
+        fail internal_error(.Finished)
+    }
+    let _ = std.hot.try_box_put<Slot>(id, .Live { handle, denied: .None, is_open: true, peer_closed: false, has_pending: false })
+    .Some(agreed)
+}
+
+priv fn claim_open(id: u64) -> (ConnHandle, bool, bool) fails { tls.Error } {
+    let .Some(taken) = std.hot.try_box_take<Slot>(id) else { fail internal_error(.Connected) }
+    match taken {
+        .Live { handle, is_open: true, peer_closed, has_pending, .. } => (handle, peer_closed, has_pending)
+        other => {
+            let _ = std.hot.try_box_put<Slot>(id, other)
+            fail internal_error(.Connected)
+        }
+    }
+}
+
+priv fn put_open(id: u64, handle: ConnHandle, peer_closed: bool, has_pending: bool) {
+    let _ = std.hot.try_box_put<Slot>(id, .Live { handle, denied: .None, is_open: true, peer_closed, has_pending })
+}
+
+priv fn open_one_record(id: u64, mut rx: Vec<u8>, mut plain: Vec<u8>, mut tx: Vec<u8>) -> tls.Opened needs { Sys } fails { tls.Error } {
+    let (handle, peer_closed, has_pending) = claim_open(id)?
+    if peer_closed && !has_pending {
+        put_open(id, handle, true, false)
+        return .PeerClosed
+    }
+    let (feed_len, read_cap, bad_rule): (u64, u64, Option<tls.Rule>) = if has_pending {
+        (0, MAX_PLAIN_RECORD, .None)
+    } else {
+        match (try tls.record_frame(rx.view_of())) {
+            .Ok(.Partial) => {
+                put_open(id, handle, peer_closed, false)
+                return .NeedMore
+            }
+            .Ok(.Whole { len, .. }) => (
+                tls.RECORD_HEADER_LEN + len,
+                std.num.min(MAX_PLAIN_RECORD, std.num.max(len, 1)),
+                .None,
+            )
+            .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, 1, .Some(rule))
+        }
+    }
+    let start = plain.len()
+    plain.resize_u8(start + read_cap, 0)
+    let out = empty_open_out()
+    let err = empty_error()
+    let rc = Sys.conn_open_record(
+        handle,
+        rx.view_range(0, feed_len),
+        mut plain.slice_mut(start, start + read_cap),
+        mut out,
+        mut err,
+    )
+    let kept = if bad_rule is .None && rc == STATUS_DATA && out.plain_len <= read_cap { out.plain_len } else { 0 }
+    plain.truncate_zeroize(start + kept)
+    let consumed_ok = out.consumed <= feed_len
+    if consumed_ok { rx.consume(out.consumed) }
+    let drained = drain_tx(handle, out.tx_pending, mut tx)
+    let opened: Option<tls.Opened> = if bad_rule is .Some(_) || !consumed_ok || !drained {
+        .None
+    } else if rc == STATUS_DATA && out.plain_len <= read_cap {
+        .Some(.Data)
+    } else if rc == STATUS_HANDLED {
+        .Some(.Handled)
+    } else if rc == STATUS_NEED_MORE {
+        .Some(.NeedMore)
+    } else if rc == STATUS_PEER_CLOSED {
+        .Some(.PeerClosed)
+    } else {
+        .None
+    }
+    if opened is .Some(what) {
+        put_open(id, handle, peer_closed || out.peer_closed != 0 || rc == STATUS_PEER_CLOSED, out.has_pending != 0)
+        return what
+    }
+    plain.truncate_zeroize(start)
+    retire(id, handle)
+    if rc < 0 { fail decode_error(err, .Connected) }
+    if bad_rule is .Some(rule) { fail .Protocol { rule, at: .Connected } }
+    fail internal_error(.Connected)
+}
+
+priv fn seal(id: u64, plain: [u8], mut tx: Vec<u8>) needs { Sys } fails { tls.Error } {
+    let (handle, peer_closed, has_pending) = claim_open(id)?
+    if plain.is_empty() {
+        put_open(id, handle, peer_closed, has_pending)
+        return
+    }
+    let tx_pending: u64 = 0
+    let err = empty_error()
+    let rc = Sys.conn_seal_pair(handle, plain, [], mut tx_pending, mut err)
+    let drained = drain_tx(handle, tx_pending, mut tx)
+    if rc == STATUS_OK && drained {
+        put_open(id, handle, peer_closed, has_pending)
+        return
+    }
+    retire(id, handle)
+    if rc != STATUS_OK { fail decode_error(err, .Connected) }
+    fail internal_error(.Connected)
+}
+
+priv fn close_slot(id: u64, says_so: bool, mut tx: Vec<u8>) needs { Sys } {
+    let .Some(.Live { handle, is_open, .. }) = std.hot.try_box_into_inner<Slot>(id) else { return }
+    let tx_pending: u64 = 0
+    if says_so && is_open && Sys.conn_shutdown(handle, mut tx_pending) == STATUS_SHUTDOWN_SENT { let _ = drain_tx(handle, tx_pending, mut tx) }
+    Sys.conn_free(handle)
+}
+
+priv fn failed_use(id: u64) -> kafka.security.CertificateUse {
+    let used = std.hot.try_with_box<Slot, u32>(id, { slot => if slot is .Failed { used } { used } else { 0 } }) ?? 0
+    if used == CERT_USE_NONE { .Absent } else if used == CERT_USE_WITHHELD { .Withheld } else if used == CERT_USE_SENT { .Shown } else { .NotAsked }
+}
+
+priv fn store_client(handle: ConnHandle, terms: kafka.security.Terms) -> kafka.security.EngineConn needs { Sys } fails { kafka.Error } {
+    let denied: Option<tls.TrustStore> = if terms.denied.has_denied() { .Some(terms.denied.clone()) } else { .None }
+    match std.hot.try_box_new_shared<Slot>(.Live { handle, denied, is_open: false, peer_closed: false, has_pending: false }) {
+        .Ok(id) => kafka.security.EngineConn.of(id)
+        .Err(_) => {
+            Sys.conn_free(handle)
+            fail kafka.Error { kind: .Kafka, message: "Too many connections" }
+        }
+    }
+}
+
+/// OpenSSL as the TLS of the Kafka clients inside, by `provide { kafka.openssl.Sys, kafka.openssl.Live }`.
+///
+/// It has no state, so that the threads of a client reach it. A failure never leads to another TLS or to none.
+pub layer Live: kafka.security.Engine needs { Sys, std.sys.Clock } {
+    fn name() -> Option<str> { .Some("OpenSSL") }
+
+    fn check(t: kafka.security.Terms) fails { kafka.Error } {
+        Sys.conn_free(start_client(t, .Dns { name: "localhost" }, std.sys.Clock.wall(), ROTATE_AFTER)?)
+    }
+
+    fn open(t: kafka.security.Terms, host: tls.ServerName) -> kafka.security.EngineConn fails { kafka.Error } {
+        store_client(start_client(t, host, std.sys.Clock.wall(), ROTATE_AFTER)?, t)?
+    }
+
+    fn step(c: kafka.security.EngineConn, mut received: Vec<u8>, mut outgoing: Vec<u8>) -> Option<kafka.security.Agreed> fails { tls.Error } {
+        step_handshake(c.id(), mut received, mut outgoing)?
+    }
+
+    fn receive(c: kafka.security.EngineConn, mut received: Vec<u8>, mut plain: Vec<u8>, mut outgoing: Vec<u8>) -> tls.Opened fails { tls.Error } {
+        open_one_record(c.id(), mut received, mut plain, mut outgoing)?
+    }
+
+    fn send(c: kafka.security.EngineConn, plain: [u8], mut outgoing: Vec<u8>) fails { tls.Error } { seal(c.id(), plain, mut outgoing)? }
+
+    fn certificate_use(c: kafka.security.EngineConn) -> kafka.security.CertificateUse { failed_use(c.id()) }
+
+    fn close_notify(move c: kafka.security.EngineConn, mut outgoing: Vec<u8>) { close_slot(kafka.security.EngineConn.end(move c), true, mut outgoing) }
+
+    fn close(move c: kafka.security.EngineConn) {
+        let nothing: Vec<u8> = []
+        close_slot(kafka.security.EngineConn.end(move c), false, mut nothing)
+    }
+}

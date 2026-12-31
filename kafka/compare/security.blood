@@ -1,4 +1,4 @@
-namespace kafka_compare
+namespace kafka_compare_steps
 
 /// One connection that waits, with or without TLS.
 linear struct Wire {
@@ -7,14 +7,14 @@ linear struct Wire {
     frames: kafka.net.Frames
 }
 
-fn Wire.close(move w: Wire) needs { std.sys.Net } {
+fn Wire.close(move w: Wire) needs { std.sys.Net, kafka.security.Engine } {
     let Wire { fd, tls, .. } = w
     let last = tls.close()
     if !last.is_empty() { std.sys.Net.send(fd, last) catch { _ => {} } }
     std.sys.Net.close_quiet(move fd)
 }
 
-fn Wire.push(mut w: Wire, bytes: [u8]) needs { std.sys.Net } fails { kafka.Error } {
+fn Wire.push(mut w: Wire, bytes: [u8]) needs { std.sys.Net, kafka.security.Engine } fails { kafka.Error } {
     w.tls.send(bytes)?
     put(w.fd, w.tls.take())?
 }
@@ -26,7 +26,7 @@ priv fn put(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { kafka.Erro
 priv fn gone(why: str) -> kafka.Error { kafka.Error { kind: .Disconnect, message: why.clone() } }
 
 /// Waits for bytes and gives them to TLS or to the frames.
-fn Wire.fill(mut w: Wire) needs { std.sys.Net } fails { kafka.Error } {
+fn Wire.fill(mut w: Wire) needs { std.sys.Net, kafka.security.Engine } fails { kafka.Error } {
     let into = std.bytes.Bytes.new()
     let n = std.sys.Net.recv_upto(w.fd, mut into, 65_536) catch { e => fail gone("$e") }
     if n == 0 { fail gone("the broker closed the connection") }
@@ -36,7 +36,7 @@ fn Wire.fill(mut w: Wire) needs { std.sys.Net } fails { kafka.Error } {
     w.frames.push(w.tls.read())
 }
 
-fn Wire.frame(mut w: Wire) -> Vec<u8> needs { std.sys.Net } fails { kafka.Error } {
+fn Wire.frame(mut w: Wire) -> Vec<u8> needs { std.sys.Net, kafka.security.Engine } fails { kafka.Error } {
     while true {
         let next = w.frames.next() catch { _ => fail gone("a frame that is too large") }
         if next is .Some(frame) { return frame }
@@ -45,7 +45,7 @@ fn Wire.frame(mut w: Wire) -> Vec<u8> needs { std.sys.Net } fails { kafka.Error 
     []
 }
 
-fn Wire.ask<Q: kafka.wire.Request + kafka.wire.Message, R: kafka.wire.Message>(mut w: Wire, q: Q, version: i16, id: i32) -> R needs { std.sys.Net } fails { kafka.Error } {
+fn Wire.ask<Q: kafka.wire.Request + kafka.wire.Message, R: kafka.wire.Message>(mut w: Wire, q: Q, version: i16, id: i32) -> R needs { std.sys.Net, kafka.security.Engine } fails { kafka.Error } {
     w.push(kafka.net.encode(q, version, id, "security") catch { e => fail gone("$e") })?
     let frame = w.frame()?
     kafka.net.decode<R>(frame, kafka.wire.Request.api(q), version, id) catch { _ => fail gone("an answer that this client cannot read") }
@@ -65,7 +65,7 @@ priv fn settings_in(path: str) -> kafka.security.Settings needs { std.sys.Fs } f
 /// Connects as the configs in the file say and prints how it ended. With `again` it also authenticates
 /// a second time, while the answer to another request is still on its way.
 pub fn secure(host: str, port: u16, path: str, again: bool)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, kafka.security.Engine } fails { std.sys.IoError, std.Malformed }
 {
     let s = settings_in(path)?
     let end = match try { meet(host, port, s, again)? } { .Ok(text) => text, .Err(e) => "$e" }
@@ -73,7 +73,7 @@ pub fn secure(host: str, port: u16, path: str, again: bool)
 }
 
 priv fn meet(host: str, port: u16, s: kafka.security.Settings, again: bool) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { kafka.Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, kafka.security.Engine } fails { kafka.Error }
 {
     let protocol = s.get("security.protocol") ?? ""
     let login: Option<kafka.security.Login> = if protocol.starts_with("SASL") { .Some(kafka.security.Login.new(s)?) } else { .None }
@@ -95,7 +95,7 @@ priv fn meet(host: str, port: u16, s: kafka.security.Settings, again: bool) -> s
 }
 
 priv fn speak(mut w: Wire, login: Option<kafka.security.Login>, credentials: Option<kafka.security.Credentials>, again: bool) -> str
-    needs { std.sys.Net, std.sys.Random } fails { kafka.Error }
+    needs { std.sys.Net, std.sys.Random, kafka.security.Engine } fails { kafka.Error }
 {
     put(w.fd, w.tls.take())?
     while !w.tls.is_ready() { w.fill()? }
@@ -111,10 +111,11 @@ priv fn speak(mut w: Wire, login: Option<kafka.security.Login>, credentials: Opt
         }
     }
     let known = w.ask<kafka.messages.DescribeClusterRequest, kafka.messages.DescribeClusterResponse>(kafka.messages.DescribeClusterRequest {}, 1, 1)?
-    "ok ${known.brokers.len()} broker$lifetime"
+    let how = if w.tls.agreed() is .Some(a) { ", ${a.version} ${a.suite}" } else { "" }
+    "ok ${known.brokers.len()} broker$lifetime$how"
 }
 
-priv fn authenticate(mut w: Wire, l: kafka.security.Login, c: kafka.security.Credentials, versions: kafka.net.Versions, again: bool) -> str needs { std.sys.Net, std.sys.Random } fails { kafka.Error } {
+priv fn authenticate(mut w: Wire, l: kafka.security.Login, c: kafka.security.Credentials, versions: kafka.net.Versions, again: bool) -> str needs { std.sys.Net, std.sys.Random, kafka.security.Engine } fails { kafka.Error } {
     let nonce = kafka.security.scram_nonce() catch { e => fail gone("$e") }
     let client = kafka.security.Client.new(l.mechanism, c.clone(), nonce)?
     let h = kafka.security.Handshake.new(move client, versions, "security", again, 0.5)

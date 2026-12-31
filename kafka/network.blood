@@ -235,7 +235,7 @@ priv fn Network.put<T: std.Storable>(mut n: Network<T>, i: u64, bytes: [u8]) nee
 
 /// The other side is known. Now it wants to know the client, or not.
 priv fn Network.secured<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
-    if n.conns[i].tls.cipher() is .Some(cipher) { n.cluster.note_cipher(cipher, true, now_ms()) }
+    if n.conns[i].tls.agreed() is .Some(a) { n.cluster.note_cipher(a.suite, a.version, true, now_ms()) }
     if !n.guard.has_login() { return n.ready(i) }
     n.conns[i].phase = .Asking
     // Java asks in version 0 here: every broker reads that one.
@@ -418,7 +418,7 @@ priv fn Network.fell<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.H
 
 priv fn Network.hang_up<T: std.Storable>(mut n: Network<T>, i: u64) needs { kafka.Host } {
     let _ = try n.slot.remove(n.conns[i].source)
-    if n.conns[i].phase != .Securing && n.conns[i].tls.cipher() is .Some(cipher) { n.cluster.note_cipher(cipher, false, now_ms()) }
+    if n.conns[i].phase != .Securing && n.conns[i].tls.agreed() is .Some(a) { n.cluster.note_cipher(a.suite, a.version, false, now_ms()) }
     let Conn { id, fd, is_open, tls, .. } = n.conns.swap_remove(i) catch { _ => return }
     if n.guard.is_none() { kafka.security.Tls.drop(move tls) } else {
         let last = kafka.security.Tls.close(move tls)

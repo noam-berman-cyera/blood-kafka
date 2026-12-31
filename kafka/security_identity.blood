@@ -1,0 +1,126 @@
+// Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
+/// The certificate and the private key of a client, from what Java reads: PEM, JKS and PKCS #12.
+namespace kafka.security
+
+/// The identity in `ssl.keystore.*`, whose combination `has_key_store` has checked.
+priv fn identity(s: Settings) -> Identity needs { std.sys.Fs } fails { kafka.Error } {
+    let own_password = s.get("ssl.key.password")
+    if s.get("ssl.keystore.key") is .Some(key) {
+        let chain = s.get("ssl.keystore.certificate.chain") ?? ""
+        return pem_identity(key, chain, own_password) catch { e => fail wrong_store("Invalid PEM keystore configs: ${e.why}") }
+    }
+    let path = s.get("ssl.keystore.location") ?? ""
+    let kind = s.get("ssl.keystore.type") ?? ""
+    if kind == "PEM" {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail wrong_store("Failed to load PEM SSL keystore $path: it cannot be read") }
+        return pem_identity(text, text, own_password) catch { e => fail wrong_store("Failed to load PEM SSL keystore $path: ${e.why}") }
+    }
+    let password = s.get("ssl.keystore.password") ?? ""
+    let bytes = std.sys.Fs.read(path) catch { _ => fail not_loaded(path, kind, "it cannot be read") }
+    store_identity(kind, bytes, password, own_password ?? password) catch { e => fail not_loaded(path, kind, e.why) }
+}
+
+priv fn pem_identity(key_text: str, chain_text: str, password: Option<str>) -> Identity fails { Unreadable } {
+    let keys = pem_entries(key_text, "PRIVATE KEY")?
+    if keys.is_empty() { fail Unreadable { why: "No matching PRIVATE KEY entries in PEM file" } }
+    if keys.len() != 1 { fail Unreadable { why: "Expected one private key, but found ${keys.len()}" } }
+    let chain = pem_entries(chain_text, "CERTIFICATE")?
+    if chain.is_empty() { fail Unreadable { why: "No matching CERTIFICATE entries in PEM file" } }
+    let key = match password {
+        .None => keys[0].clone()
+        .Some(text) => {
+            if is_open_key(keys[0]) { fail Unreadable { why: "ssl.key.password is set, but the private key is not encrypted" } }
+            unlocked(keys[0], text)?
+        }
+    }
+    if !is_open_key(key) { fail Unreadable { why: if password is .None { "Private key could not be loaded: it is encrypted and ssl.key.password is not set, or it is not PKCS #8" } else { "the private key cannot be opened: its password is wrong, or it is not PKCS #8" } } }
+    Identity { chain, key }
+}
+
+/// Whether these bytes look like PKCS #8 without encryption.
+priv fn is_open_key(der: Vec<u8>) -> bool {
+    let parts = der_sequence(der) catch { _ => return false }
+    parts.len() >= 3 && parts[0].tag == DER_INTEGER && parts[1].tag == DER_SEQUENCE && parts[2].tag == DER_OCTETS
+}
+
+/// The PKCS #8 in an encrypted private key.
+priv fn unlocked(der: Vec<u8>, password: str) -> Vec<u8> fails { Unreadable } {
+    let locked = der_sequence(der)?
+    let scheme = der_items(der_at(locked, 0, DER_SEQUENCE)?)?
+    let sealed = der_at(locked, 1, DER_OCTETS)?
+    if der_oid_at(scheme, 0)? == JKS_KEY { return unlocked_jks(sealed, password)? }
+    let key = open_with_password(scheme, password, sealed)?
+    if !is_open_key(key) { fail Unreadable { why: WRONG_KEY_PASSWORD } }
+    key
+}
+
+const WRONG_KEY_PASSWORD: str = "the private key cannot be opened: its password is wrong"
+/// The way in which Java's own key stores hide a key.
+const JKS_KEY: str = "2b060104012a02110101"
+
+/// Salt, the key under a stream of SHA-1, and a SHA-1 of the password and the key.
+priv fn unlocked_jks(sealed: Vec<u8>, password: str) -> Vec<u8> fails { Unreadable } {
+    if sealed.len() < 40 { fail Unreadable { why: "it ends too early" } }
+    let wide = wide_password(password)
+    wide.truncate(wide.len() - 2)
+    let block = sealed[..20].to_vec()
+    let key: Vec<u8> = []
+    for i in 0..sealed.len() - 40 {
+        if i % 20 == 0 {
+            let input = wide.clone()
+            for b in block { input.push(b) }
+            block = std.crypto.sha1(input).to_vec()
+        }
+        key.push(sealed[20 + i] ^ block[i % 20])
+    }
+    let input = wide.clone()
+    for b in key { input.push(b) }
+    if !std.crypto.ct_eq(std.crypto.sha1(input), sealed[sealed.len() - 20..]) { fail Unreadable { why: WRONG_KEY_PASSWORD } }
+    key
+}
+
+priv fn store_identity(kind: str, bytes: Vec<u8>, password: str, key_password: str) -> Identity fails { Unreadable } {
+    let name = std.text.ascii_lower_str(kind)
+    if name != "jks" && name != "pkcs12" { fail Unreadable { why: "this client reads keys from PEM, JKS and PKCS12" } }
+    let is_jks = bytes.len() >= 4 && std.enc.hex_str(bytes[..4]) == "feedfeed"
+    let found = if is_jks { jks_entries(bytes, .Some(password.clone()))?.locked } else { pkcs12_keys(bytes, password)? }
+    if found.is_empty() { fail Unreadable { why: "it holds no private key" } }
+    // Java would choose by what the broker accepts.
+    if found.len() > 1 { fail Unreadable { why: "it holds ${found.len()} private keys, and this client cannot choose between them" } }
+    let (locked, chain) = found[0]
+    if chain.is_empty() { fail Unreadable { why: "its private key has no certificate" } }
+    Identity { chain: chain.clone(), key: if is_open_key(locked) { locked.clone() } else { unlocked(locked, key_password)? } }
+}
+
+/// Each key as it is stored, with its certificate and those above it.
+priv fn pkcs12_keys(bytes: Vec<u8>, password: str) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> fails { Unreadable } {
+    let bags = pkcs12_bags(bytes, .Some(password.clone()))?
+    let certificates: Vec<Vec<u8>> = []
+    for bag in bags { if bag.kind == CERTIFICATE_BAG { certificates.push(bag.value.clone()) } }
+    let out: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    for key in bags {
+        if key.kind == CERTIFICATE_BAG { continue }
+        let chain: Vec<Vec<u8>> = []
+        for bag in bags {
+            if bag.kind == CERTIFICATE_BAG && bag.key_id == key.key_id && !key.key_id.is_empty() && chain.is_empty() { chain.push(bag.value.clone()) }
+        }
+        while chain.len() > 0 && chain.len() <= certificates.len() {
+            let (issuer, subject) = names_in(chain[chain.len() - 1])?
+            if issuer == subject { break }
+            let above: Option<Vec<u8>> = .None
+            for c in certificates { if above is .None && names_in(c)?.1 == issuer { above = .Some(c.clone()) } }
+            let .Some(next) = above else { break }
+            chain.push(next)
+        }
+        out.push((key.value.clone(), chain))
+    }
+    out
+}
+
+/// Who signed a certificate and whom it names, as the hex of their DER.
+priv fn names_in(certificate: Vec<u8>) -> (str, str) fails { Unreadable } {
+    let inner = der_items(der_at(der_sequence(certificate)?, 0, DER_SEQUENCE)?)?
+    // Certificates of version 1 do not say so.
+    let first: u64 = if inner.len() > 0 && inner[0].tag == IN_CONTEXT_0 { 1 } else { 0 }
+    (std.enc.hex_str(der_at(inner, first + 2, DER_SEQUENCE)?), std.enc.hex_str(der_at(inner, first + 4, DER_SEQUENCE)?))
+}

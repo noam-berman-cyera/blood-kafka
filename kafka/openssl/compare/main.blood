@@ -1,0 +1,6 @@
+/// The program of `../../compare`, with OpenSSL as its TLS. It links only on Linux.
+namespace kafka_compare_openssl
+
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+    provide { kafka.openssl.Sys, kafka.openssl.Live } { kafka_compare_steps.compare(std.os.args()) }
+}

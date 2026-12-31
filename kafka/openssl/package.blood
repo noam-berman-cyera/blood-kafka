@@ -1,0 +1,35 @@
+/// OpenSSL as the TLS of the Kafka client, on Linux. Derived from `pkg/tls/openssl` of Blood: README.md says what is
+/// different and how to choose it.
+///
+/// `ffi` compiles `tls_shim.c` and links `libssl` and `libcrypto`, which run as native code with all rights of the
+/// process. `.Random` stands for OpenSSL's own random numbers.
+Package {
+    name: "kafka.openssl"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "kafka_tls_ctx_shared",
+            "kafka_tls_conn_new",
+            "kafka_tls_conn_add_anchor",
+            "kafka_tls_conn_add_own_cert",
+            "kafka_tls_conn_set_own_key",
+            "kafka_tls_conn_cert_use",
+            "kafka_tls_conn_step",
+            "kafka_tls_conn_chain_cert",
+            "kafka_tls_conn_open_record",
+            "kafka_tls_conn_seal_pair",
+            "kafka_tls_conn_take_tx",
+            "kafka_tls_conn_shutdown",
+            "kafka_tls_conn_free",
+        ]
+        linux: Link {
+            c_sources: ["tls_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

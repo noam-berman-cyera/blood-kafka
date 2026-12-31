@@ -13,6 +13,8 @@ provide { kafka.Producer.Live([("bootstrap.servers", "localhost:9092")]) } {
 }
 ```
 
+A `main` that starts a client needs `kafka.security.Engine` beside `std.sys.Host`, `std.Log` and `std.sys.Threads`, as in [`examples/main.blood`](examples/main.blood). It stands for the TLS of the client, which is Blood's own unless the program provides another.
+
 ## Examples
 
 Each file in [`examples`](examples) shows one thing and runs by itself:
@@ -50,7 +52,8 @@ Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.B
 
 [`kafka/DESIGN.md`](kafka/DESIGN.md) says for each part how far it is, how it was compared with Java, and what differs. The main limits:
 
-- Blood cannot do client certificates, TLS 1.2, turning off host name checks, Kerberos or `client.dns.lookup=resolve_canonical_bootstrap_servers_only`. These settings fail at the start.
+- Blood's own TLS cannot do client certificates, TLS 1.2 or turning off host name checks. On Linux [`kafka/openssl`](kafka/openssl), a prototype, does these with OpenSSL 3; without it these settings fail at the start.
+- Kerberos and `client.dns.lookup=resolve_canonical_bootstrap_servers_only` do not work, and fail at the start.
 - What needs more than one broker (a new leader, reading from the closest replica) is only tested without a real broker.
 - Speed and memory have not been measured.
 
@@ -60,10 +63,12 @@ Every client also has a `.Memory` layer over a broker in memory, `kafka.memory.B
 blood test kafka
 ```
 
+On Linux this also runs the tests of `kafka/openssl`, which need a C compiler and the headers of OpenSSL (`clang` and `libssl-dev` on Ubuntu). On macOS they are skipped.
+
 The scripts in `kafka/java` run the same steps with the Java client and with this one against a throwaway broker, and show where they differ. They need Docker, Python 3, a folder with `kafka-clients-4.4.0.jar` and the jars it depends on, and the comparison program:
 
 ```sh
-blood build kafka/compare -o build/compare
+blood build kafka/compare/main -o build/compare
 sh kafka/java/traffic.sh <folder of jars> build/compare
 ```
 
@@ -76,4 +81,4 @@ build/gen generate kafka/definitions kafka/messages
 
 ## Licence
 
-[Apache License 2.0](LICENSE). Parts are derived from Apache Kafka, see [NOTICE](NOTICE).
+[Apache License 2.0](LICENSE). Parts are derived from Apache Kafka, see [NOTICE](NOTICE). [`kafka/openssl`](kafka/openssl) is derived from Blood and has its [MIT License](kafka/openssl/LICENSE).

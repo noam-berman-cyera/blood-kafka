@@ -1,4 +1,4 @@
-namespace kafka_compare
+namespace kafka_compare_steps
 
 /// Fetches from the leader of `thin` again and again and prints what changes, until `seconds` have passed.
 pub fn watch(port: u16, seconds: i64) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {

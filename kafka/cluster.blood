@@ -54,7 +54,7 @@ pub struct Reading { pub what: kafka.metrics.Network, pub conn: i32, pub value: 
 pub struct Took { pub conn: i32, pub api: i16, pub ms: i64, pub at: i64 }
 
 /// A connection with TLS that began or ended.
-pub struct Secured { pub cipher: str, pub has_begun: bool, pub at: i64 }
+pub struct Secured { pub cipher: str, pub version: str = "TLSv1.3", pub has_begun: bool, pub at: i64 }
 
 /// `throttles` has the milliseconds for which brokers held the client back.
 pub struct Readings { pub all: Vec<Reading> = [], pub throttles: Vec<i32> = [], pub ciphers: Vec<Secured> = [], pub answers: Vec<Took> = [] }
@@ -209,8 +209,8 @@ pub fn Cluster.note<T: std.Storable>(mut c: Cluster<T>, what: kafka.metrics.Netw
     if c.keeps_readings { c.readings.all.push(Reading { what, conn, value: value.to_f64(), at }) }
 }
 
-pub fn Cluster.note_cipher<T: std.Storable>(mut c: Cluster<T>, cipher: str, has_begun: bool, at: i64) {
-    if c.keeps_readings { c.readings.ciphers.push(Secured { cipher: cipher.clone(), has_begun, at }) }
+pub fn Cluster.note_cipher<T: std.Storable>(mut c: Cluster<T>, cipher: str, version: str, has_begun: bool, at: i64) {
+    if c.keeps_readings { c.readings.ciphers.push(Secured { cipher: cipher.clone(), version: version.clone(), has_begun, at }) }
 }
 
 pub fn Cluster.take_readings<T: std.Storable>(mut c: Cluster<T>) -> Readings { std.mem.replace(mut c.readings, Readings {}) }

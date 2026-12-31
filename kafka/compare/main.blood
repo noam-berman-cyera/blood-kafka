@@ -1,8 +1,8 @@
 /// Prints what this client makes, for the Java client to read. The programs in `../java` are the other half.
-namespace kafka_compare
+namespace kafka_compare_steps
 
-pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
-    let args = std.os.args()
+/// A library, so that a program with Blood's TLS (`main`) and one with OpenSSL (`../openssl/compare`) can use it.
+pub fn compare(args: [str]) -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } {
     if args.len() < 2 {
         std.sys.Stdio.eprintln("usage: records <testdata/records.txt> | thin <local port> | watch <local port> | produce <local port> <new topic> | steady <local port> <topic> [file of configs] | follow <local port> <topic> <file of configs> | traffic <local port> <topic prefix> | metrics run|admin|refused <local port> <topic prefix> [file of configs] | share <local port> <topic prefix> | admin <local port> | streams <local port> | security <name of the broker> <local port> <file of configs> once|again | consumer-metrics <local port> <topic prefix> classic|consumer group|quiet|alone [file of configs] | consume <broker> <name> [k=v ..]")
         return 2

@@ -92,14 +92,29 @@ From Blood's own list of what its TLS does not do (`pkg/tls/tls-audit-onboarding
 
 | Kafka feature | Why not |
 | --- | --- |
-| Client certificates (`ssl.keystore.*`, `ssl.key.password`) | Blood's TLS client cannot present one |
-| TLS 1.2 (`ssl.protocol`, `ssl.enabled.protocols`) | TLS 1.3 only; a broker that offers only 1.2 is out of reach |
-| Turning off host name checks (`ssl.endpoint.identification.algorithm=`) | Blood always checks |
+| Client certificates (`ssl.keystore.*`, `ssl.key.password`) | Blood's TLS client cannot present one. With OpenSSL it works, see below |
+| TLS 1.2 (`ssl.protocol`, `ssl.enabled.protocols`) | TLS 1.3 only; a broker that offers only 1.2 is out of reach. With OpenSSL it works |
+| Turning off host name checks (`ssl.endpoint.identification.algorithm=`) | Blood always checks. With OpenSSL it works |
+| A broker whose own certificate is marked as an authority (`CA:TRUE`) | Blood refuses it, and so does `openssl/` here |
 | Kerberos (`GSSAPI`, `sasl.kerberos.*`) | No Kerberos library, and Java calls the system's `kinit` |
 | `send.buffer.bytes`, `receive.buffer.bytes`, TCP keepalive | No socket option calls |
 | `client.dns.lookup=resolve_canonical_bootstrap_servers_only` | `std.sys.Dns` finds addresses for a name, not the name of an address |
 
 These settings must fail at start with the reason, never be ignored. The buffer sizes are the exception: they are hints, so they give a warning. Blood calls its TLS and cryptography unaudited.
+
+## Another TLS: OpenSSL
+
+`kafka.security.Engine` is the service through which a client gets another TLS than Blood's. Its default, `BloodTls`, stands for Blood's own, and then nothing changes: the settings above fail at start as before, and no C library is linked, so macOS works as before. `openssl/` is a package of its own with a layer for Linux, a prototype. Its README says how to choose it, what the configs do and where it comes from.
+
+- `Engine` works on bytes, not on sockets, so `Network` and the sessions of SASL are the same with both.
+- It cannot be `tls.Tls`, the interface of Blood for this: that has no place for a client certificate, a version or an unchecked name, and it returns a session of Blood's own.
+- A client asks for the name of the engine once, when it is made, and never falls back: when OpenSSL fails, the client fails.
+- A layer of `Engine` can have no state, because the threads of a client use it.
+- The certificate and the key are read in Blood (`security_identity.blood`), so passwords do not reach C. The key does. `Identity` has no text form, and what C reports about a key is a number.
+- The metrics `connections` by cipher have the version that was agreed on, `TLSv1.2` or `TLSv1.3`.
+- A function that lists by hand what a client needs now also lists `kafka.security.Engine`. `kafka.Host` includes it.
+
+Still impossible with it: tokens of `OAUTHBEARER` from an https endpoint go over Blood's TLS, for which the client warns; Kerberos; versions before TLS 1.2; a store with several private keys; JCEKS keys.
 
 ## Parity
 
@@ -114,7 +129,8 @@ Done means tested against a real broker and compared with the Java client.
 | Errors | Every protocol error and client exception | Done, compared with Java's tables |
 | Connections | Version negotiation, backoff, DNS lookup modes, rebootstrap, idle close, looking for the first addresses at the start or later | Works except `client.dns.lookup=resolve_canonical_bootstrap_servers_only`. Tested against a broker, also when it is paused or restarted while records are sent. Idle close and rebootstrap are tested without sockets, with a pretended clock |
 | Security: `SSL` | TLS 1.3, truststores | Works. `java/security_live.sh` connects both clients in 42 ways to one broker: 26 connect with both, 14 fail with both, 2 differ: a broker that speaks only TLS 1.2, and a broker whose own certificate is marked as an authority, which Blood's TLS refuses. PEM, PKCS12 and JKS truststores |
-| Security: client certificates, TLS 1.2, Kerberos | | Impossible today, see above |
+| Security: client certificates, TLS 1.2 | PEM, PKCS12 and JKS key stores | Only with OpenSSL, on Linux, see above. `java/openssl_live.sh` connects both clients in 56 ways to one broker, and all end the same; a producer and a consumer with a client certificate then carry the same records as Java reads, over TLS 1.2 and 1.3. This ran on Linux (Ubuntu 26.04, arm64, OpenSSL 3.5.5), and with the same results on macOS with OpenSSL 3.5.9 in a copy of the package. Other distributions, x86-64 and connections that stay open for hours are not tried |
+| Security: Kerberos | | Impossible today, see above |
 | Security: `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, delegation tokens | | Works, in the same comparison, also with delegation tokens that the broker gave out to Java's admin client and with a second login on the same connection |
 | Security: `OAUTHBEARER` | Token endpoint, assertions, refresh, re-authentication | Works. `java/secure_clients.sh` lets the producer send and the consumer read for 14 seconds at a broker that ends every session after 4 seconds: no connection is lost, and Java and Blood read every record, with `PLAIN` and with tokens that last 8 seconds. Signing assertions with RSA does not take the same time for every key, which a listener could use |
 | Producer | Partitioners with adaptive and rack-aware choice, batching, `flush`, idempotence | Works. The Java consumer reads what it wrote, in all five codecs. The choice of partition is compared with Java's. Differs: callers that wait for buffer memory are not served strictly in the order they came; a producer without a `client.id` is always `producer-1` |

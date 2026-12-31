@@ -1,0 +1,9 @@
+Package {
+    name: "kafka_compare_openssl"
+    entry: "kafka_compare_openssl.main"
+    deps: [
+        Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "kafka_compare_steps", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "kafka.openssl", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

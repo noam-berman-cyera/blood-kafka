@@ -1,0 +1,4 @@
+/// The comparison with the Java client, with Blood's own TLS.
+namespace kafka_compare
+
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } { kafka_compare_steps.compare(std.os.args()) }

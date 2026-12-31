@@ -90,7 +90,7 @@ priv fn pieces(bytes: Vec<u8>, size: u64) -> Vec<Vec<u8>> {
 }
 
 /// Passes bytes in pieces of `size` both ways until neither side has any.
-priv fn talk(mut client: Tls, mut broker: Broker, size: u64) fails { kafka.Error } {
+priv fn talk(mut client: Tls, mut broker: Broker, size: u64) needs { Engine } fails { kafka.Error } {
     while true {
         let up = client.take()
         let refused = false
@@ -113,7 +113,7 @@ priv fn trust_in(ca: Vec<u8>) -> Settings fails { std.Malformed } {
 
 /// A connection to `name`, whose broker has a certificate for `broker.test`, and what `work` says of it.
 priv fn connection(ca_key: [u8; 32], name: str, validity: tls.CertValidity, work: |mut Tls, mut Broker| -> Result<str, kafka.Error> from { work }) -> str
-    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed }
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, Engine } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed }
 {
     let trust = Trust.new(trust_in(authority(ca_key)?)?)?
     let broker = Broker.new("broker.test", validity)?
@@ -131,7 +131,7 @@ priv fn connection(ca_key: [u8; 32], name: str, validity: tls.CertValidity, work
     }
 }
 
-priv fn meeting(ca_key: [u8; 32], name: str, validity: tls.CertValidity) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed } {
+priv fn meeting(ca_key: [u8; 32], name: str, validity: tls.CertValidity) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, Engine } fails { kafka.Error, tls.CertWriteError, tls.ServerConfigError, std.Malformed } {
     connection(ca_key, name, validity, |mut client, mut broker| {
         let end = match try { talk(mut client, mut broker, 5000)? } {
             .Ok(_) => if client.is_ready() { "ready" } else { "waiting" },
@@ -147,7 +147,7 @@ priv fn meeting(ca_key: [u8; 32], name: str, validity: tls.CertValidity) -> str 
 }
 
 test "a broker is known by its certificate" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, BloodTls } {
         std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
         assert meeting(CA_KEY, "broker.test", days(50, 200))? == "ready"
         let failed = "SslAuthenticationException: SSL handshake failed: the certificate of the server"
@@ -159,7 +159,7 @@ test "a broker is known by its certificate" {
 }
 
 test "bytes pass in both directions, in any pieces, until the broker ends" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, BloodTls } {
         std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
         for size in [1u64, 7, 16_000, 1_000_000] {
             let said = connection(CA_KEY, "broker.test", days(50, 200), |mut client, mut broker| try {
@@ -185,7 +185,7 @@ test "bytes pass in both directions, in any pieces, until the broker ends" {
 }
 
 test "the end of a client is a proper end for the broker" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, BloodTls } {
         std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
         let trust = Trust.new(trust_in(authority(CA_KEY)?)?)?
         let broker = Broker.new("broker.test", days(50, 200))?
@@ -215,7 +215,7 @@ test "the end of a client is a proper end for the broker" {
 }
 
 test "what a client does when the bytes are wrong" {
-    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, BloodTls } {
         std.sys.Clock.sleep(std.time.millis(100 * 86_400_000))
         for (bytes, text) in [
             ("0000000400000001", "SslAuthenticationException: SSL handshake failed: what came is not TLS"),
@@ -249,7 +249,7 @@ test "what a client does when the bytes are wrong" {
 }
 
 test "a client with ssl configs that it cannot keep does not start" {
-    provide { std.sys.SystemFs, std.sys.TlsRoots.Empty } {
+    provide { std.sys.SystemFs, std.sys.TlsRoots.Empty, BloodTls } {
         for (name, value, words) in [
             ("ssl.enabled.protocols", "TLSv1.2", "It must have TLSv1.3. This client cannot do that"),
             ("ssl.protocol", "TLSv9", "Java itself does not have it"),
@@ -277,12 +277,14 @@ test "a client with ssl configs that it cannot keep does not start" {
 }
 
 test "without TLS the bytes stay as they are" {
-    let t = Tls.off()
-    let ready = t.is_ready()
-    let sent = try { t.send([1, 2])? }
-    let got = try { t.receive([3])? }
-    let (out, plain) = (t.take(), t.read())
-    let last = t.close()
-    assert ready && sent is .Ok(_) && got is .Ok(_)
-    assert (out, plain, last) == ([1u8, 2].to_vec(), [3u8].to_vec(), [])
+    provide { BloodTls } {
+        let t = Tls.off()
+        let ready = t.is_ready()
+        let sent = try { t.send([1, 2])? }
+        let got = try { t.receive([3])? }
+        let (out, plain) = (t.take(), t.read())
+        let last = t.close()
+        assert ready && sent is .Ok(_) && got is .Ok(_)
+        assert (out, plain, last) == ([1u8, 2].to_vec(), [3u8].to_vec(), [])
+    }
 }

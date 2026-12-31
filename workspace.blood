@@ -1,5 +1,5 @@
 Workspace {
-    members: ["kafka", "kafka/gen", "kafka/compare", "examples"]
+    members: ["kafka", "kafka/gen", "kafka/compare", "kafka/compare/main", "kafka/openssl", "kafka/openssl/compare", "examples"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

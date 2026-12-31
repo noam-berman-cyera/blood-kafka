@@ -1,6 +1,6 @@
 namespace kafka
 
-/// What a client needs of the machine it runs on, by one name. Its log is silent unless the program provides one.
+/// What a client needs of the machine it runs on, by one name. Its log is silent and its TLS is Blood's own unless the program provides others.
 pub layer Host = {
-    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.TlsRoots.Live, std.Log.Null
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.TlsRoots.Live, std.Log.Null, kafka.security.BloodTls
 }

@@ -1,0 +1,86 @@
+namespace kafka.security
+
+/// Refuses every connection with a text that says what it was asked, so that a test can see it.
+layer Pretended: Engine {
+    fn name() -> Option<str> { .Some("Pretend") }
+    fn check(t: Terms) fails { kafka.Error } {
+        let who = if t.identity is .Some(who) { "a key of ${who.key.len()} bytes and ${who.chain.len()} certificates" } else { "no key" }
+        fail kafka.Error { kind: .Kafka, message: "${std.text.join(t.versions, "+")}, suites [${std.text.join(t.suites, " ")}], ${if t.checks_name { "name" } else { "any name" }}, ${t.anchors.len()} trusted, $who" }
+    }
+    fn open(_t: Terms, _host: tls.ServerName) -> EngineConn fails { kafka.Error } { fail kafka.Error { kind: .Kafka, message: "not reached" } }
+    fn step(_c: EngineConn, mut _received: Vec<u8>, mut _outgoing: Vec<u8>) -> Option<Agreed> fails { tls.Error } { .None }
+    fn receive(_c: EngineConn, mut _received: Vec<u8>, mut _plain: Vec<u8>, mut _outgoing: Vec<u8>) -> tls.Opened fails { tls.Error } { .NeedMore }
+    fn send(_c: EngineConn, _plain: [u8], mut _outgoing: Vec<u8>) fails { tls.Error } {}
+    fn certificate_use(_c: EngineConn) -> CertificateUse { .NotAsked }
+    fn close_notify(move c: EngineConn, mut _outgoing: Vec<u8>) { let _ = EngineConn.end(move c) }
+    fn close(move c: EngineConn) { let _ = EngineConn.end(move c) }
+}
+
+/// What the engine is asked for these configs, beside a trusted certificate.
+priv fn asked(more: [(str, str)]) -> str needs { std.sys.Fs, std.sys.TlsRoots, Engine } fails { std.Malformed, tls.CertWriteError } {
+    let s = trust_in(authority(CA_KEY)?)?
+    for (name, value) in [("ssl.protocol", "TLSv1.3"), ("ssl.enabled.protocols", "TLSv1.2,TLSv1.3"), ("ssl.endpoint.identification.algorithm", "https"), ("ssl.trustmanager.algorithm", "PKIX"), ("ssl.keymanager.algorithm", "SunX509"), ("ssl.keystore.type", "JKS")] {
+        s.values.insert(name.clone(), value.clone())
+    }
+    for (name, value) in more { s.values.insert(name.clone(), value.clone()) }
+    match try { Trust.new(s)? } { .Ok(_) => "a client", .Err(e) => e.message }
+}
+
+test "another TLS is asked for what the configs say" {
+    provide { std.sys.SystemFs, std.sys.TlsRoots.Empty, Pretended } {
+        assert asked([])? == "TLSv1.2+TLSv1.3, suites [], name, 1 trusted, no key"
+        assert asked([("ssl.endpoint.identification.algorithm", ""), ("ssl.enabled.protocols", "TLSv1.2")])? == "TLSv1.2, suites [], any name, 1 trusted, no key"
+        // The versions as openssl_live.sh sees them in Java.
+        assert asked([("ssl.protocol", "TLSv1.2")])?.starts_with("TLSv1.2, suites []")
+        assert asked([("ssl.protocol", "TLSv1.2"), ("ssl.enabled.protocols", "")])?.starts_with("TLSv1.2, suites []")
+        assert asked([("ssl.protocol", "TLSv1.2"), ("ssl.cipher.suites", "TLS_AES_128_GCM_SHA256")])?.starts_with("TLSv1.2+TLSv1.3, suites [TLS_AES_128_GCM_SHA256]")
+        assert asked([("ssl.protocol", "TLSv1.2"), ("ssl.enabled.protocols", "TLSv1.3")])? == "Invalid value TLSv1.2 for configuration ssl.protocol: It leaves none of ssl.enabled.protocols"
+        assert asked([("ssl.enabled.protocols", "TLSv1.1")])?.starts_with("Invalid value TLSv1.1 for configuration ssl.enabled.protocols")
+    }
+}
+
+priv fn with(key: str, chain: str, password: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("ssl.keystore.type", "PEM"), ("ssl.keystore.key", key.clone()), ("ssl.keystore.certificate.chain", chain.clone())]
+    if !password.is_empty() { all.push(("ssl.key.password", password.clone())) }
+    all
+}
+
+test "a client certificate from PEM reaches the other TLS, and no error shows the key" {
+    provide { std.sys.SystemFs, std.sys.TlsRoots.Empty, Pretended } {
+        let key = std.text.from_utf8(tls.p256_pkcs8_pem(LEAF_KEY)?)?
+        let own = std.text.from_utf8(tls.cert_pem(tls.cert_leaf_p256("client.test", days(0, 9000), authority(CA_KEY)?, CA_KEY, LEAF_KEY, [2; 16])?))?
+        let secret = key.split("\n")[1].clone()
+        assert asked(with(key, own, ""))?.contains(", a key of ")
+        assert asked(with(key, own, ""))?.ends_with(" bytes and 1 certificates")
+        for (configs, why) in [
+            (with(own, own, ""), "No matching PRIVATE KEY entries in PEM file"), (with("$key$key", own, ""), "Expected one private key, but found 2"),
+            (with(key, key, ""), "No matching CERTIFICATE entries in PEM file"), (with(key, own, "do-not-show"), "ssl.key.password is set, but the private key is not encrypted"),
+        ] {
+            let said = asked(configs)?
+            assert said == "Invalid PEM keystore configs: $why"
+            assert !said.contains(secret) && !said.contains("do-not-show")
+        }
+    }
+}
+
+test "the keys in JKS and PKCS12 are those that Java finds" {
+    provide { std.sys.SystemFs } {
+    let checked: u64 = 0
+    for row in rows("security_keys.txt", "key")? {
+        let (name, kind, password, key_password, expected) = (row[1].clone(), row[2].clone(), row[3].clone(), row[4].clone(), row[6].clone())
+        let store = std.enc.hex_decode_vec(row[5])?
+        let got = match try { store_identity(kind, store, password, key_password)? } {
+            .Ok(who) => "key ${std.text.join([prints_of([part.clone()]) for part in who.chain], " ")}".replace("key ", "key ${prints_of([who.key.clone()])} ")
+            .Err(e) => {
+                assert !e.why.contains(password) && !e.why.contains(key_password)
+                e.why
+            }
+        }
+        checked += 1
+        if name == "two" { assert password == "other-one" || got == "it holds 2 private keys, and this client cannot choose between them" }
+        else if expected.starts_with("key ") { assert "$name: $got" == "$name: $expected" }
+        else { assert got.contains("password") }
+    }
+    assert checked == 9
+    }
+}

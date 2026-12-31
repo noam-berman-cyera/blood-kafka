@@ -1,12 +1,15 @@
 // Its messages are derived from Apache Kafka 4.4.0 (Apache License 2.0).
 /// TLS for a client: the `ssl.*` configs, and one connection as bytes in and bytes out.
 ///
-/// It stands on the package `tls`, which its authors call early and not reviewed. TLS 1.3 only.
+/// It stands on the package `tls`, which its authors call early and not reviewed, and which speaks TLS 1.3 only. A
+/// program that provides an `Engine` has that one instead.
 namespace kafka.security
 
 /// Whom a client trusts. One for all its connections.
 pub struct Trust {
     priv roots: tls.TrustStore
+    /// Set when the program has chosen another TLS than Blood's.
+    priv terms: Option<Terms>
     /// Certificates of the trust store that this client cannot use.
     pub skipped: u64
 }
@@ -22,7 +25,8 @@ const ENGINE_FACTORY: str = "org.apache.kafka.common.security.ssl.DefaultSslEngi
 
 /// The configs of a client whose security protocol is SSL or SASL_SSL, checked: what this client
 /// cannot do fails here, with the reason.
-pub fn Trust.new(s: Settings) -> Trust needs { std.sys.Fs, std.sys.TlsRoots } fails { kafka.Error } {
+pub fn Trust.new(s: Settings) -> Trust needs { std.sys.Fs, std.sys.TlsRoots, Engine } fails { kafka.Error } {
+    if Engine.name() is .Some(_) { return Trust.with_engine(s)? }
     check_key_store(s)?
     check_context(s)?
     check_versions(s)?
@@ -34,10 +38,7 @@ pub fn Trust.new(s: Settings) -> Trust needs { std.sys.Fs, std.sys.TlsRoots } fa
     if !std.text.eq_ignore_ascii_case(names, "https") { fail impossible("ssl.endpoint.identification.algorithm", names, "Only https compares the name of the broker with its certificate as this client always does") }
     if s.get("ssl.engine.factory.class") is .Some(class) && class != ENGINE_FACTORY { fail impossible("ssl.engine.factory.class", class, "Its value is the name of a Java class") }
     match trusted(s)? {
-        .None => {
-            let roots = tls.TrustStore.system() catch { e => fail kafka.Error { kind: .Kafka, message: "Failed to load the trusted certificates of this machine: ${tls_text(e)}" } }
-            Trust.of(move roots)?
-        }
+        .None => Trust.of(system_roots()?)?
         .Some(certificates) => {
             let roots = tls.TrustStore.new()
             let skipped: u64 = 0
@@ -49,10 +50,52 @@ pub fn Trust.new(s: Settings) -> Trust needs { std.sys.Fs, std.sys.TlsRoots } fa
     }
 }
 
+priv fn system_roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { kafka.Error } {
+    tls.TrustStore.system() catch { e => fail kafka.Error { kind: .Kafka, message: "Failed to load the trusted certificates of this machine: ${tls_text(e)}" } }
+}
+
+/// The same for a client whose program provides another TLS.
+priv fn Trust.with_engine(s: Settings) -> Trust needs { std.sys.Fs, std.sys.TlsRoots, Engine } fails { kafka.Error } {
+    let has_identity = has_key_store(s)?
+    check_context(s)?
+    let names = s.get("ssl.endpoint.identification.algorithm") ?? ""
+    if !names.is_empty() && !std.text.eq_ignore_ascii_case(names, "https") { fail impossible("ssl.endpoint.identification.algorithm", names, "It must be https or empty") }
+    if s.get("ssl.engine.factory.class") is .Some(class) && class != ENGINE_FACTORY { fail impossible("ssl.engine.factory.class", class, "Its value is the name of a Java class") }
+    let roots = tls.TrustStore.new()
+    let anchors: Vec<Vec<u8>> = match trusted(s)? {
+        .Some(certificates) => certificates
+        .None => {
+            roots = system_roots()?
+            [anchor.der.clone() for anchor in roots.anchors()]
+        }
+    }
+    if anchors.is_empty() { fail kafka.Error { kind: .Kafka, message: "The trust store has no certificate that this client can use" } }
+    let terms = Terms {
+        anchors, denied: roots.clone(), versions: engine_versions(s)?, suites: entries(s, "ssl.cipher.suites"), checks_name: !names.is_empty()
+        identity: if has_identity { .Some(identity(s)?) } else { .None }
+    }
+    Engine.check(terms)?
+    Trust { roots, terms: .Some(terms), skipped: 0 }
+}
+
+/// In Java, `ssl.protocol=TLSv1.2` brings no suites of TLS 1.3, so that version falls away even when it is enabled, unless `ssl.cipher.suites` names them.
+priv fn engine_versions(s: Settings) -> Vec<str> fails { kafka.Error } {
+    let versions = entries(s, "ssl.enabled.protocols")
+    for version in versions {
+        if version != "TLSv1.2" && version != "TLSv1.3" { fail impossible("ssl.enabled.protocols", std.text.join(versions, ","), "It can have only TLSv1.2 and TLSv1.3") }
+    }
+    let protocol = s.get("ssl.protocol") ?? ""
+    if protocol != "TLSv1.3" && protocol != "TLSv1.2" && protocol != "TLS" { fail impossible("ssl.protocol", protocol, "It must be TLSv1.3, TLSv1.2 or TLS") }
+    if versions.is_empty() { return if protocol == "TLSv1.2" { ["TLSv1.2"] } else { ["TLSv1.2", "TLSv1.3"] } }
+    if protocol != "TLSv1.2" || !entries(s, "ssl.cipher.suites").is_empty() { return versions }
+    if !versions.contains("TLSv1.2") { fail invalid_value("ssl.protocol", protocol, "It leaves none of ssl.enabled.protocols") }
+    ["TLSv1.2"]
+}
+
 priv fn Trust.of(move roots: tls.TrustStore) -> Trust fails { kafka.Error } {
     if roots.len() == 0 { fail kafka.Error { kind: .Kafka, message: "The trust store has no certificate that this client can use" } }
     let skipped = roots.skipped()
-    Trust { roots, skipped }
+    Trust { roots, terms: .None, skipped }
 }
 
 fn entries(s: Settings, name: str) -> Vec<str> {
@@ -77,6 +120,13 @@ priv fn check_context(s: Settings) fails { kafka.Error } {
 }
 
 priv fn check_key_store(s: Settings) fails { kafka.Error } {
+    if !has_key_store(s)? { return }
+    if s.get("ssl.keystore.key") is .Some(_) { fail no_client_certificate("ssl.keystore.key", "[hidden]") }
+    fail no_client_certificate("ssl.keystore.location", s.get("ssl.keystore.location") ?? "")
+}
+
+/// Whether the configs give the client a certificate, in one of the ways that Java takes.
+priv fn has_key_store(s: Settings) -> bool fails { kafka.Error } {
     let kind = s.get("ssl.keystore.type") ?? ""
     let path = s.get("ssl.keystore.location")
     let has_password = s.get("ssl.keystore.password") is .Some(_)
@@ -87,16 +137,16 @@ priv fn check_key_store(s: Settings) fails { kafka.Error } {
         if !has_chain { fail wrong_store("SSL private key is specified, but certificate chain is not specified.") }
         if path is .Some(_) { fail wrong_store("Both SSL key store location and separate private key are specified.") }
         if has_password { fail wrong_store("SSL key store password cannot be specified with PEM format, only key password may be specified.") }
-        fail no_client_certificate("ssl.keystore.key", "[hidden]")
+        return true
     }
     if has_chain { fail wrong_store("SSL certificate chain is specified, but private key is not specified") }
-    let .Some(place) = path else {
+    if path is .None {
         if has_password { fail wrong_store("SSL key store is not specified, but key store password is specified.") }
-        return
+        return false
     }
     if is_pem && has_password { fail wrong_store("SSL key store password cannot be specified with PEM format, only key password may be specified") }
     if !is_pem && !has_password { fail wrong_store("SSL key store is specified, but key store password is not specified.") }
-    fail no_client_certificate("ssl.keystore.location", place)
+    true
 }
 
 priv fn no_client_certificate(name: str, value: str) -> kafka.Error { impossible(name, value, "TLS here has no certificate of the client") }
@@ -122,6 +172,8 @@ layer GivenRoots(certificates: Vec<Vec<u8>>): std.sys.TlsRoots {
 linear enum TlsState {
     Greeting { hs: tls.TlsHandshake }
     Open { session: tls.Session }
+    /// A connection of the `Engine`.
+    Other { conn: EngineConn, versions: str, is_open: bool }
     Off
     Ended
 }
@@ -136,18 +188,26 @@ pub linear struct Tls {
     /// Nothing of the application has come yet. Java treats a failure until then as one of who we are.
     priv is_new: bool
     priv has_ended: bool
-    priv suite: Option<tls.CipherSuite>
+    priv agreed: Option<Agreed>
 }
 
 /// Starts a handshake: `take` has its first bytes. `host` is the name that the client was given, or
 /// that a broker gave for itself, and its certificate must have it.
-pub fn Trust.connect(t: Trust, host: str) -> Tls needs { std.sys.Clock, std.sys.Random } fails { kafka.Error } {
+pub fn Trust.connect(t: Trust, host: str) -> Tls needs { std.sys.Clock, std.sys.Random, Engine } fails { kafka.Error } {
     let name = tls.ServerName.parse(host) catch { _ => fail kafka.Error { kind: .SslAuthentication, message: "SSL handshake failed: $host is not a name that a certificate can have" } }
+    if t.terms is .Some(terms) {
+        let conn = Engine.open(terms, name)?
+        return begun(.Other { conn: move conn, versions: std.text.join(terms.versions, " and "), is_open: false })?
+    }
     let bytes = std.sys.Random.bytes(32) catch { e => fail kafka.Error { kind: .Kafka, message: "No random bytes from the system: $e" } }
     let seed: [u8; 32] = [0; 32]
     for i in 0..32u64 { seed[i] = bytes[i] }
     let hs = tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots: t.roots.clone() }, seed, std.sys.Clock.wall())
-    let tls = Tls { state: .Greeting { hs: move hs }, received: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), is_new: true, has_ended: false, suite: .None }
+    begun(.Greeting { hs: move hs })?
+}
+
+priv fn begun(move state: TlsState) -> Tls needs { Engine } fails { kafka.Error } {
+    let tls = Tls { state: move state, received: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), is_new: true, has_ended: false, agreed: .None }
     match try { tls.receive([])? } {
         .Ok(_) => move tls
         .Err(e) => {
@@ -160,12 +220,12 @@ pub fn Trust.connect(t: Trust, host: str) -> Tls needs { std.sys.Clock, std.sys.
 /// A connection without TLS: what goes in comes out as it is. The owner of the socket then has one way
 /// to work for every security protocol.
 pub fn Tls.off() -> Tls {
-    Tls { state: .Off, received: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), is_new: false, has_ended: false, suite: .None }
+    Tls { state: .Off, received: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), is_new: false, has_ended: false, agreed: .None }
 }
 
 /// Bytes of the socket. A failure ends the connection. Kind `SslAuthentication` is one that Java
 /// does not try again; `Disconnect` is a lost connection.
-pub fn Tls.receive(mut t: Tls, bytes: [u8]) fails { kafka.Error } {
+pub fn Tls.receive(mut t: Tls, bytes: [u8]) needs { Engine } fails { kafka.Error } {
     if t.state is .Off {
         t.plain.push_bytes(bytes)
         return
@@ -178,7 +238,7 @@ pub fn Tls.receive(mut t: Tls, bytes: [u8]) fails { kafka.Error } {
         .Greeting { hs } => match try { hs.step(mut t.received, mut t.outgoing)? } {
             .Ok(.NeedMore { hs: next }) => t.become(.Greeting { hs: move next })
             .Ok(.Established { session, peer }) => {
-                t.suite = .Some(peer.suite)
+                t.agreed = .Some(Agreed { suite: suite_name(peer.suite), version: "TLSv1.3" })
                 t.become(.Open { session: move session })
                 t.open_records()?
             }
@@ -188,11 +248,50 @@ pub fn Tls.receive(mut t: Tls, bytes: [u8]) fails { kafka.Error } {
             t.become(.Open { session: move session })
             t.open_records()?
         }
+        .Other { conn, versions, is_open } => t.receive_other(move conn, move versions, is_open)?
         .Off => {}
     }
 }
 
-priv fn Tls.open_records(mut t: Tls) fails { kafka.Error } {
+priv fn Tls.receive_other(mut t: Tls, move conn: EngineConn, move versions: str, is_open: bool) needs { Engine } fails { kafka.Error } {
+    let received = std.mem.replace<std.bytes.Bytes>(mut t.received, std.bytes.Bytes.new()).into_vec()
+    let (plain, outgoing): (Vec<u8>, Vec<u8>) = ([], [])
+    let is_open = is_open
+    let result = try {
+        if !is_open && Engine.step(conn, mut received, mut outgoing)? is .Some(agreed) {
+            t.agreed = .Some(agreed)
+            is_open = true
+        }
+        while is_open {
+            match Engine.receive(conn, mut received, mut plain, mut outgoing)? {
+                .NeedMore => break
+                .PeerClosed => {
+                    t.has_ended = true
+                    break
+                }
+                .Data | .Handled => {}
+            }
+        }
+    }
+    t.received = std.bytes.Bytes.from_vec(received)
+    t.outgoing.push_bytes(outgoing)
+    if !plain.is_empty() {
+        t.is_new = false
+        t.plain.push_bytes(plain)
+    }
+    let .Err(e) = result else {
+        t.become(.Other { conn: move conn, versions, is_open })
+        return
+    }
+    let used = Engine.certificate_use(conn)
+    Engine.close(move conn)
+    let why = engine_text(e, versions, used)
+    if !is_open { fail if is_lost(e) { lost("SSL handshake status CLOSED during handshake UNWRAP") } else { kafka.Error { kind: .SslAuthentication, message: "SSL handshake failed: $why" } } }
+    if t.is_new { fail kafka.Error { kind: .SslAuthentication, message: "Failed to process post-handshake messages: $why" } }
+    fail lost(why)
+}
+
+priv fn Tls.open_records(mut t: Tls) needs { Engine } fails { kafka.Error } {
     match std.mem.replace<TlsState>(mut t.state, .Ended) {
         .Open { session } => {
             let result = try { read_all(mut session, mut t.received, mut t.plain, mut t.outgoing)? }
@@ -225,10 +324,11 @@ priv fn read_all(mut session: tls.Session, mut received: std.bytes.Bytes, mut pl
     false
 }
 
-fn Tls.become(mut t: Tls, move state: TlsState) { end_state(std.mem.replace<TlsState>(mut t.state, move state)) }
+fn Tls.become(mut t: Tls, move state: TlsState) needs { Engine } { end_state(std.mem.replace<TlsState>(mut t.state, move state)) }
 
-priv fn end_state(move state: TlsState) {
+priv fn end_state(move state: TlsState) needs { Engine } {
     match state {
+        .Other { conn, .. } => Engine.close(move conn)
         .Open { session } => session.abort()
         .Greeting { hs } => { let _ = hs.abort() }
         .Off | .Ended => {}
@@ -242,19 +342,22 @@ pub fn Tls.take(mut t: Tls) -> Vec<u8> { std.mem.replace<std.bytes.Bytes>(mut t.
 pub fn Tls.read(mut t: Tls) -> Vec<u8> { std.mem.replace<std.bytes.Bytes>(mut t.plain, std.bytes.Bytes.new()).into_vec() }
 
 /// The handshake is done: `send` works from now on.
-pub fn Tls.is_ready(t: Tls) -> bool { t.state is .Open { .. } || t.state is .Off }
+pub fn Tls.is_ready(t: Tls) -> bool { t.state is .Open { .. } || t.state is .Off || t.state is .Other { is_open: true, .. } }
 
-/// The cipher that both sides agreed on, by the name that Java gives it.
-pub fn Tls.cipher(t: Tls) -> Option<str> {
-    let .Some(suite) = t.suite else { return .None }
-    .Some(match suite { .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256", .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384", .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256" })
+/// The cipher and the version that both sides agreed on.
+pub fn Tls.agreed(t: Tls) -> Option<Agreed> { t.agreed.clone() }
+
+priv fn suite_name(suite: tls.CipherSuite) -> str {
+    match suite { .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256", .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384", .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256" }
 }
 
 /// The peer closed the connection in the proper way. What it sent before is still in `read`.
 pub fn Tls.has_ended(t: Tls) -> bool { t.has_ended }
 
+const NOT_OPEN: str = "The handshake is not done, or the connection has ended"
+
 /// Encrypts bytes of the application for `take`.
-pub fn Tls.send(mut t: Tls, plain: [u8]) fails { kafka.Error } {
+pub fn Tls.send(mut t: Tls, plain: [u8]) needs { Engine } fails { kafka.Error } {
     if t.state is .Off {
         t.outgoing.push_bytes(plain)
         return
@@ -266,36 +369,64 @@ pub fn Tls.send(mut t: Tls, plain: [u8]) fails { kafka.Error } {
             t.become(.Open { session: move session })
             if result is .Err(e) { fail lost(tls_text(e)) }
         }
+        .Other { conn, versions, is_open } => {
+            let sealed: Vec<u8> = []
+            let why = if !is_open { NOT_OPEN } else { try { Engine.send(conn, plain, mut sealed)?; "" } catch { e => tls_text(e) } }
+            t.become(.Other { conn: move conn, versions, is_open })
+            if !why.is_empty() { fail lost(why) }
+            t.outgoing.push_bytes(sealed)
+        }
         other => {
             t.become(move other)
-            fail lost("The handshake is not done, or the connection has ended")
+            fail lost(NOT_OPEN)
         }
     }
 }
 
 /// Ends the connection. The bytes, if any, go to the socket before it closes: with TLS they tell the
 /// peer that nothing follows.
-pub fn Tls.close(move t: Tls) -> Vec<u8> {
+pub fn Tls.close(move t: Tls) -> Vec<u8> needs { Engine } {
     let Tls { state, outgoing, .. } = t
     match state {
         .Open { session } => session.close_notify(mut outgoing)
+        .Other { conn, .. } => {
+            let last: Vec<u8> = []
+            Engine.close_notify(move conn, mut last)
+            outgoing.push_bytes(last)
+        }
         other => end_state(move other)
     }
     outgoing.into_vec()
 }
 
 /// Ends a connection whose socket is gone.
-pub fn Tls.drop(move t: Tls) {
+pub fn Tls.drop(move t: Tls) needs { Engine } {
     let Tls { state, .. } = t
     end_state(move state)
 }
 
 priv fn lost(why: str) -> kafka.Error { kafka.Error { kind: .Disconnect, message: why.clone() } }
 
+priv fn is_lost(e: tls.Error) -> bool { e is .Alert { code: 0, .. } | .Alert { code: 90, .. } | .Truncated { .. } | .Io { .. } }
+
 priv fn handshake_error(e: tls.Error) -> kafka.Error {
+    if is_lost(e) { lost("SSL handshake status CLOSED during handshake UNWRAP") } else { kafka.Error { kind: .SslAuthentication, message: "SSL handshake failed: ${tls_text(e)}" } }
+}
+
+/// The alerts by which a server refuses the certificate of a client, or that there is none: handshake_failure, those
+/// about certificates, unknown_ca, access_denied, decrypt_error and certificate_required.
+priv fn is_about_certificates(alert: u8) -> bool { alert >= 40 && alert <= 46 || alert == 48 || alert == 49 || alert == 51 || alert == 116 }
+
+priv fn engine_text(e: tls.Error, versions: str, used: CertificateUse) -> str {
     match e {
-        .Alert { code: 0, .. } | .Alert { code: 90, .. } | .Truncated { .. } | .Io { .. } => lost("SSL handshake status CLOSED during handshake UNWRAP")
-        _ => kafka.Error { kind: .SslAuthentication, message: "SSL handshake failed: ${tls_text(e)}" }
+        .Alert { code: 70, .. } | .Protocol { rule: .VersionDowngrade, .. } => "the server and this client have no version of TLS in common: this client may use $versions"
+        .Alert { code, .. } if is_about_certificates(code) => match used {
+            .NotAsked => tls_text(e)
+            .Absent => "the server wants a certificate of the client, and ssl.keystore.* gives none (alert $code)"
+            .Withheld => "the server wants a certificate of the client, and accepts none from the authority that signed this client's (alert $code)"
+            .Shown => "the server refuses the certificate of this client (alert $code)"
+        }
+        _ => tls_text(e)
     }
 }
 

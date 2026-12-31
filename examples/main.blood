@@ -4,7 +4,7 @@ namespace examples
 
 const NAMES: Vec<str> = ["hello", "typed", "many", "layers", "failures", "transactions", "group", "positions", "pattern", "shutdown", "share", "admin", "metrics", "secure"]
 
-pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads } {
+pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } {
     let args = std.os.args()
     if args.len() < 2 || !NAMES.contains(args[0]) || (args[0] == "secure") != (args.len() == 3) {
         std.sys.Stdio.eprintln("usage: <example> <broker>, or secure <broker> <file of settings>. The examples: ${std.text.join(NAMES, ", ")}")
