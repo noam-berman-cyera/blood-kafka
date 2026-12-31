@@ -14,16 +14,16 @@ fn memory(names: [str]) -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> 
 }
 
 /// Five records in one batch.
-fn write(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
-    provide { kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("enable.metrics.push", "false")]) } {
+fn write(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host } fails { kafka.Error } {
+    provide { kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("linger.ms", "60000"), ("enable.metrics.push", "false")])) } {
         for i in 0..5 { kafka.Producer.send(kafka.Record { topic: "a.b", value: .Some(std.bytes.of_str("value$i")), timestamp: .Some(1000) })?.forget() }
         kafka.Producer.flush()
     }
 }
 
 /// -3 when there is no such metric.
-fn of(all: [(kafka.metrics.Name, kafka.metrics.Value)], name: str, tag: str) -> f64 {
-    for one in all { if one.0.name == name && (tag == "" || one.0.tags.any({ t => t.1 == tag })) { return match one.1 {
+fn of(all: kafka.Metrics, name: str, tag: str) -> f64 {
+    for one in all.all { if one.0.name == name && (tag == "" || one.0.tags.any({ t => t.1 == tag })) { return match one.1 {
         .Number(n) => n
         .Whole(n) => n.to_f64()
         .Text(_) => -2.0
@@ -31,9 +31,9 @@ fn of(all: [(kafka.metrics.Name, kafka.metrics.Value)], name: str, tag: str) -> 
     -3.0
 }
 
-fn numbers(all: [(kafka.metrics.Name, kafka.metrics.Value)], names: [str], tag: str) -> str { std.text.join(names.to_vec().map({ n => "${of(all, n, tag)}".replace(".0", "") }), " ") }
+fn numbers(all: kafka.Metrics, names: [str], tag: str) -> str { std.text.join(names.to_vec().map({ n => "${of(all, n, tag)}".replace(".0", "") }), " ") }
 
-fn tp() -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: "a.b", partition: 0 } }
+fn tp() -> kafka.TopicPartition { kafka.TopicPartition { topic: "a.b", partition: 0 } }
 
 fn failure_of_id(wait_ms: i64) -> str needs { kafka.Consumer } {
     let _ = kafka.Consumer.client_instance_id(wait_ms) catch { e => return "${e.kind.name()}: ${e.message}" }
@@ -41,13 +41,13 @@ fn failure_of_id(wait_ms: i64) -> str needs { kafka.Consumer } {
 }
 
 test "a consumer counts records, bytes and how far behind it is" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
         for protocol in protocols() {
             let settings: Vec<(str, str)> = [("group.protocol", protocol.clone()), ("client.id", "c"), ("max.poll.records", "2"), ("auto.offset.reset", "earliest")]
-            provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
                 let m = kafka.Consumer.metrics()
                 std.test.assert_eq_str(protocol, numbers(m, ["last-poll-seconds-ago", "records-lag", "records-consumed-total"], ""), "-1 -3 0")
                 kafka.Consumer.assign([tp()])?
@@ -66,10 +66,10 @@ test "a consumer counts records, bytes and how far behind it is" {
                 let ratio = of(m, "poll-idle-ratio-avg", "")
                 assert ratio > 0.0 && ratio <= 1.0
                 assert of(m, "application-event-queue-size", "") == (if protocol == "classic" { -3.0 } else { 0.0 })
-                kafka.Consumer.assign([kafka.cluster.TopicPartition { topic: "empty", partition: 0 }])?
+                kafka.Consumer.assign([kafka.TopicPartition { topic: "empty", partition: 0 }])?
                 let _ = kafka.Consumer.poll<Option<str>, str>(50)?
                 std.test.assert_eq_str(protocol, numbers(kafka.Consumer.metrics(), ["records-lag", "records-lead", "preferred-read-replica", "records-consumed-total"], "a.b"), "-3 -3 -3 5")
-                kafka.Consumer.close(.None, .Default)?
+                kafka.Consumer.close()?
                 std.test.assert_eq_str(protocol, numbers(kafka.Consumer.metrics(), ["count", "records-consumed-total"], ""), "1 -3")
             }
         }
@@ -83,14 +83,14 @@ fn text(push: kafka.messages.PushTelemetryRequest) -> str fails { kafka.records.
 }
 
 test "brokers that want to know get a consumer's metrics, the last ones at the end" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = memory(["org.apache.kafka.consumer", "org.apache.kafka.my.app"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
         for protocol in protocols() {
             let all: Vec<kafka.messages.PushTelemetryRequest> = []
             let settings: Vec<(str, str)> = [("group.protocol", protocol.clone()), ("client.rack", "r1"), ("auto.offset.reset", "earliest")]
-            provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
                 let own = kafka.metrics.Name { name: "seen", group: "my-app-metrics", tags: [] }
                 kafka.Consumer.register_metric(own, .Total)
                 kafka.Consumer.record_metric(own, 3.0)
@@ -106,7 +106,7 @@ test "brokers that want to know get a consumer's metrics, the last ones at the e
                 assert all.len() > 0 && !all[0].terminating && kafka.Consumer.client_instance_id(0)?.is_some()
                 let said = text(all[0])?
                 assert said.contains("client_rack") && said.contains("r1") && said.contains("org.apache.kafka.my.app.seen") && said.contains("org.apache.kafka.consumer.fetch.manager.fetch.total")
-                kafka.Consumer.close(.None, .Default)?
+                kafka.Consumer.close()?
                 assert failure_of_id(0) == "nothing"
             }
             let rest = pushes(broker)
@@ -116,13 +116,13 @@ test "brokers that want to know get a consumer's metrics, the last ones at the e
 }
 
 test "a consumer without telemetry has no id" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = memory(["*"])
         defer std.sync.Shared.release_mutex(move broker)
         write(broker)?
         for protocol in protocols() {
             let settings: Vec<(str, str)> = [("group.protocol", protocol.clone()), ("auto.offset.reset", "earliest"), ("enable.metrics.push", "false")]
-            provide { kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
                 assert failure_of_id(-1) == "IllegalStateException: Telemetry is not enabled. Set config `enable.metrics.push` to `true`."
                 kafka.Consumer.assign([tp()])?
                 let _ = kafka.Consumer.poll<Option<str>, str>(200)?
@@ -133,16 +133,16 @@ test "a consumer without telemetry has no id" {
 }
 
 test "the new protocol goes on looking for its coordinator when no broker lets it in" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = memory([])
         defer std.sync.Shared.release_mutex(move broker)
         std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })
-        provide { kafka.Consumer.Memory(broker, [("group.protocol", "consumer"), ("group.id", "g")]), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of([("group.protocol", "consumer"), ("group.id", "g")])) } {
             let _ = std.sync.Latch.new(1).wait_timeout(std.time.millis(300))
             // Nothing is kept for the first poll to fail with: the brokers may let the client in until then.
             std.test.assert_eq_str("", numbers(kafka.Consumer.metrics(), ["unsent-requests-queue-size", "background-event-queue-size"], ""), "1 0")
             let begun = kafka.net.now_ms()
-            kafka.Consumer.close(.None, .Default)?
+            kafka.Consumer.close()?
             assert kafka.net.now_ms() - begun < 5000
         }
     }

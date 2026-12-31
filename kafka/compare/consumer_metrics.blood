@@ -5,7 +5,10 @@ priv const STEP_MS: i64 = 5000
 priv const DOTTED: str = "a.b"
 priv const ODD: str = "odd"
 
-layer Agrees: kafka.consumer.Listener {}
+layer Agrees: kafka.Consumer needs { kafka.Consumer } {
+    fn rebalanced(_change: kafka.consumer.Change) -> bool fails { kafka.Error } { true }
+    ..
+}
 
 pub fn consumer_metrics(port: u16, prefix: str, protocol: str, what: str, more: Vec<(str, str)>) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error, std.sys.IoError } {
     let is_alone = what == "alone"
@@ -16,7 +19,7 @@ pub fn consumer_metrics(port: u16, prefix: str, protocol: str, what: str, more: 
     if !is_alone { settings.push(("group.id", "${prefix}g")) }
     if protocol == "classic" { settings.push(("heartbeat.interval.ms", "500")) }
     for one in more { settings.push(one.clone()) }
-    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.consumer.Commits.None, kafka.consumer.Interceptors.None, Agrees } { provide { kafka.Consumer.Live(settings) } {
+    provide { kafka.Consumer.Live(kafka.Consumer.Config.of(settings)), Agrees } {
         try {
             let own = kafka.metrics.Name { name: "seen", group: "my-app-metrics", tags: [("kind", "x")] }
             kafka.Consumer.register_metric(own, .Total)
@@ -26,16 +29,16 @@ pub fn consumer_metrics(port: u16, prefix: str, protocol: str, what: str, more: 
             if !is_alone {
                 kafka.Consumer.subscribe([DOTTED, ODD])?
                 poll_on()?
-                kafka.Consumer.commit_sync(.None, .None)?
-                let _ = kafka.Consumer.committed(kafka.Consumer.assignment()?, .None)?
+                kafka.Consumer.commit()?
+                let _ = kafka.Consumer.committed(kafka.Consumer.assignment()?)?
                 print_step("group")?
                 kafka.Consumer.subscribe([DOTTED])?
                 poll_on()?
                 print_step("less")?
                 kafka.Consumer.unsubscribe()?
             }
-            kafka.Consumer.assign([kafka.cluster.TopicPartition { topic: ODD, partition: 0 }])?
-            kafka.Consumer.seek_to_beginning([])?
+            kafka.Consumer.assign([kafka.partition(ODD, 0)])?
+            kafka.Consumer.seek_to_beginning()?
             poll_on()?
             print_step("assigned")?
             std.sys.Stdio.eprintln("id ${kafka.Consumer.client_instance_id(10_000)?.is_some()}")
@@ -46,38 +49,37 @@ pub fn consumer_metrics(port: u16, prefix: str, protocol: str, what: str, more: 
             }
             e => std.sys.Stdio.eprintln("$e")
         }
-        kafka.Consumer.close(.None, .Default)?
+        kafka.Consumer.close()?
         print_step("closed")?
         let id = kafka.Consumer.client_instance_id(0) catch { e => {
             std.sys.Stdio.eprintln("${e.kind.name()}: ${e.message}")
             return
         } }
         std.sys.Stdio.eprintln("id ${id.is_some()}")
-    } }
+    }
 }
 
 /// What a client that the brokers do not let in says of its group.
-priv fn ask_group() needs { kafka.Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors, std.sys.Stdio } {
-    let odd = kafka.cluster.TopicPartition { topic: ODD, partition: 0 }
-    kafka.Consumer.commit_sync(.Some([(odd.clone(), kafka.consumer.OffsetAndMetadata { offset: 1 })]), .Some(1000)) catch { e => std.sys.Stdio.eprintln("${e.kind.name()}: ${e.message}") }
+priv fn ask_group() needs { kafka.Consumer, std.sys.Stdio } {
+    let odd = kafka.partition(ODD, 0)
+    kafka.Consumer.commit_offsets([(odd.clone(), kafka.CommittedOffset { offset: 1 })], .Some(1000)) catch { e => std.sys.Stdio.eprintln("${e.kind.name()}: ${e.message}") }
     let known = try { kafka.Consumer.committed([odd], .Some(1000))? }
     if known is .Err(e) { std.sys.Stdio.eprintln("${e.kind.name()}: ${e.message}") }
 }
 
 /// Goes past the record that is no number after it failed twice.
-priv fn poll_on() needs { kafka.Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors, std.sys.Stdio } fails { kafka.Error } {
+priv fn poll_on() needs { kafka.Consumer, std.sys.Stdio } fails { kafka.Error } {
     let until = kafka.net.now_ms() + STEP_MS
     let seen = 0u64
     let failed = 0i32
-    let tp = kafka.cluster.TopicPartition { topic: ODD, partition: 0 }
     while kafka.net.now_ms() < until {
         let got = try { kafka.Consumer.poll<str, i32>(330)?.records.len() }
         match got {
             .Ok(n) => seen += n
             .Err(e) => {
-                if e.kind != .RecordDeserialization { fail e.clone() }
+                let .Some(bad) = e.bad_record() else { fail e.clone() }
                 failed += 1
-                if failed == 2 { kafka.Consumer.seek(tp, kafka.Consumer.position(tp, .None)? + 1)? }
+                if failed == 2 { kafka.Consumer.skip(bad)? }
             }
         }
     }
@@ -86,7 +88,7 @@ priv fn poll_on() needs { kafka.Consumer, kafka.consumer.Listener, kafka.consume
 
 priv fn print_step(step: str) needs { kafka.Consumer, std.sys.Stdio } fails { std.sys.IoError } {
     let lines: Vec<str> = []
-    for (name, value) in kafka.Consumer.metrics() {
+    for (name, value) in kafka.Consumer.metrics().all {
         let tags = name.tags.filter({ t => t.0 != "client-id" }).map({ t => "${t.0}=${t.1}" })
         tags.sort()
         lines.push("$step\t${name.group}\t${name.name}\t{${std.text.join(tags, ", ")}}\t$value\n")

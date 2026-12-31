@@ -1,10 +1,10 @@
 namespace kafka.assign
 
-priv fn some_partitions(mut d: kafka.javarandom.Dice) -> Vec<TopicPartition> {
-    let all: Vec<TopicPartition> = []
+priv fn some_partitions(mut d: kafka.javarandom.Dice) -> Vec<kafka.TopicPartition> {
+    let all: Vec<kafka.TopicPartition> = []
     for _ in 0..d.below(8) {
         let topic = "t${d.below(4)}"
-        all.push(TopicPartition { topic, partition: d.below(300).to_i32() })
+        all.push(kafka.TopicPartition { topic, partition: d.below(300).to_i32() })
     }
     all
 }
@@ -31,7 +31,7 @@ priv fn damaged(mut d: kafka.javarandom.Dice, made: Vec<u8>) -> Vec<u8> {
 
 priv fn shown_data(data: Option<Vec<u8>>) -> str { if data is .Some(bytes) { "x${std.enc.hex_str(bytes)}" } else { "-" } }
 
-priv fn shown_partitions(all: Vec<TopicPartition>) -> str {
+priv fn shown_partitions(all: Vec<kafka.TopicPartition>) -> str {
     let out = "["
     for tp in all { out.push("${kafka.javarandom.hex(hash_of_partition(tp.topic, tp.partition))},") }
     out.push("]")

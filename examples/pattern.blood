@@ -1,43 +1,36 @@
 namespace examples
 
 /// Reads every topic whose name matches, also one that is made later.
-fn pattern(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    let settings: Vec<(str, str)> = [
-        ("bootstrap.servers", broker.clone())
-        ("group.id", topic.clone())
-        ("group.protocol", "consumer")
-        ("auto.offset.reset", "earliest")
-        ("metadata.max.age.ms", "500")
-    ]
+fn pattern(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    let config = kafka.Consumer.Config {
+        bootstrap_servers: [broker.clone()], group_id: topic.clone(), group_protocol: .Consumer
+        auto_offset_reset: .Earliest, metadata_max_age_ms: 500
+    }
     let later = "$topic-later"
     provide {
-        kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())])
-        kafka.Producer.Live([("bootstrap.servers", broker.clone())])
-        kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?)
-        kafka.Consumer.Live(settings)
-        kafka.consumer.NoCalls
+        kafka.admin.Live(kafka.admin.Config { bootstrap_servers: [broker.clone()] })
+        kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] })
+        kafka.Consumer.Live(config)
     } {
         // The client looks for topics each time it asks for metadata. With `subscribe_re2j` and the new group protocol
         // the broker looks for them, and does so at most every 10 seconds.
         kafka.Consumer.subscribe_matching("$topic.*")?
-        let _ = kafka.Producer.send(kafka.record(topic, "a", "in the first topic")?)?.get()?
+        let _ = kafka.Producer.write(kafka.record(topic, "a", "in the first topic")?)?
         read_one()?
 
-        create(later, 1)?
+        kafka.admin.create_topics([kafka.admin.NewTopic.of(later)]).check()?
         defer { let _ = kafka.admin.delete_topics([later.clone()]) }
-        let _ = kafka.Producer.send(kafka.record(later, "b", "in the topic that came later")?)?.get()?
+        let _ = kafka.Producer.write(kafka.record(later, "b", "in the topic that came later")?)?
         read_one()?
         // Before the topics are deleted: a consumer that cannot commit any more tries for 30 seconds, as in Java.
-        kafka.Consumer.close(.None, .Default)?
+        kafka.Consumer.close()?
     }
 }
 
-fn read_one() needs { kafka.Consumer, kafka.consumer.NoCalls, std.sys.Stdio } fails { kafka.Error } {
-    let is_read = false
-    while !is_read {
-        for r in kafka.Consumer.poll<str, str>(1000)?.records {
-            say("${r.topic}: ${r.value}")
-            is_read = true
-        }
+fn read_one() needs { kafka.Consumer, std.sys.Stdio } fails { kafka.Error } {
+    loop {
+        let got = kafka.Consumer.poll<str, str>()?
+        for r in got.records { println("${r.topic}: ${r.value}") }
+        if !got.is_empty() { return }
     }
 }

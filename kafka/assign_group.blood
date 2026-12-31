@@ -134,7 +134,7 @@ fn Group.answer(g: Group, order: [u64], held: Vec<Vec<At>>) -> Vec<Assigned> {
     [
         Assigned {
             member: g.ids[m].clone()
-            assignment: Assignment { partitions: [TopicPartition { topic: g.topics[at.topic].clone(), partition: at.partition } for at in held[m]] }
+            assignment: Assignment { partitions: [kafka.TopicPartition { topic: g.topics[at.topic].clone(), partition: at.partition } for at in held[m]] }
         } for m in g.walk_again(order, walk())
     ]
 }

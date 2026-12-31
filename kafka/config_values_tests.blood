@@ -1,0 +1,75 @@
+namespace kafka
+
+priv fn at(settings: [(str, str)], name: str) -> str {
+    for (key, value) in settings { if key == name { return value.clone() } }
+    "nothing"
+}
+
+test "a config without a field sets nothing" {
+    assert Producer.Config {}.settings().len() == 0
+    assert Consumer.Config {}.settings().len() == 0
+    assert ShareConsumer.Config {}.settings().len() == 0
+    assert kafka.admin.Config {}.settings().len() == 0
+}
+
+test "the defaults of the fields are those of Kafka" {
+    let p = kafka.config.Settings.producer([("bootstrap.servers", "a:1")])?
+    let d = Producer.Config {}
+    assert p.long("linger.ms") == d.linger_ms && p.long("buffer.memory") == d.buffer_memory && p.int("delivery.timeout.ms").to_i64() == d.delivery_timeout_ms
+    assert p.text("acks") == "-1" && p.text("compression.type") == d.compression_type.setting() && p.text("metrics.recording.level") == d.metrics_recording_level.setting()
+    assert p.text("client.dns.lookup") == d.client_dns_lookup.setting() && p.text("metadata.recovery.strategy") == d.metadata_recovery_strategy.setting()
+    let c = kafka.config.Settings.consumer([("bootstrap.servers", "a:1"), ("group.id", "g")])?
+    let e = Consumer.Config {}
+    assert c.text("group.protocol") == e.group_protocol.setting() && c.text("isolation.level") == e.isolation_level.setting() && c.text("auto.offset.reset") == e.auto_offset_reset.setting()
+    assert c.list("partition.assignment.strategy") == e.partition_assignment_strategy.map({ s => s.class_name() })
+    assert c.int("max.poll.records") == e.max_poll_records && c.bool("enable.auto.commit") == e.enable_auto_commit
+}
+
+test "fields become settings that the client reads" {
+    let p = Producer.Config { bootstrap_servers: ["a:1", "b:2"], acks: .Leader, compression_type: .Zstd, enable_idempotence: .Some(false), linger_ms: 10, client_id: "me" }.settings()
+    let read = kafka.config.Settings.producer(p)?
+    assert read.bootstrap().len() == 2 && read.text("acks") == "1" && read.text("compression.type") == "zstd"
+    assert !read.bool("enable.idempotence") && read.long("linger.ms") == 10 && read.text("client.id") == "me"
+
+    let c = Consumer.Config { bootstrap_servers: ["a:1"], group_id: "g", auto_offset_reset: .ByDuration { seconds: 90, nanos: 5 }, partition_assignment_strategy: [.Sticky], isolation_level: .ReadCommitted }.settings()
+    assert at(c, "auto.offset.reset") == "by_duration:PT90.000000005S"
+    let seen = kafka.config.Settings.consumer(c)?
+    assert seen.offset_reset() == .ByDuration { seconds: 90, nanos: 5 }
+    assert kafka.assign.strategies(seen.list("partition.assignment.strategy"))? == [.Sticky]
+    assert seen.text("isolation.level") == "read_committed"
+
+    let s = ShareConsumer.Config { bootstrap_servers: ["a:1"], group_id: "g", share_acknowledgement_mode: .Explicit, share_acquire_mode: .RecordLimit }.settings()
+    let shared = kafka.config.Settings.share_consumer(s)?
+    assert shared.text("share.acknowledgement.mode") == "explicit" && shared.text("share.acquire.mode") == "record_limit"
+}
+
+test "properties win over fields" {
+    let p = Producer.Config { linger_ms: 10, properties: [("linger.ms", "20"), ("my.own", "x")] }.settings()
+    assert p == [("linger.ms", "20"), ("my.own", "x")]
+}
+
+test "a name and a password come through the login text as they are" {
+    for word in ["secret", "with \"quotes\" and \\ slashes; and = signs", "two\nlines\r", "ünicode"] {
+        let login: Sasl = .ScramSha512 { username: word.clone(), password: std.Redacted.new("$word!") }
+        let s: Security = .SaslPlaintext { sasl: login }
+        let module = kafka.security.parse_jaas(at(s.settings(), "sasl.jaas.config"))?[0]
+        assert module.name == kafka.security.SCRAM_LOGIN_MODULE
+        assert module.options.lookup("username") == .Some(word.clone()) && module.options.lookup("password") == .Some("$word!")
+    }
+}
+
+test "each way to be safe names its settings" {
+    let tls = Tls { truststore: .PemFile { path: "ca.pem" }, keystore: .Pkcs12 { path: "me.p12", password: std.Redacted.new("p"), key_password: .None }, enabled_protocols: [.V1_3], checks_hostname: false }
+    let s: Security = .Tls { tls }
+    let all = s.settings()
+    assert at(all, "security.protocol") == "SSL" && at(all, "ssl.truststore.type") == "PEM" && at(all, "ssl.truststore.location") == "ca.pem"
+    assert at(all, "ssl.keystore.type") == "PKCS12" && at(all, "ssl.keystore.password") == "p" && at(all, "ssl.key.password") == "nothing"
+    assert at(all, "ssl.enabled.protocols") == "TLSv1.3" && at(all, "ssl.endpoint.identification.algorithm") == ""
+
+    let token: Security = .SaslTls { sasl: .DelegationToken { id: "abc", hmac: std.Redacted.new("mac") }, tls: Tls {} }
+    let module = kafka.security.parse_jaas(at(token.settings(), "sasl.jaas.config"))?[0]
+    assert module.options.lookup("tokenauth") == .Some("true") && at(token.settings(), "sasl.mechanism") == "SCRAM-SHA-256"
+
+    let bearer: Security = .SaslTls { sasl: .OauthBearer { token_endpoint_url: "https://id/token", client_id: "me", client_secret: std.Redacted.new("s"), scope: "kafka" }, tls: Tls {} }
+    assert at(bearer.settings(), "sasl.oauthbearer.scope") == "kafka" && at(bearer.settings(), "org.apache.kafka.sasl.oauthbearer.allowed.urls") == "https://id/token"
+}

@@ -2,84 +2,112 @@
 /// producer sends the batches and hears what became of them.
 namespace kafka
 
-pub struct Record {
-    pub topic: str
-    /// `None` lets the key decide, and without a key the producer.
-    pub partition: Option<i32> = .None
-    /// Milliseconds since 1970; `None` means now.
-    pub timestamp: Option<i64> = .None
-    pub key: Option<Vec<u8>> = .None
-    pub value: Option<Vec<u8>> = .None
-    pub headers: Vec<kafka.records.Header> = []
-}
-
 /// A record on its way. Ask what became of it with `get`, or say with `forget` that it does not matter.
 pub linear struct Sent { priv id: u64 }
 
-/// Waits until the record is written or has failed.
-pub fn Sent.get(move s: Sent) -> kafka.producer.Written needs { kafka.Producer } fails { kafka.Error } {
+/// Waits until the record is written or has failed. After `wait_ms` it fails, and nobody hears what becomes of the record.
+pub fn Sent.get(move s: Sent, wait_ms: Option<i64> = .None) -> kafka.producer.Written needs { Producer } fails { Error } {
     let Sent { id } = move s
-    kafka.Producer.outcome(id, .None)?
+    Producer.outcome(id, wait_ms)?
 }
 
-/// The same, but not for longer than this. Nobody hears what becomes of the record after that.
-pub fn Sent.get_within(move s: Sent, timeout_ms: i64) -> kafka.producer.Written needs { kafka.Producer } fails { kafka.Error } {
+pub fn Sent.forget(move s: Sent) needs { Producer } {
     let Sent { id } = move s
-    kafka.Producer.outcome(id, .Some(timeout_ms))?
+    Producer.forget(id)
 }
 
-pub fn Sent.forget(move s: Sent) needs { kafka.Producer } {
-    let Sent { id } = move s
-    kafka.Producer.forget(id)
-}
+/// A place for what becomes of many records, in the order in which they end: `kafka.Producer.inbox()`.
+@derive(Copy)
+pub struct Inbox { priv id: u64 }
 
-/// What became of a record that was sent with `send_into`.
-pub struct Delivery { pub tag: u64, pub result: Result<kafka.producer.Written, kafka.Error> }
+/// What became of a record that was sent with `Inbox.send`.
+pub struct Delivery { pub tag: u64, pub result: Result<kafka.producer.Written, Error> }
+
+/// Sends a record whose outcome comes here. The tag says which record it was.
+pub fn Inbox.send(i: Inbox, record: Record, tag: u64 = 0) needs { Producer } fails { Error } { Producer.send_into(record, i.id, tag)? }
+
+/// The next outcome. `None` if there is none in time.
+pub fn Inbox.next(i: Inbox, wait_ms: i64 = 0) -> Option<Delivery> needs { Producer } { Producer.next_delivery(i.id, wait_ms) }
 
 /// Sends records. What Java does with interceptors and partitioners is a layer around it. The `..` leaves the
 /// other operations as they are:
 /// ```blood
-/// layer Traced: kafka.Producer needs { kafka.Producer } {
-///     fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } { kafka.Producer.send(traced(record))? }
+/// layer Stamped: kafka.Producer needs { kafka.Producer } {
+///     fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } { kafka.Producer.send(record.clone().with_header("source", "web"))? }
 ///     ..
 /// }
-/// provide { kafka.Producer.Live(settings), Traced } { .. }
+/// provide { kafka.Producer.Live(config), Stamped } { .. }
 /// ```
 pub shareable service Producer {
-    /// Adds a record to a batch. Waits only for the topic's metadata and for memory, up to `max.block.ms`.
+    /// Adds a record to a batch. Waits only for the topic's metadata and for memory, up to `max_block_ms`.
     fn send(record: Record) -> Sent fails { Error };
-    /// Sends a record whose outcome goes to the inbox with this number, in the order in which records end.
+    /// `Inbox.send` uses it.
     fn send_into(record: Record, inbox: u64, tag: u64) fails { Error };
-    /// Makes a place for outcomes.
-    fn inbox() -> u64;
-    /// The next outcome in an inbox. `None` if there is none in time.
-    fn next_delivery(inbox: u64, timeout_ms: i64) -> Option<Delivery>;
+    /// `Producer.inbox` uses it.
+    fn open_inbox() -> u64;
+    /// `Inbox.next` uses it.
+    fn next_delivery(inbox: u64, wait_ms: i64) -> Option<Delivery>;
     /// Sends everything at once and waits until it has ended, well or not.
     fn flush();
     fn partitions_for(topic: str) -> Vec<kafka.cluster.Partition> fails { Error };
-    /// Has to be called once before the first transaction. Ends what an earlier producer with the same id left open.
+    /// Ends what an earlier producer with the same `transactional_id` left open. `Producer.transaction` does it the first time.
     fn init_transactions() fails { Error };
+    /// Whether `init_transactions` was called.
+    fn is_initialized() -> bool;
+    /// `Producer.transaction` is easier. These are for a transaction that does not fit into one block.
     fn begin_transaction() fails { Error };
-    /// Makes offsets of a consumer part of the transaction.
-    fn send_offsets(offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) fails { Error };
+    /// Makes offsets of a consumer part of the transaction. `Records.commit_in_transaction` is shorter.
+    fn send_offsets(offsets: Vec<(TopicPartition, CommittedOffset)>, group: kafka.consumer.GroupMetadata) fails { Error };
     fn commit_transaction() fails { Error };
     fn abort_transaction() fails { Error };
-    /// Stops taking records, and waits up to `timeout_ms` for the ones that were taken. The end of the layer does the same without a limit.
-    fn close(timeout_ms: i64);
+    /// Stops taking records, and waits this long for the ones that were taken. The end of the layer does the same without a limit.
+    fn close(wait_ms: i64);
     /// Every metric with its value now: the same names, groups and tags as in Java.
-    fn metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)>;
+    fn metrics() -> Metrics;
     /// Adds a metric of the program to those that the brokers can ask for. `stat` says what becomes of the values that `record_metric` brings.
     fn register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat);
     fn record_metric(name: kafka.metrics.Name, value: f64);
     fn unregister_metric(name: kafka.metrics.Name);
     /// The id under which the brokers know the metrics of this producer. `None` if no broker has given one in time.
-    fn client_instance_id(timeout_ms: i64) -> Option<kafka.wire.Uuid> fails { Error };
-    fn outcome(id: u64, timeout_ms: Option<i64>) -> kafka.producer.Written fails { Error };
+    fn client_instance_id(wait_ms: i64) -> Option<kafka.wire.Uuid> fails { Error };
+    /// `Sent.get` uses it.
+    fn outcome(id: u64, wait_ms: Option<i64>) -> kafka.producer.Written fails { Error };
+    /// `Sent.forget` uses it.
     fn forget(id: u64);
 }
 
-pub layer Producer.Live(settings: Vec<(str, str)>): Producer needs { kafka.Host, std.sys.Threads } fails { Error } {
-    let made: kafka.config.Settings = kafka.producer.settings(settings)?
+/// Sends a record and waits until it is written.
+pub fn Producer.write(record: Record) -> kafka.producer.Written needs { Producer } fails { Error } { Producer.send(record)?.get()? }
+
+/// Makes a place for outcomes, for programs that send many records and do not wait for each.
+pub fn Producer.inbox() -> Inbox needs { Producer } { Inbox { id: Producer.open_inbox() } }
+
+/// Does `work` in a transaction: commits it when the block ends, and aborts it when the block fails. Needs a `transactional_id`.
+///
+/// ```blood
+/// kafka.Producer.transaction { =>
+///     for r in got.records { kafka.Producer.send(receipt(r)?)?.forget() }
+///     got.commit_in_transaction()?
+/// }?
+/// ```
+/// When it fails with `Timeout` it is not known whether the transaction was committed; `commit_transaction` asks again.
+pub fn Producer.transaction<T>(work: || -> T from { work } fails E) -> T needs { Producer } fails { Error, E } {
+    if !Producer.is_initialized() { Producer.init_transactions()? }
+    Producer.begin_transaction()?
+    let is_over = false
+    defer { if !is_over { let _ = (try Producer.abort_transaction()).ok() } }
+    let out = work()?
+    let ended = try { Producer.commit_transaction()? }
+    if ended is .Err(e) {
+        is_over = e.kind == .Timeout
+        fail e.clone()
+    }
+    is_over = true
+    out
+}
+
+pub layer Producer.Live(config: Producer.Config): Producer needs { Host } fails { Error } {
+    let made: kafka.config.Settings = kafka.producer.settings(config)?
     let core: std.sync.Shared<std.sync.Mutex<kafka.producer.Core>> = kafka.producer.core(made)
     defer kafka.producer.release(move core)
     let thread: std.sync.Mutex<Option<std.sys.Thread<()>>> = kafka.producer.start(core, made)?
@@ -87,50 +115,52 @@ pub layer Producer.Live(settings: Vec<(str, str)>): Producer needs { kafka.Host,
 
     fn send(record: Record) -> Sent fails { Error } { Sent { id: kafka.producer.send(core, record)? } }
     fn send_into(record: Record, inbox: u64, tag: u64) fails { Error } { kafka.producer.send_into(core, record, inbox, tag)? }
-    fn inbox() -> u64 { kafka.producer.inbox(core) }
-    fn next_delivery(inbox: u64, timeout_ms: i64) -> Option<Delivery> { kafka.producer.next_delivery(core, inbox, timeout_ms) }
+    fn open_inbox() -> u64 { kafka.producer.inbox(core) }
+    fn next_delivery(inbox: u64, wait_ms: i64) -> Option<Delivery> { kafka.producer.next_delivery(core, inbox, wait_ms) }
     fn flush() { kafka.producer.flush(core) }
     fn partitions_for(topic: str) -> Vec<kafka.cluster.Partition> fails { Error } { kafka.producer.partitions_for(core, topic)? }
     fn init_transactions() fails { Error } { kafka.producer.init_transactions(core)? }
+    fn is_initialized() -> bool { kafka.producer.is_initialized(core) }
     fn begin_transaction() fails { Error } { kafka.producer.begin_transaction(core)? }
-    fn send_offsets(offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) fails { Error } { kafka.producer.send_offsets(core, offsets, group)? }
+    fn send_offsets(offsets: Vec<(TopicPartition, CommittedOffset)>, group: kafka.consumer.GroupMetadata) fails { Error } { kafka.producer.send_offsets(core, offsets, group)? }
     fn commit_transaction() fails { Error } { kafka.producer.commit_transaction(core)? }
     fn abort_transaction() fails { Error } { kafka.producer.abort_transaction(core)? }
-    fn close(timeout_ms: i64) { kafka.producer.close(core, timeout_ms) }
-    fn metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> { kafka.producer.metrics(core) }
+    fn close(wait_ms: i64) { kafka.producer.close(core, wait_ms) }
+    fn metrics() -> Metrics { Metrics { all: kafka.producer.metrics(core) } }
     fn register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat) { kafka.producer.register_metric(core, name, stat) }
     fn record_metric(name: kafka.metrics.Name, value: f64) { kafka.producer.record_metric(core, name, value) }
     fn unregister_metric(name: kafka.metrics.Name) { kafka.producer.unregister_metric(core, name) }
-    fn client_instance_id(timeout_ms: i64) -> Option<kafka.wire.Uuid> fails { Error } { kafka.producer.client_instance_id(core, timeout_ms)? }
-    fn outcome(id: u64, timeout_ms: Option<i64>) -> kafka.producer.Written fails { Error } { kafka.producer.outcome(core, id, timeout_ms)? }
+    fn client_instance_id(wait_ms: i64) -> Option<kafka.wire.Uuid> fails { Error } { kafka.producer.client_instance_id(core, wait_ms)? }
+    fn outcome(id: u64, wait_ms: Option<i64>) -> kafka.producer.Written fails { Error } { kafka.producer.outcome(core, id, wait_ms)? }
     fn forget(id: u64) { kafka.producer.forget(core, id) }
 }
 
 /// The same producer over a cluster in memory, for tests of programs that use Kafka.
-pub layer Producer.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>): Producer needs { kafka.Host, std.sys.Threads } fails { Error } {
-    let made: kafka.config.Settings = kafka.producer.memory_settings(settings)?
+pub layer Producer.Memory(config: Producer.Config): Producer needs { kafka.memory.Cluster, Host } fails { Error } {
+    let made: kafka.config.Settings = kafka.producer.memory_settings(config)?
     let core: std.sync.Shared<std.sync.Mutex<kafka.producer.Core>> = kafka.producer.core(made)
     defer kafka.producer.release(move core)
-    let thread: std.sync.Mutex<Option<std.sys.Thread<()>>> = kafka.producer.start_in_memory(core, made, broker)?
+    let thread: std.sync.Mutex<Option<std.sys.Thread<()>>> = kafka.producer.start_in_memory(core, made)?
     defer kafka.producer.stop(core, move thread)
 
     fn send(record: Record) -> Sent fails { Error } { Sent { id: kafka.producer.send(core, record)? } }
     fn send_into(record: Record, inbox: u64, tag: u64) fails { Error } { kafka.producer.send_into(core, record, inbox, tag)? }
-    fn inbox() -> u64 { kafka.producer.inbox(core) }
-    fn next_delivery(inbox: u64, timeout_ms: i64) -> Option<Delivery> { kafka.producer.next_delivery(core, inbox, timeout_ms) }
+    fn open_inbox() -> u64 { kafka.producer.inbox(core) }
+    fn next_delivery(inbox: u64, wait_ms: i64) -> Option<Delivery> { kafka.producer.next_delivery(core, inbox, wait_ms) }
     fn flush() { kafka.producer.flush(core) }
     fn partitions_for(topic: str) -> Vec<kafka.cluster.Partition> fails { Error } { kafka.producer.partitions_for(core, topic)? }
     fn init_transactions() fails { Error } { kafka.producer.init_transactions(core)? }
+    fn is_initialized() -> bool { kafka.producer.is_initialized(core) }
     fn begin_transaction() fails { Error } { kafka.producer.begin_transaction(core)? }
-    fn send_offsets(offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) fails { Error } { kafka.producer.send_offsets(core, offsets, group)? }
+    fn send_offsets(offsets: Vec<(TopicPartition, CommittedOffset)>, group: kafka.consumer.GroupMetadata) fails { Error } { kafka.producer.send_offsets(core, offsets, group)? }
     fn commit_transaction() fails { Error } { kafka.producer.commit_transaction(core)? }
     fn abort_transaction() fails { Error } { kafka.producer.abort_transaction(core)? }
-    fn close(timeout_ms: i64) { kafka.producer.close(core, timeout_ms) }
-    fn metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> { kafka.producer.metrics(core) }
+    fn close(wait_ms: i64) { kafka.producer.close(core, wait_ms) }
+    fn metrics() -> Metrics { Metrics { all: kafka.producer.metrics(core) } }
     fn register_metric(name: kafka.metrics.Name, stat: kafka.metrics.Stat) { kafka.producer.register_metric(core, name, stat) }
     fn record_metric(name: kafka.metrics.Name, value: f64) { kafka.producer.record_metric(core, name, value) }
     fn unregister_metric(name: kafka.metrics.Name) { kafka.producer.unregister_metric(core, name) }
-    fn client_instance_id(timeout_ms: i64) -> Option<kafka.wire.Uuid> fails { Error } { kafka.producer.client_instance_id(core, timeout_ms)? }
-    fn outcome(id: u64, timeout_ms: Option<i64>) -> kafka.producer.Written fails { Error } { kafka.producer.outcome(core, id, timeout_ms)? }
+    fn client_instance_id(wait_ms: i64) -> Option<kafka.wire.Uuid> fails { Error } { kafka.producer.client_instance_id(core, wait_ms)? }
+    fn outcome(id: u64, wait_ms: Option<i64>) -> kafka.producer.Written fails { Error } { kafka.producer.outcome(core, id, wait_ms)? }
     fn forget(id: u64) { kafka.producer.forget(core, id) }
 }

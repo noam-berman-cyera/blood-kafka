@@ -1,0 +1,175 @@
+/// How a client reaches its brokers and signs in, for the `Config` of each client.
+///
+/// ```blood
+/// let security: kafka.Security = .SaslTls {
+///     sasl: .ScramSha512 { username: "alice", password: std.Redacted.new(password) }
+///     tls: kafka.Tls { truststore: .PemFile { path: "/etc/kafka/ca.pem" } }
+/// }
+/// ```
+namespace kafka
+
+pub enum Security {
+    /// Neither encrypted nor signed in.
+    Plaintext
+    Tls { tls: Tls }
+    /// Signed in, but anyone on the way can read everything.
+    SaslPlaintext { sasl: Sasl }
+    SaslTls { sasl: Sasl, tls: Tls }
+}
+
+/// Java's `ssl.*` settings.
+pub struct Tls {
+    /// Whom to trust.
+    pub truststore: Truststore = .System
+    /// Who the client is, for brokers that ask for a certificate.
+    pub keystore: Keystore = .None
+    /// Whether the broker's certificate has to be for the host that the client connects to.
+    pub checks_hostname: bool = true
+    pub enabled_protocols: Vec<Tls.Version> = [.V1_2, .V1_3]
+    /// By their names in Java. Empty for the usual ones.
+    pub cipher_suites: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tls.Version { V1_2, V1_3 }
+
+pub enum Truststore {
+    /// The authorities that the system trusts.
+    System
+    PemFile { path: str }
+    /// Certificates as PEM text.
+    Pem { certificates: str }
+    Pkcs12 { path: str, password: std.Redacted<str> }
+    Jks { path: str, password: std.Redacted<str> }
+}
+
+pub enum Keystore {
+    None
+    /// One file with the private key and its certificates.
+    PemFile { path: str, key_password: Option<std.Redacted<str>> }
+    /// The certificates and the private key as PEM text.
+    Pem { certificate_chain: str, key: std.Redacted<str>, key_password: Option<std.Redacted<str>> }
+    /// `key_password` where it is not the one of the file.
+    Pkcs12 { path: str, password: std.Redacted<str>, key_password: Option<std.Redacted<str>> }
+    Jks { path: str, password: std.Redacted<str>, key_password: Option<std.Redacted<str>> }
+}
+
+pub enum Sasl {
+    Plain { username: str, password: std.Redacted<str> }
+    ScramSha256 { username: str, password: std.Redacted<str> }
+    ScramSha512 { username: str, password: std.Redacted<str> }
+    /// A token from `kafka.admin.create_delegation_token`: its id, and its HMAC as base64.
+    DelegationToken { id: str, hmac: std.Redacted<str> }
+    /// Tokens of an OAuth server, for the client's own id and secret.
+    OauthBearer { token_endpoint_url: str, client_id: str, client_secret: std.Redacted<str>, scope: str }
+    /// Everything else that Java can do: a mechanism with its `sasl.jaas.config`.
+    Jaas { mechanism: str, config: std.Redacted<str> }
+}
+
+/// The settings by their names in Kafka.
+pub fn Security.settings(s: Security) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match s {
+        .Plaintext => {}
+        .Tls { tls } => {
+            add(mut out, "security.protocol", "SSL")
+            add_tls(mut out, tls)
+        }
+        .SaslPlaintext { sasl } => {
+            add(mut out, "security.protocol", "SASL_PLAINTEXT")
+            add_sasl(mut out, sasl)
+        }
+        .SaslTls { sasl, tls } => {
+            add(mut out, "security.protocol", "SASL_SSL")
+            add_tls(mut out, tls)
+            add_sasl(mut out, sasl)
+        }
+    }
+    out
+}
+
+priv fn add(mut out: Vec<(str, str)>, name: str, value: str) { out.push((name.clone(), value.clone())) }
+
+priv fn add_secret(mut out: Vec<(str, str)>, name: str, secret: std.Redacted<str>) { out.push((name.clone(), "${secret.expose()}")) }
+
+priv fn add_tls(mut out: Vec<(str, str)>, t: Tls) {
+    match t.truststore {
+        .System => {}
+        .PemFile { path } => {
+            add(mut out, "ssl.truststore.type", "PEM")
+            add(mut out, "ssl.truststore.location", path)
+        }
+        .Pem { certificates } => {
+            add(mut out, "ssl.truststore.type", "PEM")
+            add(mut out, "ssl.truststore.certificates", certificates)
+        }
+        .Pkcs12 { path, password } => add_truststore(mut out, "PKCS12", path, password)
+        .Jks { path, password } => add_truststore(mut out, "JKS", path, password)
+    }
+    match t.keystore {
+        .None => {}
+        .PemFile { path, key_password } => {
+            add(mut out, "ssl.keystore.type", "PEM")
+            add(mut out, "ssl.keystore.location", path)
+            if key_password is .Some(p) { add_secret(mut out, "ssl.key.password", p) }
+        }
+        .Pem { certificate_chain, key, key_password } => {
+            add(mut out, "ssl.keystore.type", "PEM")
+            add(mut out, "ssl.keystore.certificate.chain", certificate_chain)
+            add_secret(mut out, "ssl.keystore.key", key)
+            if key_password is .Some(p) { add_secret(mut out, "ssl.key.password", p) }
+        }
+        .Pkcs12 { path, password, key_password } => add_keystore(mut out, "PKCS12", path, password, key_password)
+        .Jks { path, password, key_password } => add_keystore(mut out, "JKS", path, password, key_password)
+    }
+    if !t.checks_hostname { add(mut out, "ssl.endpoint.identification.algorithm", "") }
+    if !(t.enabled_protocols.contains(.V1_2) && t.enabled_protocols.contains(.V1_3)) {
+        add(mut out, "ssl.enabled.protocols", std.text.join(t.enabled_protocols.map({ v => if v == .V1_2 { "TLSv1.2" } else { "TLSv1.3" } }), ","))
+    }
+    if t.cipher_suites.len() > 0 { add(mut out, "ssl.cipher.suites", std.text.join(t.cipher_suites, ",")) }
+}
+
+priv fn add_truststore(mut out: Vec<(str, str)>, kind: str, path: str, password: std.Redacted<str>) {
+    add(mut out, "ssl.truststore.type", kind)
+    add(mut out, "ssl.truststore.location", path)
+    add_secret(mut out, "ssl.truststore.password", password)
+}
+
+priv fn add_keystore(mut out: Vec<(str, str)>, kind: str, path: str, password: std.Redacted<str>, key_password: Option<std.Redacted<str>>) {
+    add(mut out, "ssl.keystore.type", kind)
+    add(mut out, "ssl.keystore.location", path)
+    add_secret(mut out, "ssl.keystore.password", password)
+    if key_password is .Some(p) { add_secret(mut out, "ssl.key.password", p) }
+}
+
+priv fn add_sasl(mut out: Vec<(str, str)>, s: Sasl) {
+    match s {
+        .Plain { username, password } => add_login(mut out, "PLAIN", kafka.security.PLAIN_LOGIN_MODULE, username, password, "")
+        .ScramSha256 { username, password } => add_login(mut out, "SCRAM-SHA-256", kafka.security.SCRAM_LOGIN_MODULE, username, password, "")
+        .ScramSha512 { username, password } => add_login(mut out, "SCRAM-SHA-512", kafka.security.SCRAM_LOGIN_MODULE, username, password, "")
+        .DelegationToken { id, hmac } => add_login(mut out, "SCRAM-SHA-256", kafka.security.SCRAM_LOGIN_MODULE, id, hmac, " tokenauth=\"true\"")
+        .OauthBearer { token_endpoint_url, client_id, client_secret, scope } => {
+            add(mut out, "sasl.mechanism", "OAUTHBEARER")
+            add(mut out, "sasl.jaas.config", "${kafka.security.OAUTHBEARER_LOGIN_MODULE} required;")
+            add(mut out, "sasl.login.callback.handler.class", "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler")
+            add(mut out, "sasl.oauthbearer.token.endpoint.url", token_endpoint_url)
+            // Java wants the program to allow the address a second time, against settings that others wrote. Here the program wrote it.
+            add(mut out, "org.apache.kafka.sasl.oauthbearer.allowed.urls", token_endpoint_url)
+            add(mut out, "sasl.oauthbearer.client.credentials.client.id", client_id)
+            add_secret(mut out, "sasl.oauthbearer.client.credentials.client.secret", client_secret)
+            if !scope.is_empty() { add(mut out, "sasl.oauthbearer.scope", scope) }
+        }
+        .Jaas { mechanism, config } => {
+            add(mut out, "sasl.mechanism", mechanism)
+            add_secret(mut out, "sasl.jaas.config", config)
+        }
+    }
+}
+
+priv fn add_login(mut out: Vec<(str, str)>, mechanism: str, module: str, username: str, password: std.Redacted<str>, more: str) {
+    add(mut out, "sasl.mechanism", mechanism)
+    add(mut out, "sasl.jaas.config", "$module required username=\"${jaas_text(username)}\" password=\"${jaas_text("${password.expose()}")}\"$more;")
+}
+
+/// What a quoted text of `sasl.jaas.config` has to look like so that it is read as `text`.
+priv fn jaas_text(text: str) -> str { text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") }

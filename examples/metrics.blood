@@ -2,17 +2,16 @@ namespace examples
 
 /// The client counts under the same names as Java. A program can add numbers of its own: as in Java they are not
 /// in `metrics()`, but go to brokers that collect the metrics of clients.
-fn metrics(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone()), ("client.id", "shop")]) } {
+fn metrics(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()], client_id: "shop" }) } {
         let carts = kafka.metrics.Name { name: "carts-total", group: "shop-metrics", description: "Carts that were paid" }
         kafka.Producer.register_metric(carts, .Total)
         for i in 0..50 {
-            let _ = kafka.Producer.send(kafka.record(topic, "cart$i", "paid")?)?.get()?
+            let _ = kafka.Producer.write(kafka.record(topic, "cart$i", "paid")?)?
             kafka.Producer.record_metric(carts, 1.0)
         }
-        for (name, value) in kafka.Producer.metrics() {
-            let is_shown = name.group == "producer-metrics" && name.name is "record-send-total" | "record-error-total" | "request-latency-avg" | "batch-size-avg"
-            if is_shown { say("${name.group} ${name.name} ${name.tags.map({ t => "${t.0}=${t.1}" })}: $value") }
-        }
+        let all = kafka.Producer.metrics()
+        println("sent ${all.number("producer-metrics", "record-send-total") ?? 0.0} records, ${all.number("producer-metrics", "record-error-total") ?? 0.0} failed")
+        for (name, value) in all.group("producer-topic-metrics") { println("${name.name} ${name.tags.map({ t => "${t.0}=${t.1}" })}: $value") }
     }
 }

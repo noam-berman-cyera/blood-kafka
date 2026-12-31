@@ -5,9 +5,9 @@ priv const SIDE: str = "blood"
 
 priv fn x(name: str) -> str { "$SIDE-$name" }
 
-priv fn tp(topic: str, partition: i32) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: topic.clone(), partition } }
+priv fn tp(topic: str, partition: i32) -> kafka.TopicPartition { kafka.TopicPartition { topic: topic.clone(), partition } }
 
-priv fn said(t: kafka.cluster.TopicPartition) -> str { "${t.topic}-${t.partition}" }
+priv fn said(t: kafka.TopicPartition) -> str { "${t.topic}-${t.partition}" }
 
 priv fn say(name: str, text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${"$name = $text".replace("$SIDE-", "X-").replace("\n", " ")}\n") }
 
@@ -22,14 +22,14 @@ priv fn one<V>(name: str, got: Result<V, kafka.Error>, show: V -> str) needs { s
 
 priv fn done(name: str, got: Result<(), kafka.Error>) needs { std.sys.Stdio } { one(name, got, { _ => "done" }) }
 
-priv fn each<K: std.Clone, V: std.Clone>(name: str, all: std.OrderedMap<K, Result<V, kafka.Error>>, key: K -> str, show: V -> str) needs { std.sys.Stdio } {
+priv fn each<K: std.Clone, V: std.Clone>(name: str, all: kafka.admin.Results<K, V>, key: K -> str, show: V -> str) needs { std.sys.Stdio } {
     let rows: Vec<(str, Result<V, kafka.Error>)> = []
     for (k, v) in all.entries() { rows.push((key(k).clone(), v.clone())) }
     rows.sort_by_key({ row => row.0.clone() })
     for (k, v) in rows { one("$name $k", v, show) }
 }
 
-priv fn each_done<K: std.Clone>(name: str, all: std.OrderedMap<K, Result<(), kafka.Error>>, key: K -> str) needs { std.sys.Stdio } { each(name, all, key, { _ => "done" }) }
+priv fn each_done<K: std.Clone>(name: str, all: kafka.admin.Results<K, ()>, key: K -> str) needs { std.sys.Stdio } { each(name, all, key, { _ => "done" }) }
 
 priv fn list<T>(all: [T], show: T -> str) -> str {
     let texts: Vec<str> = []
@@ -73,21 +73,13 @@ priv fn same(text: str) -> str { text.clone() }
 
 priv fn pause(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
 
-priv fn ordered<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(rows: [(K, V)]) -> std.OrderedMap<K, V> {
-    let map: std.OrderedMap<K, V> = std.OrderedMap.new()
-    for (k, v) in rows { let _ = map.insert(k.clone(), v.clone()) }
-    map
-}
-
 /// The result of one key.
-priv fn at<K: std.Eq + std.Hash, V: std.Clone>(all: std.OrderedMap<K, Result<V, kafka.Error>>, key: K) -> Result<V, kafka.Error> {
-    all.get_cloned(key) ?? .Err(kafka.Error { kind: .IllegalState, message: "no result" })
-}
+priv fn at<K: std.Eq + std.Hash, V: std.Clone>(all: kafka.admin.Results<K, V>, key: K) -> Result<V, kafka.Error> { try all.get(key) }
 
 /// A run with one brace less: every operation can fail or answer per key.
-priv fn at_of<K: std.Eq + std.Hash, V: std.Clone>(all: Result<std.OrderedMap<K, Result<V, kafka.Error>>, kafka.Error>, key: K) -> Result<V, kafka.Error> {
+priv fn at_of<K: std.Eq + std.Hash, V: std.Clone>(all: Result<kafka.admin.Results<K, V>, kafka.Error>, key: K) -> Result<V, kafka.Error> {
     match all {
-        .Ok(map) => at(map, key)
+        .Ok(results) => at(results, key)
         .Err(e) => .Err(e.clone())
     }
 }
@@ -103,7 +95,7 @@ priv fn topic(t: kafka.admin.TopicDescription) -> str {
         let last = if p.last_known_eligible_leader_replicas is .Some(all) { ids(all) } else { "none" }
         "${p.partition}:$leader${ids(p.replicas)}${ids(p.isr)}$elr$last"
     })
-    "${t.name} id ${t.id != kafka.wire.NO_UUID} internal ${t.internal} ops ${ops(t.authorized_operations)} ${glued(parts, " ")}"
+    "${t.name} id ${t.id != kafka.wire.NO_UUID} internal ${t.is_internal} ops ${ops(t.authorized_operations)} ${glued(parts, " ")}"
 }
 
 /// In characters, as Java counts: none of these texts has one that takes two there.
@@ -114,7 +106,7 @@ priv fn length(text: str) -> u64 {
 }
 
 priv fn entry(e: kafka.admin.ConfigEntry, all: bool) -> str {
-    let out = "${e.name}=${or_null(e.value)} ${upper(e.source)} ${e.sensitive} ${e.read_only}"
+    let out = "${e.name}=${or_null(e.value)} ${upper(e.source)} ${e.is_sensitive} ${e.is_read_only}"
     if all {
         let kind = if e.kind is .Some(k) { upper(k) } else { "none" }
         let about = if e.documentation is .Some(text) { "${length(text)}" } else { "none" }
@@ -123,11 +115,11 @@ priv fn entry(e: kafka.admin.ConfigEntry, all: bool) -> str {
     out
 }
 
-priv fn offsets(all: std.OrderedMap<kafka.cluster.TopicPartition, Option<kafka.admin.CommittedOffset>>) -> str {
+priv fn offsets(all: std.OrderedMap<kafka.TopicPartition, Option<kafka.CommittedOffset>>) -> str {
     list(all.entries(), { row => if row.1 is .Some(o) { "${said(row.0)} ${o.offset} ${or(o.leader_epoch)} '${o.metadata}'" } else { "${said(row.0)} none" } })
 }
 
-priv fn partitions(all: [kafka.cluster.TopicPartition]) -> str { list(all, { t => said(t) }) }
+priv fn partitions(all: [kafka.TopicPartition]) -> str { list(all, { t => said(t) }) }
 
 priv fn member(m: kafka.admin.Member) -> str {
     let target = if m.target is .Some(all) { partitions(all) } else { "none" }
@@ -138,48 +130,49 @@ priv fn place(n: kafka.cluster.Node) -> str { "${n.host}:${n.port} (id: ${n.id} 
 
 priv fn topics() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock } {
     let made = [
-        kafka.admin.NewTopic { name: x("a"), partitions: .Some(3), replication: .Some(1), configs: [("retention.ms", .Some("1000000"))] }
+        kafka.admin.NewTopic { name: x("a"), partitions: .Some(3), replication: .Some(1), configs: [("retention.ms", "1000000")] }
         kafka.admin.NewTopic { name: x("b"), assignments: [(0, [1]), (1, [1])] }
         kafka.admin.NewTopic { name: x("much"), partitions: .Some(1), replication: .Some(5) }
         kafka.admin.NewTopic { name: "", partitions: .Some(1), replication: .Some(1) }
         kafka.admin.NewTopic { name: "bad name!", partitions: .Some(1), replication: .Some(1) }
         kafka.admin.NewTopic { name: x("c") }
-        kafka.admin.NewTopic { name: x("setting"), partitions: .Some(1), replication: .Some(1), configs: [("nothing", .Some("1"))] }
+        kafka.admin.NewTopic { name: x("setting"), partitions: .Some(1), replication: .Some(1), configs: [("nothing", "1")] }
     ]
-    let created = kafka.admin.create_topics(made, kafka.admin.CreateTopicsOptions {})
+    let created = kafka.admin.create_topics(made)
     each("createTopics", created, same, { _ => "done" })
     let id = kafka.wire.NO_UUID
     for name in [x("a"), x("b"), x("c")] {
-        let settings = match at(created, name) { .Ok(inner) => inner, .Err(e) => Result<kafka.admin.CreatedTopic, kafka.Error>.Err(e) }
-        if settings is .Ok(t) { if name == x("b") { id = t.id.clone() } }
+        let settings = at(created, name)
+        if settings is .Ok(t) { if t.hidden is .Some(e) { settings = .Err(e.clone()) } }
+        if settings is .Ok(t) { if name == x("b") { id = t.id ?? kafka.wire.NO_UUID } }
         one("createTopics settings $name", settings, { t =>
-            let picked = ["retention.ms", "cleanup.policy"].to_vec().map({ key => glued(t.configs.filter({ e => e.name == key }).map({ e => entry(e, false) }), "") })
-            "${t.partitions} ${t.replication} id ${t.id != kafka.wire.NO_UUID} ${t.configs.len()} ${glued(picked, "; ")}"
+            let picked = ["retention.ms", "cleanup.policy"].to_vec().map({ key => glued(t.configs.all.filter({ e => e.name == key }).map({ e => entry(e, false) }), "") })
+            "${or(t.partitions)} ${or(t.replication)} id ${(t.id ?? kafka.wire.NO_UUID) != kafka.wire.NO_UUID} ${t.configs.all.len()} ${glued(picked, "; ")}"
         })
     }
-    each("createTopics again", kafka.admin.create_topics([made[0].clone()], kafka.admin.CreateTopicsOptions {}), same, { _ => "done" })
+    each("createTopics again", kafka.admin.create_topics([made[0].clone()]), same, { _ => "done" })
     each("createTopics validate", kafka.admin.create_topics([kafka.admin.NewTopic { name: x("never"), partitions: .Some(2), replication: .Some(1) }], kafka.admin.CreateTopicsOptions { validate_only: true }), same, { _ => "done" })
     pause(500)
-    one("listTopics", try kafka.admin.list_topics(kafka.admin.ListTopicsOptions { list_internal: true }), { all =>
-        list(all.filter({ t => t.name.starts_with(SIDE) || t.name.starts_with("_") }), { t => "${t.name} ${t.internal} ${t.id != kafka.wire.NO_UUID}" })
+    one("listTopics", try kafka.admin.list_topics(kafka.admin.ListTopicsOptions { include_internal: true }), { all =>
+        list(all.filter({ t => t.name.starts_with(SIDE) || t.name.starts_with("_") }), { t => "${t.name} ${t.is_internal} ${t.id != kafka.wire.NO_UUID}" })
     })
-    one("listTopics own", try kafka.admin.list_topics(kafka.admin.ListTopicsOptions {}), { all => list(all.filter({ t => t.name.starts_with("_") }), { t => t.name.clone() }) })
+    one("listTopics own", try kafka.admin.list_topics(), { all => list(all.filter({ t => t.name.starts_with("_") }), { t => t.name.clone() }) })
     let two = kafka.admin.DescribeTopicsOptions { include_authorized_operations: true, partition_limit_per_response: 2 }
     each("describeTopics", kafka.admin.describe_topics([x("a"), x("b"), x("c"), x("missing"), ""], two), same, topic)
     let odd = kafka.wire.Uuid { hi: 7, lo: 7 }
     for (name, one_id) in [("id", id), ("no id", odd), ("zero id", kafka.wire.NO_UUID)] {
-        each("describeTopics $name", kafka.admin.describe_topics_by_id([one_id], kafka.admin.DescribeTopicsOptions {}), { _ => "id" }, topic)
+        each("describeTopics $name", kafka.admin.describe_topics_by_id([one_id]), { _ => "id" }, topic)
     }
-    each_done("createPartitions", kafka.admin.create_partitions(ordered([
+    each_done("createPartitions", kafka.admin.create_partitions([
         (x("a"), kafka.admin.NewPartitions { total: 4 }), (x("b"), kafka.admin.NewPartitions { total: 1 })
         (x("missing"), kafka.admin.NewPartitions { total: 2 }), (x("c"), kafka.admin.NewPartitions { total: 2, assignments: .Some([[1]]) })
-    ]), kafka.admin.CreateTopicsOptions {}), same)
-    each_done("createPartitions validate", kafka.admin.create_partitions(ordered([(x("a"), kafka.admin.NewPartitions { total: 9 })]), kafka.admin.CreateTopicsOptions { validate_only: true }), same)
+    ]), same)
+    each_done("createPartitions validate", kafka.admin.create_partitions([(x("a"), kafka.admin.NewPartitions { total: 9 })], kafka.admin.CreateTopicsOptions { validate_only: true }), same)
     pause(500)
-    each("describeTopics after", kafka.admin.describe_topics([x("a"), x("c")], kafka.admin.DescribeTopicsOptions {}), same, topic)
-    each_done("deleteTopics", kafka.admin.delete_topics([x("c"), x("missing"), ""], kafka.admin.ChangeTopicsOptions {}), same)
+    each("describeTopics after", kafka.admin.describe_topics([x("a"), x("c")]), same, topic)
+    each_done("deleteTopics", kafka.admin.delete_topics([x("c"), x("missing"), ""]), same)
     for (name, one_id) in [("id", id), ("no id", odd), ("zero id", kafka.wire.NO_UUID)] {
-        each_done("deleteTopics $name", kafka.admin.delete_topics_by_id([one_id], kafka.admin.ChangeTopicsOptions {}), { _ => "id" })
+        each_done("deleteTopics $name", kafka.admin.delete_topics_by_id([one_id]), { _ => "id" })
     }
 }
 
@@ -187,9 +180,9 @@ priv fn producers(all: Vec<kafka.admin.ProducerState>) -> str {
     list(all, { p => "${p.producer_id} ${p.producer_epoch} ${p.last_sequence} ${p.last_timestamp > 0} ${or(p.coordinator_epoch)} ${or(p.current_transaction_start_offset)}" })
 }
 
-priv fn reassignments(all: std.OrderedMap<kafka.cluster.TopicPartition, kafka.admin.Reassignment>) -> str { list(all.entries(), { row => "${said(row.0)} ${std.text.show(row.1)}" }) }
+priv fn reassignments(all: std.OrderedMap<kafka.TopicPartition, kafka.admin.Reassignment>) -> str { list(all.entries(), { row => "${said(row.0)} ${std.text.show(row.1)}" }) }
 
-priv fn elected(all: std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>>) -> str {
+priv fn elected(all: kafka.admin.Results<kafka.TopicPartition, ()>) -> str {
     list(all.entries(), { row => if row.1 is .Err(e) { "${said(row.0)} ${wrong(e)}" } else { "${said(row.0)} done" } })
 }
 
@@ -202,47 +195,46 @@ priv fn on_partitions() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock 
     ]
     for (name, spec) in specs {
         for committed in [false, true] {
-            let found = kafka.admin.list_offsets(ordered([(tp("st-a", 0), spec), (tp("st-a", 2), spec)]), kafka.admin.ListOffsetsOptions { read_committed: committed })
+            let found = kafka.admin.list_offsets([(tp("st-a", 0), spec), (tp("st-a", 2), spec)], kafka.admin.ListOffsetsOptions { read_committed: committed })
             for p in [0i32, 2] {
                 one("listOffsets $name ${if committed { "read_committed" } else { "read_uncommitted" }} $p", at(found, tp("st-a", p)), { o => "${o.offset} ${o.timestamp > 0} ${or(o.leader_epoch)}" })
             }
         }
     }
-    one("listOffsets missing", at(kafka.admin.list_offsets(ordered([(tp("missing", 0), kafka.admin.OffsetSpec.Latest)]), kafka.admin.ListOffsetsOptions {}), tp("missing", 0)), { _ => "done" })
-    each("deleteRecords", kafka.admin.delete_records(ordered([(tp(x("r"), 0), 3i64), (tp(x("r"), 1), 100)]), .None), said, { n => "$n" })
-    each("deleteRecords all", kafka.admin.delete_records(ordered([(tp(x("r"), 1), -1i64)]), .None), said, { n => "$n" })
-    each("deleteRecords missing", kafka.admin.delete_records(ordered([(tp("missing", 0), 3i64)]), .Some(1200)), said, { n => "$n" })
-    let writing = kafka.admin.describe_producers([tp("st-a", 0), tp("st-a", 2)], kafka.admin.DescribeProducersOptions {})
+    one("listOffsets missing", at(kafka.admin.list_offsets([(tp("missing", 0), kafka.admin.OffsetSpec.Latest)]), tp("missing", 0)), { _ => "done" })
+    each("deleteRecords", kafka.admin.delete_records([(tp(x("r"), 0), 3i64), (tp(x("r"), 1), 100)]), said, { n => "$n" })
+    each("deleteRecords all", kafka.admin.delete_records([(tp(x("r"), 1), -1i64)]), said, { n => "$n" })
+    each("deleteRecords missing", kafka.admin.delete_records([(tp("missing", 0), 3i64)], .Some(1200)), said, { n => "$n" })
+    let writing = kafka.admin.describe_producers([tp("st-a", 0), tp("st-a", 2)])
     for p in [0i32, 2] { one("describeProducers $p", at(writing, tp("st-a", p)), producers) }
     one("describeProducers broker", at(kafka.admin.describe_producers([tp("st-a", 0)], kafka.admin.DescribeProducersOptions { broker: .Some(1) }), tp("st-a", 0)), producers)
     one("describeProducers no broker", at(kafka.admin.describe_producers([tp("st-a", 1)], kafka.admin.DescribeProducersOptions { broker: .Some(9), timeout_ms: .Some(1200) }), tp("st-a", 1)), producers)
-    done("abortTransaction none", try kafka.admin.abort_transaction(kafka.admin.AbortTransactionSpec { tp: tp(x("r"), 0), producer_id: 123456, producer_epoch: 0, coordinator_epoch: 0 }, .None))
+    done("abortTransaction none", try kafka.admin.abort_transaction(kafka.admin.AbortTransactionSpec { at: tp(x("r"), 0), producer_id: 123456, producer_epoch: 0, coordinator_epoch: 0 }))
     for kind in [kafka.admin.Election.Preferred, .Unclean] {
-        one("electLeaders ${upper(kind)}", try kafka.admin.elect_leaders(kind, .Some([tp("st-a", 0), tp("missing", 0)]), .None), elected)
+        one("electLeaders ${upper(kind)}", try kafka.admin.elect_leaders(kind, .Some([tp("st-a", 0), tp("missing", 0)])), elected)
         one("electLeaders all ${upper(kind)}", try kafka.admin.elect_leaders(kind, .None, .None), { all => "${all.len()}" })
     }
-    let nobody: Option<Vec<i32>> = .None
-    each_done("alterPartitionReassignments", kafka.admin.alter_partition_reassignments(ordered([
-        (tp(x("r"), 0), .Some([1i32])), (tp(x("r"), 1), nobody.clone()), (tp("missing", 0), .Some([1i32])), (tp("st-a", 1), .Some([7i32])), (tp("", 0), nobody.clone()), (tp("st-a", -1), nobody.clone())
-    ]), kafka.admin.ReassignOptions {}), said)
-    each_done("alterPartitionReassignments factor", kafka.admin.alter_partition_reassignments(ordered([(tp("st-a", 0), .Some([1i32]))]), kafka.admin.ReassignOptions { allow_replication_factor_change: false }), said)
+    each_done("alterPartitionReassignments", kafka.admin.alter_partition_reassignments([
+        (tp(x("r"), 0), kafka.admin.Reassign.To([1])), (tp(x("r"), 1), .Cancel), (tp("missing", 0), .To([1])), (tp("st-a", 1), .To([7])), (tp("", 0), .Cancel), (tp("st-a", -1), .Cancel)
+    ]), said)
+    each_done("alterPartitionReassignments factor", kafka.admin.alter_partition_reassignments([(tp("st-a", 0), .To([1]))], kafka.admin.ReassignOptions { allow_replication_factor_change: false }), said)
     one("listPartitionReassignments", try kafka.admin.list_partition_reassignments(.None, .None), reassignments)
-    one("listPartitionReassignments some", try kafka.admin.list_partition_reassignments(.Some([tp("st-a", 0), tp("missing", 0)]), .None), reassignments)
-    one("listPartitionReassignments bad", try kafka.admin.list_partition_reassignments(.Some([tp("st-a", -1)]), .None), reassignments)
+    one("listPartitionReassignments some", try kafka.admin.list_partition_reassignments(.Some([tp("st-a", 0), tp("missing", 0)])), reassignments)
+    one("listPartitionReassignments bad", try kafka.admin.list_partition_reassignments(.Some([tp("st-a", -1)])), reassignments)
     let here = kafka.admin.Replica { topic: x("r"), partition: 0, broker: 1 }
     let there = kafka.admin.Replica { topic: "missing", partition: 0, broker: 1 }
-    one("describeLogDirs", at(kafka.admin.describe_log_dirs([1], .None), 1), { dirs =>
+    one("describeLogDirs", at(kafka.admin.describe_log_dirs([1]), 1), { dirs =>
         let mine: Vec<str> = []
-        for d in dirs { for r in d.replicas { if r.tp.topic == x("r") { mine.push("${said(r.tp)} ${r.size} ${r.offset_lag} ${r.is_future}") } } }
+        for d in dirs { for r in d.replicas { if r.at.topic == x("r") { mine.push("${said(r.at)} ${r.size} ${r.offset_lag} ${r.is_future}") } } }
         "${list(dirs, { d => "${d.path} ${if d.error is .Some(e) { wrong(e) } else { "null" }} ${(d.total_bytes ?? 0) > 0} ${(d.usable_bytes ?? 0) > 0} ${d.is_cordoned}" })} ${list(mine, same)}"
     })
     one("describeLogDirs nobody", at(kafka.admin.describe_log_dirs([9], .Some(1200)), 9), { _ => "done" })
-    each("describeReplicaLogDirs", kafka.admin.describe_replica_log_dirs([here.clone(), there.clone()], .None), replica, { r => "${r.current is .Some(_)} ${r.current_offset_lag} ${or_null(r.future)} ${r.future_offset_lag}" })
-    each_done("alterReplicaLogDirs", kafka.admin.alter_replica_log_dirs(ordered([(here.clone(), "/tmp/kafka-two"), (there.clone(), "/tmp/kafka-one")]), .None), replica)
-    each_done("alterReplicaLogDirs bad", kafka.admin.alter_replica_log_dirs(ordered([(here.clone(), "/tmp/none")]), .None), replica)
-    each_done("alterReplicaLogDirs nobody", kafka.admin.alter_replica_log_dirs(ordered([(kafka.admin.Replica { topic: x("r"), partition: 0, broker: 9 }, "/tmp/none")]), .Some(1200)), replica)
+    each("describeReplicaLogDirs", kafka.admin.describe_replica_log_dirs([here.clone(), there.clone()]), replica, { r => "${r.current is .Some(_)} ${r.current_offset_lag} ${or_null(r.future)} ${r.future_offset_lag}" })
+    each_done("alterReplicaLogDirs", kafka.admin.alter_replica_log_dirs([(here.clone(), "/tmp/kafka-two"), (there.clone(), "/tmp/kafka-one")]), replica)
+    each_done("alterReplicaLogDirs bad", kafka.admin.alter_replica_log_dirs([(here.clone(), "/tmp/none")]), replica)
+    each_done("alterReplicaLogDirs nobody", kafka.admin.alter_replica_log_dirs([(kafka.admin.Replica { topic: x("r"), partition: 0, broker: 9 }, "/tmp/none")], .Some(1200)), replica)
     pause(1500)
-    one("describeReplicaLogDirs moved", at(kafka.admin.describe_replica_log_dirs([here.clone()], .None), here), { r => "${or_null(r.current)} ${or_null(r.future)}" })
+    one("describeReplicaLogDirs moved", at(kafka.admin.describe_replica_log_dirs([here.clone()]), here), { r => "${or_null(r.current)} ${or_null(r.future)}" })
 }
 
 priv fn binding(b: kafka.admin.AclBinding) -> str {
@@ -263,57 +255,55 @@ priv fn acls() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock } {
     let mine = kafka.admin.AclFilter { principal: .Some(user.clone()) }
     let match_it = kafka.admin.AclFilter { resource: .Topic, name: .Some("$SIDE-tmore"), pattern: .Match }
     pause(500)
-    one("describeAcls", try kafka.admin.describe_acls(mine, .None), { all => list(all, binding) })
-    one("describeAcls match", try kafka.admin.describe_acls(match_it, .None), { all => list(all, binding) })
-    each("deleteAcls", kafka.admin.delete_acls([match_it.clone(), mine.clone()], .None), filter, { all => list(all, { row => "${binding(row.0)} ${if row.1 is .Some(e) { wrong(e) } else { "done" }}" }) })
+    one("describeAcls", try kafka.admin.describe_acls(mine), { all => list(all, binding) })
+    one("describeAcls match", try kafka.admin.describe_acls(match_it), { all => list(all, binding) })
+    each("deleteAcls", kafka.admin.delete_acls([match_it.clone(), mine.clone()]), filter, { all => list(all, { row => "${binding(row.0)} ${if row.1 is .Some(e) { wrong(e) } else { "done" }}" }) })
     pause(500)
-    one("describeAcls after", try kafka.admin.describe_acls(mine, .None), { all => list(all, binding) })
+    one("describeAcls after", try kafka.admin.describe_acls(mine), { all => list(all, binding) })
 }
 
-priv fn resource(kind: kafka.admin.ConfigType, name: str) -> kafka.admin.ConfigResource { kafka.admin.ConfigResource { kind, name: name.clone() } }
+priv fn about(r: kafka.admin.ConfigResource) -> str { "ConfigResource(type=${upper(r.kind())}, name='${r.name()}')" }
 
-priv fn about(r: kafka.admin.ConfigResource) -> str { "ConfigResource(type=${upper(r.kind)}, name='${r.name}')" }
+priv fn entries(configs: kafka.admin.Configs) -> str { chosen(configs, { _ => true }) }
 
-priv fn entries(all: Vec<kafka.admin.ConfigEntry>) -> str { list(all, { e => entry(e, true) }) }
+priv fn chosen(configs: kafka.admin.Configs, keep: kafka.admin.ConfigEntry -> bool) -> str { list(configs.all.filter(keep), { e => entry(e, true) }) }
 
 priv fn configs() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock } {
-    let topic = resource(.Topic, x("a"))
-    let all = resource(.Broker, "")
-    let missing = resource(.Topic, "missing")
-    let group = resource(.Group, x("g"))
-    let metrics = resource(.ClientMetrics, x("m"))
-    let logger = resource(.BrokerLogger, "1")
-    let plain = kafka.admin.AlterConfigsOptions {}
-    each_done("incrementalAlterConfigs", kafka.admin.incremental_alter_configs(ordered([
-        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set { value: "5000" }), ("cleanup.policy", .Append { value: "compact" })])
-        (missing.clone(), [("retention.ms", .Set { value: "5000" })])
-        (group.clone(), [("consumer.session.timeout.ms", .Set { value: "50000" })])
-        (metrics.clone(), [("interval.ms", .Set { value: "1000" }), ("metrics", .Set { value: "org.apache" })])
-        (logger.clone(), [("kafka.$SIDE-log", .Set { value: "DEBUG" })])
-        (all.clone(), [("log.cleaner.threads", .Set { value: "2" })])
-    ]), plain), about)
-    each_done("incrementalAlterConfigs bad", kafka.admin.incremental_alter_configs(ordered([
-        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set { value: "word" })]), (all.clone(), [("node.id", .Set { value: "3" })])
-    ]), plain), about)
-    each_done("incrementalAlterConfigs validate", kafka.admin.incremental_alter_configs(ordered([(topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set { value: "1" })])]), kafka.admin.AlterConfigsOptions { validate_only: true }), about)
-    each_done("incrementalAlterConfigs word", kafka.admin.incremental_alter_configs(ordered([(resource(.Broker, "word"), [("retention.ms", kafka.admin.ConfigChange.Set { value: "1" })])]), plain), about)
+    let topic = kafka.admin.ConfigResource.Topic(x("a"))
+    let all = kafka.admin.ConfigResource.AllBrokers
+    let missing = kafka.admin.ConfigResource.Topic("missing")
+    let group = kafka.admin.ConfigResource.Group(x("g"))
+    let metrics = kafka.admin.ConfigResource.ClientMetrics(x("m"))
+    let logger = kafka.admin.ConfigResource.BrokerLogger(1)
+    each_done("incrementalAlterConfigs", kafka.admin.alter_configs([
+        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set("5000")), ("cleanup.policy", .Append("compact"))])
+        (missing.clone(), [("retention.ms", .Set("5000"))])
+        (group.clone(), [("consumer.session.timeout.ms", .Set("50000"))])
+        (metrics.clone(), [("interval.ms", .Set("1000")), ("metrics", .Set("org.apache"))])
+        (logger.clone(), [("kafka.$SIDE-log", .Set("DEBUG"))])
+        (all.clone(), [("log.cleaner.threads", .Set("2"))])
+    ]), about)
+    each_done("incrementalAlterConfigs bad", kafka.admin.alter_configs([
+        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set("word"))]), (all.clone(), [("node.id", .Set("3"))])
+    ]), about)
+    each_done("incrementalAlterConfigs validate", kafka.admin.alter_configs([(topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Set("1"))])], kafka.admin.AlterConfigsOptions { validate_only: true }), about)
     pause(500)
     let full = kafka.admin.DescribeConfigsOptions { include_synonyms: true, include_documentation: true }
     each("describeConfigs", kafka.admin.describe_configs([topic.clone(), missing.clone(), all.clone(), group.clone(), metrics.clone()], full), about, entries)
-    each("describeConfigs broker", kafka.admin.describe_configs([resource(.Broker, "1")], full), about, entries)
-    each("describeConfigs plain", kafka.admin.describe_configs([topic.clone()], kafka.admin.DescribeConfigsOptions {}), about, entries)
-    each("describeConfigs logger", kafka.admin.describe_configs([logger.clone()], kafka.admin.DescribeConfigsOptions {}), about, { found => entries(found.filter({ e => e.name == "root" || e.name.contains(SIDE) })) })
-    each("describeConfigs nobody", kafka.admin.describe_configs([resource(.Broker, "9")], kafka.admin.DescribeConfigsOptions { timeout_ms: .Some(1200) }), about, { _ => "" })
-    each_done("incrementalAlterConfigs back", kafka.admin.incremental_alter_configs(ordered([
-        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Delete), ("cleanup.policy", .Subtract { value: "delete" })]), (all.clone(), [("log.cleaner.threads", .Delete)])
-    ]), plain), about)
+    each("describeConfigs broker", kafka.admin.describe_configs([.Broker(1)], full), about, entries)
+    each("describeConfigs plain", kafka.admin.describe_configs([topic.clone()]), about, entries)
+    each("describeConfigs logger", kafka.admin.describe_configs([logger.clone()]), about, { found => chosen(found, { e => e.name == "root" || e.name.contains(SIDE) }) })
+    each("describeConfigs nobody", kafka.admin.describe_configs([.Broker(9)], kafka.admin.DescribeConfigsOptions { timeout_ms: .Some(1200) }), about, { _ => "" })
+    each_done("incrementalAlterConfigs back", kafka.admin.alter_configs([
+        (topic.clone(), [("retention.ms", kafka.admin.ConfigChange.Delete), ("cleanup.policy", .Subtract("delete"))]), (all.clone(), [("log.cleaner.threads", .Delete)])
+    ]), about)
     pause(500)
-    each("describeConfigs after", kafka.admin.describe_configs([topic.clone(), all.clone()], kafka.admin.DescribeConfigsOptions {}), about, { found => entries(found.filter({ e => e.source != .DefaultConfig })) })
+    each("describeConfigs after", kafka.admin.describe_configs([topic.clone(), all.clone()]), about, { found => chosen(found, { e => e.source != .DefaultConfig }) })
     let none: Vec<kafka.admin.ConfigType> = []
     for kinds in [none, [.ClientMetrics], [.Topic, .Group, .Broker], [.Unknown]] {
-        one("listConfigResources ${kinds.len()}", try kafka.admin.list_config_resources(kinds, .None), { found => list(found.filter({ r => r.name.len() < 3 || r.name.starts_with(SIDE) }), about) })
+        one("listConfigResources ${kinds.len()}", try kafka.admin.list_config_resources(kinds), { found => list(found.filter({ r => r.name().len() < 3 || r.name().starts_with(SIDE) }), about) })
     }
-    one("listClientMetricsResources", try kafka.admin.list_client_metrics_resources(.None), { found => list(found.filter({ name => name.starts_with(SIDE) }), same) })
+    one("listClientMetricsResources", try kafka.admin.list_config_resources([.ClientMetrics]), { found => list(found.map({ r => r.name() }).filter({ name => name.starts_with(SIDE) }), same) })
 }
 
 priv fn quota(e: kafka.admin.QuotaEntity) -> str {
@@ -335,43 +325,43 @@ priv fn password(user: str, mechanism: kafka.admin.ScramMechanism, iterations: i
 priv fn users() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock } {
     let me = kafka.admin.QuotaEntity.of([("user", .Some(x("u")))])
     let default_client = kafka.admin.QuotaEntity.of([("user", .Some(x("u"))), ("client-id", .None)])
-    each_done("alterClientQuotas", kafka.admin.alter_client_quotas(ordered([
-        (me.clone(), [("producer_byte_rate", .Some(1024.5))])
-        (default_client.clone(), [("consumer_byte_rate", .Some(20000000000.0))])
-        (kafka.admin.QuotaEntity.of([("user", .Some(x("u"))), ("client-id", .Some(x("c")))]), [("nothing", .Some(1.0))])
-        (kafka.admin.QuotaEntity.of([("odd", .Some(x("u")))]), [("producer_byte_rate", .Some(1.0))])
-        (kafka.admin.QuotaEntity.of([("user", .Some(x("v")))]), [("request_percentage", .Some(50.0))])
-    ]), false, .None), quota)
-    each_done("alterClientQuotas whole", kafka.admin.alter_client_quotas(ordered([(me.clone(), [("producer_byte_rate", .Some(1024.0))])]), false, .None), quota)
+    each_done("alterClientQuotas", kafka.admin.alter_client_quotas([
+        (me.clone(), [("producer_byte_rate", .Set(1024.5))])
+        (default_client.clone(), [("consumer_byte_rate", .Set(20000000000.0))])
+        (kafka.admin.QuotaEntity.of([("user", .Some(x("u"))), ("client-id", .Some(x("c")))]), [("nothing", .Set(1.0))])
+        (kafka.admin.QuotaEntity.of([("odd", .Some(x("u")))]), [("producer_byte_rate", .Set(1.0))])
+        (kafka.admin.QuotaEntity.of([("user", .Some(x("v")))]), [("request_percentage", .Set(50.0))])
+    ], false), quota)
+    each_done("alterClientQuotas whole", kafka.admin.alter_client_quotas([(me.clone(), [("producer_byte_rate", .Set(1024.0))])]), quota)
     pause(500)
     let mine = ("user", kafka.admin.QuotaMatch.Exact { name: x("u") })
-    one("describeClientQuotas", try kafka.admin.describe_client_quotas([mine.clone()], false, .None), quotas)
-    one("describeClientQuotas strict", try kafka.admin.describe_client_quotas([mine.clone()], true, .None), quotas)
-    one("describeClientQuotas default", try kafka.admin.describe_client_quotas([mine.clone(), ("client-id", .Default)], false, .None), quotas)
-    one("describeClientQuotas any", try kafka.admin.describe_client_quotas([("client-id", .Any)], false, .None), { all => "${all.len() > 0}" })
-    one("describeClientQuotas bad", try kafka.admin.describe_client_quotas([("odd", .Any)], false, .None), quotas)
-    each_done("alterClientQuotas validate", kafka.admin.alter_client_quotas(ordered([(kafka.admin.QuotaEntity.of([("user", .Some(x("w")))]), [("producer_byte_rate", .Some(1.0))])]), true, .None), quota)
-    each_done("alterClientQuotas away", kafka.admin.alter_client_quotas(ordered([(me.clone(), [("producer_byte_rate", .None)]), (default_client.clone(), [("consumer_byte_rate", .None)])]), false, .None), quota)
+    one("describeClientQuotas", try kafka.admin.describe_client_quotas([mine.clone()]), quotas)
+    one("describeClientQuotas strict", try kafka.admin.describe_client_quotas([mine.clone()], true), quotas)
+    one("describeClientQuotas default", try kafka.admin.describe_client_quotas([mine.clone(), ("client-id", .Default)]), quotas)
+    one("describeClientQuotas any", try kafka.admin.describe_client_quotas([("client-id", .Any)]), { all => "${all.len() > 0}" })
+    one("describeClientQuotas bad", try kafka.admin.describe_client_quotas([("odd", .Any)]), quotas)
+    each_done("alterClientQuotas validate", kafka.admin.alter_client_quotas([(kafka.admin.QuotaEntity.of([("user", .Some(x("w")))]), [("producer_byte_rate", .Set(1.0))])], true), quota)
+    each_done("alterClientQuotas away", kafka.admin.alter_client_quotas([(me.clone(), [("producer_byte_rate", .Delete)]), (default_client.clone(), [("consumer_byte_rate", .Delete)])], false), quota)
     pause(500)
-    one("describeClientQuotas after", try kafka.admin.describe_client_quotas([mine.clone()], false, .None), quotas)
+    one("describeClientQuotas after", try kafka.admin.describe_client_quotas([mine.clone()]), quotas)
     each_done("alterUserScramCredentials", kafka.admin.alter_user_scram_credentials([
         password(x("u"), .ScramSha256, 4096, "throwaway"), password(x("few"), .ScramSha256, 10, "throwaway")
         .Delete { user: x("none"), mechanism: .ScramSha256 }, password("", .ScramSha256, 4096, "throwaway"), password(x("empty"), .ScramSha256, 4096, "")
         .Delete { user: x("odd"), mechanism: .Unknown }, password(x("twice"), .ScramSha256, 4096, "throwaway"), .Delete { user: x("twice"), mechanism: .ScramSha256 }
     ], .None), same)
-    each_done("alterUserScramCredentials second", kafka.admin.alter_user_scram_credentials([password(x("u"), .ScramSha512, 5000, "throwaway")], .None), same)
+    each_done("alterUserScramCredentials second", kafka.admin.alter_user_scram_credentials([password(x("u"), .ScramSha512, 5000, "throwaway")]), same)
     pause(500)
-    let some = try kafka.admin.describe_user_scram_credentials([x("u"), x("none")], .None)
+    let some = try kafka.admin.describe_user_scram_credentials([x("u"), x("none")])
     for user in [x("u"), x("none")] { one("describeUserScramCredentials $user", at_of(some, user), credentials) }
-    one("describeUserScramCredentials all", try kafka.admin.describe_user_scram_credentials([], .None), { all =>
+    one("describeUserScramCredentials all", try kafka.admin.describe_user_scram_credentials([]), { all =>
         list(all.entries().filter({ row => row.0.starts_with(SIDE) }), { row => "${row.0} ${if row.1 is .Ok(c) { credentials(c) } else { "failed" }}" })
     })
-    one("describeUserScramCredentials twice", at_of(try kafka.admin.describe_user_scram_credentials([x("u"), x("u")], .None), x("u")), credentials)
-    each_done("alterUserScramCredentials away", kafka.admin.alter_user_scram_credentials([.Delete { user: x("u"), mechanism: .ScramSha256 }], .None), same)
-    one("createDelegationToken", try kafka.admin.create_delegation_token(kafka.admin.CreateTokenOptions {}), { _ => "done" })
-    one("createDelegationToken owner", try kafka.admin.create_delegation_token(kafka.admin.CreateTokenOptions { owner: .Some(kafka.admin.Principal { name: "a" }), renewers: [kafka.admin.Principal { name: "b" }], max_lifetime_ms: 5000 }), { _ => "done" })
-    one("renewDelegationToken", try kafka.admin.renew_delegation_token([1, 2], -1, .None), { _ => "done" })
-    one("expireDelegationToken", try kafka.admin.expire_delegation_token([1, 2], -1, .None), { _ => "done" })
+    one("describeUserScramCredentials twice", at_of(try kafka.admin.describe_user_scram_credentials([x("u"), x("u")]), x("u")), credentials)
+    each_done("alterUserScramCredentials away", kafka.admin.alter_user_scram_credentials([.Delete { user: x("u"), mechanism: .ScramSha256 }]), same)
+    one("createDelegationToken", try kafka.admin.create_delegation_token(), { _ => "done" })
+    one("createDelegationToken owner", try kafka.admin.create_delegation_token(kafka.admin.CreateTokenOptions { owner: .Some(kafka.admin.Principal { name: "a" }), renewers: [kafka.admin.Principal { name: "b" }], max_lifetime_ms: .Some(5000) }), { _ => "done" })
+    one("renewDelegationToken", try kafka.admin.renew_delegation_token([1, 2]), { _ => "done" })
+    one("expireDelegationToken", try kafka.admin.expire_delegation_token([1, 2]), { _ => "done" })
     one("describeDelegationToken", try kafka.admin.describe_delegation_tokens(.None, .None), { all => "${all.len()}" })
 }
 
@@ -387,9 +377,9 @@ priv fn cluster_of(c: kafka.admin.ClusterDescription) -> str {
     "${ids(c.nodes)} ${if c.controller is .Some(n) { "${n.id}" } else { "none" }} ${(c.id ?? "").len()} ${ops(c.authorized_operations)}"
 }
 
-priv fn level(name: str, max_level: i16, kind: kafka.admin.Upgrade) -> std.OrderedMap<str, kafka.admin.FeatureUpdate> { ordered([(name.clone(), kafka.admin.FeatureUpdate { max_level, kind })]) }
+priv fn level(name: str, max_level: i16, kind: kafka.admin.Upgrade) -> Vec<(str, kafka.admin.FeatureUpdate)> { [(name.clone(), kafka.admin.FeatureUpdate { max_level, kind })] }
 
-priv fn updated(name: str, got: Result<std.OrderedMap<str, Result<(), kafka.Error>>, kafka.Error>) needs { std.sys.Stdio } {
+priv fn updated(name: str, got: Result<kafka.admin.Results<str, ()>, kafka.Error>) needs { std.sys.Stdio } {
     match got {
         .Ok(all) => each_done(name, all, same)
         .Err(e) => say(name, wrong(e))
@@ -397,18 +387,18 @@ priv fn updated(name: str, got: Result<std.OrderedMap<str, Result<(), kafka.Erro
 }
 
 priv fn cluster() needs { kafka.admin.Admin, std.sys.Stdio } {
-    one("describeCluster", try kafka.admin.describe_cluster(kafka.admin.DescribeClusterOptions {}), cluster_of)
+    one("describeCluster", try kafka.admin.describe_cluster(), cluster_of)
     one("describeCluster more", try kafka.admin.describe_cluster(kafka.admin.DescribeClusterOptions { include_authorized_operations: true, include_fenced_brokers: true }), cluster_of)
     anywhere("")
-    one("describeFeatures node", try kafka.admin.describe_features(.Some(1), .None), features)
+    one("describeFeatures node", try kafka.admin.describe_features(.Some(1)), features)
     one("describeFeatures nobody", try kafka.admin.describe_features(.Some(9), .Some(1200)), features)
-    updated("updateFeatures high", try kafka.admin.update_features(level("group.version", 99, .Upgrade), false, .None))
-    updated("updateFeatures unknown", try kafka.admin.update_features(level("odd", 99, .Upgrade), false, .None))
-    updated("updateFeatures same", try kafka.admin.update_features(level("group.version", 1, .Upgrade), true, .None))
-    updated("updateFeatures down", try kafka.admin.update_features(level("group.version", 0, .SafeDowngrade), true, .None))
-    updated("updateFeatures none", try kafka.admin.update_features(std.OrderedMap.new(), false, .None))
-    updated("updateFeatures blank", try kafka.admin.update_features(level(" ", 99, .Upgrade), false, .None))
-    updated("updateFeatures zero", try kafka.admin.update_features(level("a", 0, .Upgrade), false, .None))
+    updated("updateFeatures high", try kafka.admin.update_features(level("group.version", 99, .Upgrade), false))
+    updated("updateFeatures unknown", try kafka.admin.update_features(level("odd", 99, .Upgrade), false))
+    updated("updateFeatures same", try kafka.admin.update_features(level("group.version", 1, .Upgrade), true))
+    updated("updateFeatures down", try kafka.admin.update_features(level("group.version", 0, .SafeDowngrade), true))
+    updated("updateFeatures none", try kafka.admin.update_features([], false))
+    updated("updateFeatures blank", try kafka.admin.update_features(level(" ", 99, .Upgrade), false))
+    updated("updateFeatures zero", try kafka.admin.update_features(level("a", 0, .Upgrade), false))
     one("clientInstanceId", try kafka.admin.client_instance_id(1000), { _ => "done" })
 }
 
@@ -418,12 +408,12 @@ priv fn anywhere(place: str) needs { kafka.admin.Admin, std.sys.Stdio } {
     one("describeMetadataQuorum$place", try kafka.admin.describe_metadata_quorum(.None), { q =>
         "${q.leader} ${q.leader_epoch > 0} ${q.high_watermark > 0} ${list(q.voters, voter)} ${list(q.observers, voter)} ${list(q.nodes, { n => "${n.0} ${list(n.1, { e => "${e.listener} ${e.host} ${e.port}" })}" })}"
     })
-    done("unregisterBroker$place", try kafka.admin.unregister_broker(99, .None))
-    done("unregisterController$place", try kafka.admin.unregister_controller(99, .None))
+    done("unregisterBroker$place", try kafka.admin.unregister_broker(99))
+    done("unregisterController$place", try kafka.admin.unregister_controller(99))
     let directory = kafka.wire.Uuid { hi: 1, lo: 2 }
     let endpoint = kafka.admin.RaftEndpoint { listener: "CONTROLLER", host: "localhost", port: 1 }
     done("addRaftVoter$place", try kafka.admin.add_raft_voter(2, directory, [endpoint.clone()], .None, .None))
-    done("addRaftVoter cluster$place", try kafka.admin.add_raft_voter(2, directory, [endpoint], .Some("odd"), .None))
+    done("addRaftVoter cluster$place", try kafka.admin.add_raft_voter(2, directory, [endpoint], .Some("odd")))
     done("removeRaftVoter$place", try kafka.admin.remove_raft_voter(2, directory, .None, .None))
 }
 
@@ -467,87 +457,83 @@ priv fn streams_group(g: kafka.admin.StreamsGroup) -> str {
     "${g.id} ${name_of(g.state)} at ${place(g.coordinator)} ${ops(g.authorized_operations)} ${g.epoch} ${g.target_epoch} ${g.topology_epoch} ${or(g.assignor)} $parts $members ${upper(g.topology_status)} $topology"
 }
 
-priv fn share_offsets(all: std.OrderedMap<kafka.cluster.TopicPartition, Option<kafka.admin.ShareOffset>>) -> str {
+priv fn share_offsets(all: std.OrderedMap<kafka.TopicPartition, Option<kafka.admin.ShareOffset>>) -> str {
     list(all.entries(), { row => if row.1 is .Some(o) { "${said(row.0)} ${o.start} ${or(o.leader_epoch)} ${or(o.lag)}" } else { "${said(row.0)} none" } })
 }
 
 priv fn groups() needs { kafka.admin.Admin, std.sys.Stdio } {
-    say("listGroups", listings(kafka.admin.list_groups(kafka.admin.ListGroupsOptions {})))
+    say("listGroups", listings(kafka.admin.list_groups()))
     say("listGroups consumers", listings(kafka.admin.list_groups(kafka.admin.ListGroupsOptions.for_consumer_groups())))
     say("listGroups share", listings(kafka.admin.list_groups(kafka.admin.ListGroupsOptions.for_share_groups())))
     say("listGroups streams", listings(kafka.admin.list_groups(kafka.admin.ListGroupsOptions.for_streams_groups())))
     say("listGroups empty", listings(kafka.admin.list_groups(kafka.admin.ListGroupsOptions { states: [.Empty] })))
-    let consumers = kafka.admin.list_consumer_groups(kafka.admin.ListGroupsOptions {})
+    let consumers = kafka.admin.list_groups(kafka.admin.ListGroupsOptions { protocols: ["", "consumer"] })
     say("listConsumerGroups", list(consumers.listings.filter({ g => g.id.starts_with("st-") }), { g => "${g.id} ${name_or(g.kind)} ${g.protocol.is_empty()} ${name_or(g.state)}" }))
     let ids = ["st-consumer", "st-classic", "st-empty", "st-share", "st-streams", "st-missing"]
     let full = kafka.admin.DescribeGroupsOptions { include_authorized_operations: true }
     each("describeConsumerGroups", kafka.admin.describe_consumer_groups(ids, full), same, { g =>
         "${g.id} ${g.is_simple} ${g.assignor} ${name_of(g.kind)} ${name_of(g.state)} at ${place(g.coordinator)} ${ops(g.authorized_operations)} ${or(g.epoch)} ${or(g.target_epoch)} ${list(g.members, member)}"
     })
-    each("describeClassicGroups", kafka.admin.describe_classic_groups(ids, kafka.admin.DescribeGroupsOptions {}), same, { g =>
+    each("describeClassicGroups", kafka.admin.describe_classic_groups(ids), same, { g =>
         "${g.id} '${g.protocol}' ${g.protocol_data} ${name_of(g.state)} at ${place(g.coordinator)} ${ops(g.authorized_operations)} ${list(g.members, member)}"
     })
     each("describeShareGroups", kafka.admin.describe_share_groups(ids, full), same, { g =>
         "${g.id} ${name_of(g.state)} at ${place(g.coordinator)} ${ops(g.authorized_operations)} ${g.epoch} ${g.target_epoch} ${list(g.members, { m => "${m.id} ${or(m.rack)} ${m.client_id} ${m.host} ${partitions(m.partitions)} ${m.epoch}" })}"
     })
     each("describeStreamsGroups", kafka.admin.describe_streams_groups(ids, kafka.admin.DescribeStreamsOptions { include_authorized_operations: true, include_topology: true }), same, streams_group)
-    let every: Option<Vec<kafka.cluster.TopicPartition>> = .None
-    let asked = ordered([("st-classic", Option<Vec<kafka.cluster.TopicPartition>>.Some([tp("st-a", 0), tp("missing", 0)])), ("st-empty", every.clone()), ("st-missing", every.clone())])
+    let every: Option<Vec<kafka.TopicPartition>> = .None
+    let asked = [("st-classic", Option<Vec<kafka.TopicPartition>>.Some([tp("st-a", 0), tp("missing", 0)])), ("st-empty", every.clone()), ("st-missing", every.clone())]
     for stable in [false, true] {
-        each("listConsumerGroupOffsets $stable", kafka.admin.list_consumer_group_offsets(asked, kafka.admin.ListGroupOffsetsOptions { require_stable: stable }), same, offsets)
+        each("listConsumerGroupOffsets $stable", kafka.admin.list_group_offsets(asked, kafka.admin.ListGroupOffsetsOptions { require_stable: stable }), same, offsets)
     }
-    one("listStreamsGroupOffsets", at(kafka.admin.list_streams_group_offsets(ordered([("st-empty", every.clone())]), kafka.admin.ListGroupOffsetsOptions {}), "st-empty"), offsets)
-    let some = ordered([
-        (tp("missing", 0), kafka.admin.CommittedOffset { offset: 1 }), (tp("st-a", 0), kafka.admin.CommittedOffset { offset: 7, leader_epoch: .Some(3), metadata: "mine" })
-        (tp("st-a", 1), kafka.admin.CommittedOffset { offset: 8 }), (tp("st-a", 2), kafka.admin.CommittedOffset { offset: 1, metadata: "x".repeat(5000) })
-    ])
+    one("listStreamsGroupOffsets", at(kafka.admin.list_group_offsets([("st-empty", every.clone())]), "st-empty"), offsets)
+    let some = [
+        (tp("missing", 0), kafka.CommittedOffset { offset: 1 }), (tp("st-a", 0), kafka.CommittedOffset { offset: 7, leader_epoch: .Some(3), metadata: "mine" })
+        (tp("st-a", 1), kafka.CommittedOffset { offset: 8 }), (tp("st-a", 2), kafka.CommittedOffset { offset: 1, metadata: "x".repeat(5000) })
+    ]
     for g in [x("g"), "st-consumer"] {
-        let changed = try kafka.admin.alter_consumer_group_offsets(g, some, .None)
-        for p in some.keys() { done("alterConsumerGroupOffsets $g ${said(p)}", at_of(changed, p)) }
+        let changed = try kafka.admin.alter_group_offsets(g, some)
+        for (p, _) in some { done("alterConsumerGroupOffsets $g ${said(p)}", at_of(changed, p)) }
     }
-    done("alterStreamsGroupOffsets", at_of(try kafka.admin.alter_streams_group_offsets(x("s"), ordered([(tp("st-a", 0), kafka.admin.CommittedOffset { offset: 7 })]), .None), tp("st-a", 0)))
-    one("listConsumerGroupOffsets after", at(kafka.admin.list_consumer_group_offsets(ordered([(x("g"), every.clone())]), kafka.admin.ListGroupOffsetsOptions {}), x("g")), offsets)
+    done("alterStreamsGroupOffsets", at_of(try kafka.admin.alter_group_offsets(x("s"), [(tp("st-a", 0), kafka.CommittedOffset { offset: 7 })]), tp("st-a", 0)))
+    one("listConsumerGroupOffsets after", at(kafka.admin.list_group_offsets([(x("g"), every.clone())]), x("g")), offsets)
     let two = [tp("missing", 0), tp("st-a", 1)]
     for g in [x("g"), "st-missing", "st-classic"] {
-        let gone = try kafka.admin.delete_consumer_group_offsets(g, two, .None)
+        let gone = try kafka.admin.delete_group_offsets(g, two)
         for p in two { done("deleteConsumerGroupOffsets $g ${said(p)}", at_of(gone, p)) }
     }
-    done("deleteStreamsGroupOffsets", at_of(try kafka.admin.delete_streams_group_offsets(x("s"), [tp("st-a", 0)], .None), tp("st-a", 0)))
-    each_done("deleteConsumerGroups", kafka.admin.delete_consumer_groups([x("g"), "st-missing", "st-consumer", "st-classic"], .None), same)
-    each_done("deleteStreamsGroups", kafka.admin.delete_streams_groups([x("s"), "st-streams"], .None), same)
+    done("deleteStreamsGroupOffsets", at_of(try kafka.admin.delete_group_offsets(x("s"), [tp("st-a", 0)]), tp("st-a", 0)))
+    each_done("deleteConsumerGroups", kafka.admin.delete_groups([x("g"), "st-missing", "st-consumer", "st-classic"]), same)
+    each_done("deleteStreamsGroups", kafka.admin.delete_groups([x("s"), "st-streams"]), same)
     for g in [x("share"), "st-share", "st-classic"] {
-        let changed = try kafka.admin.alter_share_group_offsets(g, ordered([(tp("st-a", 0), 3i64), (tp("missing", 0), 1)]), .None)
+        let changed = try kafka.admin.alter_share_group_offsets(g, [(tp("st-a", 0), 3i64), (tp("missing", 0), 1)])
         for p in [tp("missing", 0), tp("st-a", 0)] { done("alterShareGroupOffsets $g ${said(p)}", at_of(changed, p)) }
     }
     for g in [x("share"), "st-missing", "st-classic"] {
-        one("listShareGroupOffsets $g", at(kafka.admin.list_share_group_offsets(ordered([(g.clone(), every.clone())]), .None), g), share_offsets)
-        one("listShareGroupOffsets some $g", at(kafka.admin.list_share_group_offsets(ordered([(g.clone(), .Some([tp("st-a", 0), tp("st-a", 2), tp("missing", 0)]))]), .None), g), share_offsets)
+        one("listShareGroupOffsets $g", at(kafka.admin.list_share_group_offsets([(g.clone(), every.clone())]), g), share_offsets)
+        one("listShareGroupOffsets some $g", at(kafka.admin.list_share_group_offsets([(g.clone(), .Some([tp("st-a", 0), tp("st-a", 2), tp("missing", 0)]))]), g), share_offsets)
     }
     for g in [x("share"), "st-share", "st-missing"] {
-        let gone = try kafka.admin.delete_share_group_offsets(g, ["st-a", "missing"], .None)
+        let gone = try kafka.admin.delete_share_group_offsets(g, ["st-a", "missing"])
         for t in ["missing", "st-a"] { done("deleteShareGroupOffsets $g $t", at_of(gone, t)) }
     }
-    each_done("deleteShareGroups", kafka.admin.delete_share_groups([x("share"), "st-share", "st-missing", "st-classic"], .None), same)
-    let usual = kafka.admin.RemoveMembersOptions {}
-    let first = try kafka.admin.remove_members_from_consumer_group(x("members"), ["first", "odd"], usual)
+    each_done("deleteShareGroups", kafka.admin.delete_groups([x("share"), "st-share", "st-missing", "st-classic"]), same)
+    let first = try kafka.admin.remove_members(x("members"), ["first", "odd"])
     for m in ["first", "odd"] { done("removeMembersFromConsumerGroup $m", at_of(first, kafka.admin.MemberId { instance: .Some(m.clone()) })) }
-    done("removeMembersFromConsumerGroup all", all_done(try kafka.admin.remove_members_from_consumer_group(x("members"), [], usual)))
-    done("removeMembersFromConsumerGroup missing", at_of(try kafka.admin.remove_members_from_consumer_group("st-missing", ["first"], usual), kafka.admin.MemberId { instance: .Some("first") }))
-    done("removeMembersFromConsumerGroup all missing", all_done(try kafka.admin.remove_members_from_consumer_group("st-missing", [], usual)))
+    done("removeMembersFromConsumerGroup all", all_done(try kafka.admin.remove_members(x("members"))))
+    done("removeMembersFromConsumerGroup missing", at_of(try kafka.admin.remove_members("st-missing", ["first"]), kafka.admin.MemberId { instance: .Some("first") }))
+    done("removeMembersFromConsumerGroup all missing", all_done(try kafka.admin.remove_members("st-missing")))
 }
 
 /// The first failure of all.
-priv fn all_done<K: std.Clone>(got: Result<std.OrderedMap<K, Result<(), kafka.Error>>, kafka.Error>) -> Result<(), kafka.Error> {
+priv fn all_done<K: std.Clone>(got: Result<kafka.admin.Results<K, ()>, kafka.Error>) -> Result<(), kafka.Error> {
     match got {
-        .Ok(all) => {
-            for (_, r) in all.entries() { if r is .Err(e) { return .Err(e.clone()) } }
-            .Ok(())
-        }
+        .Ok(all) => try all.check()
         .Err(e) => .Err(e.clone())
     }
 }
 
-priv fn listed(all: std.OrderedMap<i32, Result<Vec<kafka.admin.TransactionListing>, kafka.Error>>) -> Result<Vec<(i32, Vec<kafka.admin.TransactionListing>)>, kafka.Error> {
+priv fn listed(all: kafka.admin.Results<i32, Vec<kafka.admin.TransactionListing>>) -> Result<Vec<(i32, Vec<kafka.admin.TransactionListing>)>, kafka.Error> {
     let out: Vec<(i32, Vec<kafka.admin.TransactionListing>)> = []
     for (id, r) in all.entries() {
         match r {
@@ -567,7 +553,7 @@ priv fn transaction_list(name: str, options: kafka.admin.ListTransactionsOptions
 }
 
 priv fn transactions() needs { kafka.admin.Admin, std.sys.Stdio } {
-    each("describeTransactions", kafka.admin.describe_transactions(["st-txn", "st-missing"], .None), same, { t =>
+    each("describeTransactions", kafka.admin.describe_transactions(["st-txn", "st-missing"]), same, { t =>
         "${t.coordinator} ${name_of(t.state)} ${t.producer_id >= 0} ${t.producer_epoch} ${t.timeout_ms} ${t.started_ms is .Some(_)} ${partitions(t.partitions)}"
     })
     transaction_list("listTransactions", kafka.admin.ListTransactionsOptions {}, true)
@@ -576,27 +562,27 @@ priv fn transactions() needs { kafka.admin.Admin, std.sys.Stdio } {
     transaction_list("listTransactions long", kafka.admin.ListTransactionsOptions { longer_than_ms: .Some(3600000) }, false)
     transaction_list("listTransactions producers", kafka.admin.ListTransactionsOptions { producer_ids: [999999] }, false)
     transaction_list("listTransactions pattern", kafka.admin.ListTransactionsOptions { id_pattern: "(" }, false)
-    each("fenceProducers", kafka.admin.fence_producers([x("p"), x("q")], .None), same, { p => "${p.epoch}" })
-    one("fenceProducers again", at(kafka.admin.fence_producers([x("p")], .None), x("p")), { p => "${p.epoch}" })
-    done("forceTerminateTransaction", try kafka.admin.force_terminate_transaction(x("p"), .None))
+    each("fenceProducers", kafka.admin.fence_producers([x("p"), x("q")]), same, { p => "${p.epoch}" })
+    one("fenceProducers again", at(kafka.admin.fence_producers([x("p")]), x("p")), { p => "${p.epoch}" })
+    done("forceTerminateTransaction", try kafka.admin.force_terminate_transaction(x("p")))
 }
 
 /// What can be asked of controllers.
 pub fn controllers() needs { kafka.admin.Admin, std.sys.Stdio, std.sys.Clock } {
-    one("controllers describeCluster", try kafka.admin.describe_cluster(kafka.admin.DescribeClusterOptions {}), { c => ids(c.nodes) })
+    one("controllers describeCluster", try kafka.admin.describe_cluster(), { c => ids(c.nodes) })
     one("controllers describeCluster fenced", try kafka.admin.describe_cluster(kafka.admin.DescribeClusterOptions { include_fenced_brokers: true }), { c => ids(c.nodes) })
     anywhere(" controllers")
-    one("controllers listTopics", try kafka.admin.list_topics(kafka.admin.ListTopicsOptions {}), { _ => "" })
-    each("controllers createTopics", kafka.admin.create_topics([kafka.admin.NewTopic { name: x("z"), partitions: .Some(1), replication: .Some(1) }], kafka.admin.CreateTopicsOptions {}), same, { _ => "done" })
-    each("controllers describeConsumerGroups", kafka.admin.describe_consumer_groups(["st-empty"], kafka.admin.DescribeGroupsOptions {}), same, { _ => "" })
-    let all = resource(.Broker, "")
-    each_done("controllers incrementalAlterConfigs", kafka.admin.incremental_alter_configs(ordered([(all.clone(), [("log.cleaner.threads", kafka.admin.ConfigChange.Set { value: "3" })])]), kafka.admin.AlterConfigsOptions {}), about)
+    one("controllers listTopics", try kafka.admin.list_topics(), { _ => "" })
+    each("controllers createTopics", kafka.admin.create_topics([kafka.admin.NewTopic { name: x("z"), partitions: .Some(1), replication: .Some(1) }]), same, { _ => "done" })
+    each("controllers describeConsumerGroups", kafka.admin.describe_consumer_groups(["st-empty"]), same, { _ => "" })
+    let all = kafka.admin.ConfigResource.AllBrokers
+    each_done("controllers incrementalAlterConfigs", kafka.admin.alter_configs([(all.clone(), [("log.cleaner.threads", kafka.admin.ConfigChange.Set("3"))])]), about)
     pause(500)
-    each("controllers describeConfigs", kafka.admin.describe_configs([all.clone()], kafka.admin.DescribeConfigsOptions {}), about, entries)
-    each_done("controllers incrementalAlterConfigs back", kafka.admin.incremental_alter_configs(ordered([(all.clone(), [("log.cleaner.threads", kafka.admin.ConfigChange.Delete)])]), kafka.admin.AlterConfigsOptions {}), about)
+    each("controllers describeConfigs", kafka.admin.describe_configs([all.clone()]), about, entries)
+    each_done("controllers incrementalAlterConfigs back", kafka.admin.alter_configs([(all.clone(), [("log.cleaner.threads", kafka.admin.ConfigChange.Delete)])]), about)
     one("controllers listPartitionReassignments", try kafka.admin.list_partition_reassignments(.None, .None), reassignments)
-    one("controllers describeAcls", try kafka.admin.describe_acls(kafka.admin.AclFilter {}, .None), { found => "${found.len()}" })
-    updated("controllers updateFeatures", try kafka.admin.update_features(level("odd", 9, .Upgrade), false, .None))
+    one("controllers describeAcls", try kafka.admin.describe_acls(kafka.admin.AclFilter {}), { found => "${found.len()}" })
+    updated("controllers updateFeatures", try kafka.admin.update_features(level("odd", 9, .Upgrade), false))
 }
 
 /// Everything that is asked through brokers.

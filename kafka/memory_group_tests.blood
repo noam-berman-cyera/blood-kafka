@@ -4,12 +4,12 @@ namespace kafka.memory_group_tests
 const EACH: i64 = 20
 const PARTITIONS: i32 = 4
 
-fn fill(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+fn fill(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) needs { kafka.Host } fails { kafka.Error } {
     broker.with_mutex({ mut b => {
         b.create_topic("orders", PARTITIONS)
         b.groups.heartbeat_ms = 50
     } })
-    provide { kafka.Producer.Memory(broker, []) } {
+    provide { kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config {}) } {
         for i in 0..EACH { for p in 0..PARTITIONS { kafka.Producer.send(kafka.Record { topic: "orders", partition: .Some(p), value: .Some(std.bytes.of_str("$p/$i")) })?.forget() } }
     }
 }
@@ -20,16 +20,16 @@ struct Told { values: Vec<str>, held: Vec<i32>, error: str }
 struct Work { broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>, members: u64, ready: std.sync.Shared<std.sync.Mutex<u64>> }
 
 /// Reads until each member has had its share of the partitions and all of them are read, then closes.
-fn member(move w: Work) -> Told needs { kafka.Host, std.sys.Threads } {
+fn member(move w: Work) -> Told needs { kafka.Host } {
     let Work { broker, settings, members, ready } = move w
     let told = Told { values: [], held: [], error: "" }
     try {
-        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
             kafka.Consumer.subscribe(["orders"])?
             let until = kafka.net.now_ms() + 20_000
             while kafka.net.now_ms() < until {
                 for r in kafka.Consumer.poll<Option<str>, str>(20)?.records { told.values.push(r.value.clone()) }
-                kafka.Consumer.commit_sync(.None, .None) catch { _ => {} }
+                kafka.Consumer.commit() catch { _ => {} }
                 let now = kafka.Consumer.assignment()?.map({ tp => tp.partition })
                 if told.held.len() == 0 && now.len() == PARTITIONS.to_u64() / members {
                     told.held = now
@@ -37,7 +37,7 @@ fn member(move w: Work) -> Told needs { kafka.Host, std.sys.Threads } {
                 }
                 if std.sync.Shared.with_mutex(ready, { mut n => n }) == members && is_read(broker) { break }
             }
-            kafka.Consumer.close(.None, .Default)?
+            kafka.Consumer.close()?
         }
     } catch { e => told.error = "$e" }
     std.sync.Shared.release_mutex(move broker)
@@ -53,7 +53,7 @@ fn is_read(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> bool
     } })
 }
 
-fn two_members(protocol: str) needs { kafka.Host, std.sys.Threads, std.test.Asserts } fails { kafka.Error } {
+fn two_members(protocol: str) needs { kafka.Host, std.test.Asserts } fails { kafka.Error } {
     let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
     defer std.sync.Shared.release_mutex(move broker)
     fill(broker)?
@@ -94,20 +94,20 @@ fn two_members(protocol: str) needs { kafka.Host, std.sys.Threads, std.test.Asse
 }
 
 test "two members of the classic protocol share a topic" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } { two_members("classic")? }
+    provide { kafka.openssl.Sys, kafka.Host } { two_members("classic")? }
 }
 
 test "two members of the new protocol share a topic" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } { two_members("consumer")? }
+    provide { kafka.openssl.Sys, kafka.Host } { two_members("consumer")? }
 }
 
 test "a transaction commits what the consumer read, but not for a member that is no longer in the group" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(2))
         defer std.sync.Shared.release_mutex(move broker)
         fill(broker)?
         let settings: Vec<(str, str)> = [("group.id", "g"), ("auto.offset.reset", "earliest"), ("enable.auto.commit", "false"), ("heartbeat.interval.ms", "50")]
-        provide { kafka.assign.Assignors.Of([.Range]), kafka.Producer.Memory(broker, [("transactional.id", "x")]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        provide { kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("transactional.id", "x")])), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
             kafka.Producer.init_transactions()?
             kafka.Consumer.subscribe(["orders"])?
             let got = kafka.Consumer.poll<Option<str>, str>(5000)?
@@ -122,7 +122,7 @@ test "a transaction commits what the consumer read, but not for a member that is
             let at = got.next[0].1.offset
             assert broker.with_mutex({ mut b => b.committed("g", "orders", place) }) == .Some(at)
             assert broker.with_mutex({ mut b => b.records("done", 0).len() }) == got.records.len()
-            kafka.Consumer.close(.None, .Default)?
+            kafka.Consumer.close()?
             kafka.Producer.begin_transaction()?
             let why = try { kafka.Producer.send_offsets(got.next, group)?; "" } catch { e => e.kind.name() }
             std.test.assert_eq_str("", why, "CommitFailedException")
@@ -132,12 +132,12 @@ test "a transaction commits what the consumer read, but not for a member that is
 }
 
 test "a read waits for records as long as the consumer says" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
         defer std.sync.Shared.release_mutex(move broker)
         broker.with_mutex({ mut b => b.create_topic("orders", 1) })
-        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, [("fetch.max.wait.ms", "200")]), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
-            kafka.Consumer.assign([kafka.cluster.TopicPartition { topic: "orders", partition: 0 }])?
+        provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of([("fetch.max.wait.ms", "200")])) } {
+            kafka.Consumer.assign([kafka.TopicPartition { topic: "orders", partition: 0 }])?
             kafka.Consumer.seek_to_beginning([])?
             assert kafka.Consumer.poll<Option<str>, str>(1000)?.records.len() == 0
         }
@@ -147,7 +147,7 @@ test "a read waits for records as long as the consumer says" {
 }
 
 test "the brokers look for the topics of a pattern, also for those that come later" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let broker = std.sync.Shared.new_mutex(kafka.memory.Broker.new(1))
         defer std.sync.Shared.release_mutex(move broker)
         broker.with_mutex({ mut b => {
@@ -156,7 +156,7 @@ test "the brokers look for the topics of a pattern, also for those that come lat
             b.groups.heartbeat_ms = 50
         } })
         let settings: Vec<(str, str)> = [("group.id", "g"), ("group.protocol", "consumer"), ("fetch.max.wait.ms", "20"), ("metadata.max.age.ms", "100")]
-        provide { kafka.assign.Assignors.Of([.Range]), kafka.Consumer.Memory(broker, settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+        provide { kafka.memory.Cluster.Of(broker), kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
             kafka.Consumer.subscribe_re2j("orders-[0-9]+")?
             for (count, all) in [(1u64, "orders-1"), (2u64, "orders-1 orders-2")] {
                 let until = kafka.net.now_ms() + 10_000
@@ -166,7 +166,25 @@ test "the brokers look for the topics of a pattern, also for those that come lat
                 std.test.assert_eq_str("", std.text.join(topics, " "), all)
                 if count == 1 { broker.with_mutex({ mut b => b.create_topic("orders-2", 1) }) }
             }
-            kafka.Consumer.close(.None, .Default)?
+            kafka.Consumer.close()?
+        }
+    }
+}
+
+test "in both protocols a member has its partitions in the order of their names, not in that of the topics' ids" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        // The cluster numbers its topics in the order in which they are made.
+        kafka.memory.Cluster.create_topic("odd", 1)
+        kafka.memory.Cluster.create_topic("a.b", 2)
+        for protocol in ["classic", "consumer"] {
+            let settings: Vec<(str, str)> = [("group.id", protocol.clone()), ("group.protocol", protocol.clone()), ("fetch.max.wait.ms", "20")]
+            provide { kafka.Consumer.Memory(kafka.Consumer.Config.of(settings)) } {
+                kafka.Consumer.subscribe(["odd", "a.b"])?
+                let until = kafka.net.now_ms() + 20_000
+                while kafka.Consumer.assignment()?.len() < 3 && kafka.net.now_ms() < until { let _ = kafka.Consumer.poll<Option<str>, str>(20)? }
+                std.test.assert_eq_str(protocol, std.text.join(kafka.Consumer.assignment()?.map({ tp => "$tp" }), " "), "a.b-0 a.b-1 odd-0")
+                kafka.Consumer.close()?
+            }
         }
     }
 }

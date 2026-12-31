@@ -16,45 +16,45 @@ priv const LAST: i32 = -1
 pub struct Session {
     priv id: i32 = 0
     priv epoch: i32 = 0
-    priv partitions: std.OrderedMap<kafka.cluster.TopicPartition, Wanted>
+    priv partitions: std.OrderedMap<kafka.TopicPartition, Wanted>
     priv names: Map<kafka.wire.Uuid, str>
 }
 
-pub struct SessionTopic { pub id: kafka.wire.Uuid, pub tp: kafka.cluster.TopicPartition }
+pub struct SessionTopic { pub id: kafka.wire.Uuid, pub tp: kafka.TopicPartition }
 
 pub struct SessionRequest {
     pub id: i32
     pub epoch: i32
-    pub send: Vec<(kafka.cluster.TopicPartition, Wanted)> = []
+    pub send: Vec<(kafka.TopicPartition, Wanted)> = []
     pub forget: Vec<SessionTopic> = []
     pub replace: Vec<SessionTopic> = []
     /// Versions from 13 name topics by id, which needs the id of each.
     pub has_ids: bool
     /// Where the fetch of each partition of the session starts.
-    pub offsets: Map<kafka.cluster.TopicPartition, i64>
+    pub offsets: Map<kafka.TopicPartition, i64>
 }
 
 pub fn Session.new() -> Session {
-    Session { partitions: std.OrderedMap.new<kafka.cluster.TopicPartition, Wanted>(), names: Map.new<kafka.wire.Uuid, str>() }
+    Session { partitions: std.OrderedMap.new<kafka.TopicPartition, Wanted>(), names: Map.new<kafka.wire.Uuid, str>() }
 }
 
 priv fn Session.is_full(s: Session) -> bool { s.epoch == NEW || s.epoch == LAST }
 
-pub fn Session.next(mut s: Session, wanted: [(kafka.cluster.TopicPartition, Wanted)]) -> SessionRequest {
+pub fn Session.next(mut s: Session, wanted: [(kafka.TopicPartition, Wanted)]) -> SessionRequest {
     let names = Map.new<kafka.wire.Uuid, str>()
     let has_ids = true
     for (tp, w) in wanted {
         if w.topic_id == kafka.wire.NO_UUID { has_ids = false } else if !names.contains(w.topic_id) { names.insert(w.topic_id, tp.topic.clone()) }
     }
-    let out = SessionRequest { id: s.id, epoch: s.epoch, has_ids, offsets: Map.new<kafka.cluster.TopicPartition, i64>() }
+    let out = SessionRequest { id: s.id, epoch: s.epoch, has_ids, offsets: Map.new<kafka.TopicPartition, i64>() }
     if s.is_full() {
-        s.partitions = std.OrderedMap.new<kafka.cluster.TopicPartition, Wanted>()
+        s.partitions = std.OrderedMap.new<kafka.TopicPartition, Wanted>()
         for (tp, w) in wanted {
             s.partitions.insert(tp.clone(), w.clone())
             out.send.push((tp.clone(), w.clone()))
         }
     } else {
-        let now = Set.new<kafka.cluster.TopicPartition>()
+        let now = Set.new<kafka.TopicPartition>()
         for (tp, _) in wanted { let _ = now.insert(tp.clone()) }
         for (tp, before) in s.partitions.entries() {
             if now.contains(tp) { continue }
@@ -62,7 +62,7 @@ pub fn Session.next(mut s: Session, wanted: [(kafka.cluster.TopicPartition, Want
             if before.topic_id == kafka.wire.NO_UUID { out.has_ids = false }
             out.forget.push(SessionTopic { id: before.topic_id, tp: tp.clone() })
         }
-        let added: Vec<(kafka.cluster.TopicPartition, Wanted)> = []
+        let added: Vec<(kafka.TopicPartition, Wanted)> = []
         for (tp, w) in wanted {
             let Option.Some(before) = s.partitions.get_cloned(tp) else {
                 added.push((tp.clone(), w.clone()))
@@ -100,7 +100,7 @@ pub fn Session.answered(mut s: Session, answer: kafka.messages.FetchResponse, ve
         if name is .Some(topic) {
             for p in t.partitions {
                 count += 1
-                if !s.partitions.contains(kafka.cluster.TopicPartition { topic: topic.clone(), partition: p.partition_index }) { fits = false }
+                if !s.partitions.contains(kafka.TopicPartition { topic: topic.clone(), partition: p.partition_index }) { fits = false }
             }
         }
     }
@@ -142,4 +142,4 @@ pub fn Session.failed(mut s: Session) { s.epoch = NEW }
 /// The next request, for no partitions, ends the session.
 pub fn Session.finish(mut s: Session) { s.epoch = LAST }
 
-pub fn Session.assigned(s: Session) -> Vec<kafka.cluster.TopicPartition> { s.partitions.keys() }
+pub fn Session.assigned(s: Session) -> Vec<kafka.TopicPartition> { s.partitions.keys() }

@@ -13,27 +13,27 @@ priv linear struct Seat {
     wall_offset: i64
 }
 
-/// A running consumer. One thread uses it at a time; only a `Wakeup` may be given to another.
+/// A running consumer. One thread uses it at a time; only a `Waker` may be given to another.
 pub linear struct Client {
     pub options: Options
     priv asks: std.sync.Channel<Asked>
-    /// The channel counts as closed when its last sink is gone, and a `Wakeup` has one.
+    /// The channel counts as closed when its last sink is gone, and a `Waker` has one.
     priv sink: std.sync.Sink<Asked>
     priv answers: std.sync.Channel<Answer>
     priv signal: Option<std.sync.InboxSignal>
     priv worker: std.sys.Thread<bool>
 }
 
-/// Lets any thread end a call that waits.
-pub linear struct Wakeup { priv asks: std.sync.Sink<Asked>, priv signal: Option<std.sync.InboxSignal> }
+/// Lets any thread end a call that waits: `waker.wake()`. It has to be released.
+pub linear struct Waker { priv asks: std.sync.Sink<Asked>, priv signal: Option<std.sync.InboxSignal> }
 
-pub fn Wakeup.wakeup(w: Wakeup) {
+pub fn Waker.wake(w: Waker) {
     let _ = w.asks.send(sent(.Wakeup))
     ring(w.signal)
 }
 
-pub fn Wakeup.release(move w: Wakeup) {
-    let Wakeup { asks, signal } = move w
+pub fn Waker.release(move w: Waker) {
+    let Waker { asks, signal } = move w
     asks.release()
     if move signal is .Some(s) { s.release() }
 }
@@ -42,16 +42,16 @@ priv fn sent(move ask: Ask) -> Asked { Asked { ask, at: kafka.net.now_ms() } }
 
 priv fn ring(signal: Option<std.sync.InboxSignal>) { if signal is .Some(s) { let _ = s.signal() } }
 
-pub fn Client.live(settings: Vec<(str, str)>) -> Client needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { kafka.Error } {
-    let made = kafka.config.read(.Consumer, settings, NOT_MADE)?
+pub fn Client.live(config: kafka.Consumer.Config) -> Client needs { kafka.assign.Assignors, kafka.Host } fails { kafka.Error } {
+    let made = kafka.config.read(.Consumer, config.settings(), NOT_MADE)?
     let (options, protocol) = checked(made)?
     open(made, options, protocol, kafka.net.Network.open<Tag>(connect(made), made, NOT_MADE)?)?
 }
 
-pub fn Client.in_memory(settings: Vec<(str, str)>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Client needs { kafka.assign.Assignors, std.sys.Threads, kafka.Host } fails { kafka.Error } {
-    let made = memory_settings(settings)?
+pub fn Client.in_memory(config: kafka.Consumer.Config) -> Client needs { kafka.assign.Assignors, kafka.memory.Cluster, kafka.Host } fails { kafka.Error } {
+    let made = memory_settings(config.settings())?
     let (options, protocol) = checked(made)?
-    open(made, options, protocol, kafka.net.Network.in_memory<Tag>(connect(made), broker.share()))?
+    open(made, options, protocol, kafka.net.Network.in_memory<Tag>(connect(made), kafka.memory.Cluster.share()))?
 }
 
 priv fn checked(s: kafka.config.Settings) -> (Options, Option<kafka.assign.Protocol>) needs { kafka.assign.Assignors } fails { kafka.Error } {
@@ -64,7 +64,7 @@ priv fn checked(s: kafka.config.Settings) -> (Options, Option<kafka.assign.Proto
 
 priv const NOT_MADE: str = "Failed to construct kafka consumer"
 
-priv fn open(made: kafka.config.Settings, options: Options, protocol: Option<kafka.assign.Protocol>, move net: kafka.net.Network<Tag>) -> Client needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+priv fn open(made: kafka.config.Settings, options: Options, protocol: Option<kafka.assign.Protocol>, move net: kafka.net.Network<Tag>) -> Client needs { kafka.Host } fails { kafka.Error } {
     let seed = std.rand.below(u64.MAX) catch { _ => 1 }
     let asks: std.sync.Channel<Asked> = std.sync.Channel.unbounded<Asked>()
     let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded<Answer>()
@@ -92,7 +92,7 @@ priv fn open(made: kafka.config.Settings, options: Options, protocol: Option<kaf
 }
 
 /// Runs until the consumer is closed, and then answers what a closed one still can.
-priv fn serve(move seat: Seat) -> bool needs { kafka.Host, std.sys.Threads } {
+priv fn serve(move seat: Seat) -> bool needs { kafka.Host } {
     let Seat { asks, answers, net, core, wall_offset } = move seat
     while !core.is_closed() {
         let first: Option<Asked> = .None
@@ -168,7 +168,7 @@ pub fn Client.ask(c: Client, move ask: Ask) -> Answer needs { kafka.assign.Assig
 
 priv fn closed() -> kafka.Error { problem(.IllegalState, "This consumer has already been closed.") }
 
-pub fn Client.wakeup(c: Client) -> Wakeup { Wakeup { asks: c.asks.sink(), signal: if c.signal is .Some(s) { .Some(s.share()) } else { .None } } }
+pub fn Client.waker(c: Client) -> Waker { Waker { asks: c.asks.sink(), signal: if c.signal is .Some(s) { .Some(s.share()) } else { .None } } }
 
 /// Closes the consumer if the user has not done it, and gives everything back.
 pub fn Client.release(move c: Client) needs { kafka.assign.Assignors } {

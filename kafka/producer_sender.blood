@@ -172,7 +172,7 @@ fn Producer.send_request<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka
     }
 }
 
-fn Producer.send_offset_commit<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, conn: i32, identity: Identity, offsets: [(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)], group: kafka.consumer.GroupMetadata, now: i64) fails { kafka.net.Error } {
+fn Producer.send_offset_commit<W: std.Storable>(mut p: Producer<W>, mut cluster: kafka.cluster.Cluster<Tag>, conn: i32, identity: Identity, offsets: [(kafka.TopicPartition, kafka.CommittedOffset)], group: kafka.consumer.GroupMetadata, now: i64) fails { kafka.net.Error } {
     let topics: Vec<kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestTopic> = []
     let all_have_ids = true
     for one in offsets {
@@ -181,7 +181,7 @@ fn Producer.send_offset_commit<W: std.Storable>(mut p: Producer<W>, mut cluster:
         let at = topics.find_index({ t => t.name == one.0.topic }) ?? topics.len()
         if at == topics.len() { topics.push(kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestTopic { name: one.0.topic.clone(), topic_id: id }) }
         topics[at].partitions.push(kafka.messages.TxnOffsetCommitRequest.TxnOffsetCommitRequestPartition {
-            partition_index: one.0.partition, committed_offset: one.1.offset, committed_leader_epoch: one.1.epoch ?? -1, committed_metadata: .Some(one.1.metadata.clone())
+            partition_index: one.0.partition, committed_offset: one.1.offset, committed_leader_epoch: one.1.leader_epoch ?? -1, committed_metadata: .Some(one.1.metadata.clone())
         })
     }
     let api = kafka.messages.TxnOffsetCommitRequest.API

@@ -6,9 +6,9 @@ layer Nowhere: std.sys.Dns {
 }
 
 test "a client whose addresses cannot be found is not made" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
+    provide { kafka.openssl.Sys, kafka.Host } {
         let why = try {
-            provide { Nowhere, kafka.Producer.Live([("bootstrap.servers", "no.test:9092")]) } {}
+            provide { Nowhere, kafka.Producer.Live(kafka.Producer.Config.of([("bootstrap.servers", "no.test:9092")])) } {}
             kafka.Error { kind: .Kafka, message: "made" }
         } catch { e => e }
         assert why.kind == .Kafka && why.message == "Failed to construct kafka producer"
@@ -17,8 +17,8 @@ test "a client whose addresses cannot be found is not made" {
 }
 
 test "with time to look for its addresses, every call of a client fails once that is over" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
-        provide { Nowhere, kafka.Producer.Live([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
+        provide { Nowhere, kafka.Producer.Live(kafka.Producer.Config.of([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")])) } {
             for _ in 0i32..3 {
                 let why = try { let _ = kafka.Producer.send(kafka.Record { topic: "a", value: .Some([1]) })?.get()?; "" } catch { e => "$e" }
                 std.test.assert_eq_str("", why, "BootstrapResolutionException: Failed to resolve bootstrap servers after 250ms. Please check your bootstrap.servers configuration and DNS settings.")
@@ -28,8 +28,8 @@ test "with time to look for its addresses, every call of a client fails once tha
 }
 
 test "an admin client gives up on its addresses too" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
-        provide { Nowhere, kafka.admin.Admin.Live([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
+        provide { Nowhere, kafka.admin.Live(kafka.admin.Config.of([("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")])) } {
             for _ in 0i32..2 {
                 let why = try { let _ = kafka.admin.list_topics()?; "" } catch { e => e.kind.name() }
                 std.test.assert_eq_str("", why, "BootstrapResolutionException")
@@ -39,28 +39,28 @@ test "an admin client gives up on its addresses too" {
 }
 
 test "a share consumer gives up on its addresses too" {
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live } {
-        provide { Nowhere, kafka.ShareConsumer.Live([("bootstrap.servers", "no.test:9092"), ("group.id", "g"), ("bootstrap.resolve.timeout.ms", "250")]) } {
+    provide { kafka.openssl.Sys, kafka.Host } {
+        provide { Nowhere, kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of([("bootstrap.servers", "no.test:9092"), ("group.id", "g"), ("bootstrap.resolve.timeout.ms", "250")])) } {
             kafka.ShareConsumer.subscribe(["a"])?
             for _ in 0i32..2 {
-                let why = try { let _ = kafka.ShareConsumer.poll<Vec<u8>, Vec<u8>>(3000)?; "" } catch { kafka.Error { message, .. } => message, _ => "other" }
+                let why = try { let _ = kafka.ShareConsumer.poll<Vec<u8>, Vec<u8>>(3000)?; "" } catch { e => e.message }
                 assert why.contains("Failed to resolve bootstrap servers after 250ms")
             }
             // Else it waits as long as Java for requests that cannot leave.
-            kafka.ShareConsumer.close(.Some(200))?
+            kafka.ShareConsumer.close(200)?
         }
     }
 }
 
 test "a consumer gives up on its addresses too, whatever is asked of it" {
     let settings: Vec<(str, str)> = [("bootstrap.servers", "no.test:9092"), ("bootstrap.resolve.timeout.ms", "250")]
-    let tp = kafka.cluster.TopicPartition { topic: "a", partition: 0 }
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.assign.Assignors.Of([.Range]) } {
+    let tp = kafka.TopicPartition { topic: "a", partition: 0 }
+    provide { kafka.openssl.Sys, kafka.Host } {
         for protocol in ["classic", "consumer"] {
             let given = settings.clone()
             given.push(("group.protocol", protocol.clone()))
             given.push(("group.id", "g"))
-            provide { Nowhere, kafka.Consumer.Live(given), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+            provide { Nowhere, kafka.Consumer.Live(kafka.Consumer.Config.of(given)) } {
                 kafka.Consumer.assign([tp.clone()])?
                 let asks: Vec<str> = []
                 asks.push(try { let _ = kafka.Consumer.end_offsets([tp.clone()], .Some(3000))?; "" } catch { e => "$e" })
@@ -68,7 +68,7 @@ test "a consumer gives up on its addresses too, whatever is asked of it" {
                 asks.push(try { kafka.Consumer.seek(tp, 1)?; "" } catch { e => "$e" })
                 asks.push(try { let _ = kafka.Consumer.assignment()?; "" } catch { e => "$e" })
                 for why in asks { std.test.assert_eq_str(protocol, why, "BootstrapResolutionException: Failed to resolve bootstrap servers after 250ms. Please check your bootstrap.servers configuration and DNS settings.") }
-                kafka.Consumer.close(.Some(200), .Default)?
+                kafka.Consumer.close(200)?
             }
         }
     }

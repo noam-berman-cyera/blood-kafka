@@ -87,7 +87,7 @@ struct Batch<W> {
 
 /// The batches of one partition, and what the broker has confirmed of them.
 struct Lane<W> {
-    tp: kafka.cluster.TopicPartition
+    tp: kafka.TopicPartition
     waiting: std.VecDeque<Batch<W>>
     flying: Vec<Batch<W>>
     is_muted: bool
@@ -121,12 +121,12 @@ pub struct Producer<W> {
     /// The last known state of the cluster.
     pub known: kafka.cluster.Metadata
     lanes: Vec<Lane<W>>
-    lane_of: std.Map<kafka.cluster.TopicPartition, u64>
+    lane_of: std.Map<kafka.TopicPartition, u64>
     topics: std.Map<str, Topic>
     new_topics: Vec<str>
     pub topics_changed: bool
     wanted: Wanted
-    led_by: std.Map<i32, Vec<kafka.cluster.TopicPartition>>
+    led_by: std.Map<i32, Vec<kafka.TopicPartition>>
     drain_from: std.Map<i32, u64>
     latencies: Vec<Latency>
     ratios: std.Map<str, f32>
@@ -191,7 +191,7 @@ pub fn Producer.learn<W: std.Storable>(mut p: Producer<W>, metadata: kafka.clust
     p.led_by = std.Map.new()
     for (name, topic) in metadata.topics.entries() {
         for one in topic.partitions {
-            if one.leader is .Some(leader) { p.led_by.push_entry(leader, kafka.cluster.TopicPartition { topic: name.clone(), partition: one.partition }) }
+            if one.leader is .Some(leader) { p.led_by.push_entry(leader, kafka.TopicPartition { topic: name.clone(), partition: one.partition }) }
         }
     }
     for name in p.topics.keys() {
@@ -238,7 +238,7 @@ pub fn Producer.use_topic<W: std.Storable>(mut p: Producer<W>, topic: str, now: 
 }
 
 fn Producer.lane<W: std.Storable>(mut p: Producer<W>, topic: str, partition: i32) -> u64 {
-    let tp = kafka.cluster.TopicPartition { topic: topic.clone(), partition }
+    let tp = kafka.TopicPartition { topic: topic.clone(), partition }
     if p.lane_of.lookup(tp) is .Some(i) { return i }
     let i = p.lanes.len()
     p.lanes.push(Lane {
@@ -268,7 +268,7 @@ pub struct Entry {
     pub timestamp: i64
     pub key: Option<Vec<u8>>
     pub value: Option<Vec<u8>>
-    pub headers: Vec<kafka.records.Header>
+    pub headers: Vec<kafka.Header>
 }
 
 /// Adds a record to the last batch of its partition, or to a new one.
@@ -456,13 +456,13 @@ pub fn Producer.saw_node<W: std.Storable>(mut p: Producer<W>, conn: i32, now: i6
 }
 
 /// One batch on its way to a broker.
-pub struct Sent { pub lane: u64, pub id: u64, pub tp: kafka.cluster.TopicPartition, pub bytes: Vec<u8>, pub fact: BatchFact }
+pub struct Sent { pub lane: u64, pub id: u64, pub tp: kafka.TopicPartition, pub bytes: Vec<u8>, pub fact: BatchFact }
 
 /// Takes the first batch of each partition that this broker leads, as many as fit into one
 /// request. It starts where it stopped the last time, so that no partition starves.
 pub fn Producer.drain<W: std.Storable>(mut p: Producer<W>, conn: i32, now: i64) -> Vec<Sent> {
     let out: Vec<Sent> = []
-    let parts: Vec<kafka.cluster.TopicPartition> = p.led_by.lookup(conn) ?? []
+    let parts: Vec<kafka.TopicPartition> = p.led_by.lookup(conn) ?? []
     if parts.len() == 0 { return out }
     let start = (p.drain_from.lookup(conn) ?? 0) % parts.len()
     let size = 0u64
@@ -538,7 +538,7 @@ enum Fate {
     Failed { error: kafka.Error, single: Vec<(i32, kafka.Error)> }
 }
 
-fn Producer.end_batch<W: std.Storable>(mut p: Producer<W>, tp: kafka.cluster.TopicPartition, move batch: Batch<W>, fate: Fate) {
+fn Producer.end_batch<W: std.Storable>(mut p: Producer<W>, tp: kafka.TopicPartition, move batch: Batch<W>, fate: Fate) {
     p.used -= std.num.min<u64>(batch.reserved, p.used)
     let Batch { notes, waiters, .. } = move batch
     let at = 0u64

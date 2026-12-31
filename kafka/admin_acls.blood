@@ -94,7 +94,7 @@ priv fn pattern_for(version: i16, pattern: PatternType, api: str) -> i8 fails { 
     code_of(PATTERNS, if version == 0 { .Literal } else { pattern })
 }
 
-pub fn describe_acls(filter: AclFilter, timeout_ms: Option<i32> = .None) -> Vec<AclBinding> needs { Admin } fails { kafka.Error } {
+pub fn describe_acls(filter: AclFilter = AclFilter {}, timeout_ms: Option<i64> = .None) -> Vec<AclBinding> needs { Admin } fails { kafka.Error } {
     if has_unknown(filter) { fail kafka.Error { kind: .InvalidRequest, message: "The AclBindingFilter must not contain UNKNOWN elements." } }
     let work = job("describeAcls", timeout_ms)
     work.on_controllers = true
@@ -132,7 +132,7 @@ priv fn vagueness(a: AclBinding) -> Option<str> {
     .None
 }
 
-pub fn create_acls(acls: [AclBinding], timeout_ms: Option<i32> = .None) -> std.OrderedMap<AclBinding, Result<(), kafka.Error>> needs { Admin } {
+pub fn create_acls(acls: [AclBinding], timeout_ms: Option<i64> = .None) -> Results<AclBinding, ()> needs { Admin } {
     let work = job("createAcls", timeout_ms)
     work.on_controllers = true
     run(work, acls, { acl => if vagueness(acl) is .Some(why) {
@@ -161,7 +161,7 @@ pub fn create_acls(acls: [AclBinding], timeout_ms: Option<i32> = .None) -> std.O
 }
 
 /// The bindings that each filter found and that are deleted now, or why one could not be.
-pub fn delete_acls(filters: [AclFilter], timeout_ms: Option<i32> = .None) -> std.OrderedMap<AclFilter, Result<Vec<(AclBinding, Option<kafka.Error>)>, kafka.Error>> needs { Admin } {
+pub fn delete_acls(filters: [AclFilter], timeout_ms: Option<i64> = .None) -> Results<AclFilter, Vec<(AclBinding, Option<kafka.Error>)>> needs { Admin } {
     let work = job("deleteAcls", timeout_ms)
     work.on_controllers = true
     run(work, filters, { _ => .At(.AnyOrController) }, { peer, filters => try {

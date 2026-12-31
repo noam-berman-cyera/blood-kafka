@@ -1,7 +1,7 @@
 namespace kafka_compare
 
 /// Fetches from the leader of `thin` again and again and prints what changes, until `seconds` have passed.
-pub fn watch(port: u16, seconds: i64) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn watch(port: u16, seconds: i64) needs { kafka.Host, std.sys.Stdio } fails { std.sys.IoError } {
     let metadata = kafka.cluster.Metadata.new(kafka.Backoff { first_ms: 100, most_ms: 1000 }, 300_000)
     metadata.start([("localhost", port.to_i32())])
     let cluster = kafka.cluster.Cluster.new<str>(kafka.cluster.Options {
@@ -16,7 +16,7 @@ pub fn watch(port: u16, seconds: i64) needs { kafka.Host, std.sys.Threads, std.s
     let answers = 0i64
     while kafka.net.now_ms() - begun < seconds * 1000 {
         let now = kafka.net.now_ms()
-        let tp = kafka.cluster.TopicPartition { topic: "thin", partition: 0 }
+        let tp = kafka.TopicPartition { topic: "thin", partition: 0 }
         let state = "no leader"
         if net.cluster.metadata.leader(tp).node is .Some(node) {
             if net.cluster.ready(node, now) {

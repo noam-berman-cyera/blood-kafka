@@ -21,7 +21,7 @@ priv fn hash_of(text: str) -> u32 {
 
 /// Java's `String.compareTo`: by UTF-16 units, where the characters above U+FFFF come before U+E000.
 /// That is the only difference from the order of the UTF-8 bytes.
-priv fn compare(a: str, b: str) -> Ordering {
+pub fn compare(a: str, b: str) -> Ordering {
     for i in 0..std.num.min<u64>(a.len(), b.len()) {
         let x = a.byte(i)
         let y = b.byte(i)

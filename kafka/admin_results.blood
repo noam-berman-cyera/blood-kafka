@@ -1,0 +1,52 @@
+/// What an operation about several things gives back: a result for each of them.
+namespace kafka.admin
+
+/// The results in the order in which the things were asked for. One can fail while the others succeed.
+pub struct Results<K, V> { priv map: std.OrderedMap<K, Result<V, kafka.Error>> }
+
+pub fn Results.of<K: std.Clone, V: std.Clone>(map: std.OrderedMap<K, Result<V, kafka.Error>>) -> Results<K, V> { Results { map: map.clone() } }
+
+/// The result for one of them, or its error.
+pub fn Results.get<K: std.Eq + std.Hash, V: std.Clone>(r: Results<K, V>, key: K) -> V fails { kafka.Error } {
+    match r.map.get_cloned(key) {
+        .Some(one) => one?
+        .None => fail kafka.Error { kind: .IllegalState, message: "The operation has no result for this" }
+    }
+}
+
+/// The same for a caller that looks at the error itself. `None` if there is no result for it.
+pub fn Results.find<K: std.Eq + std.Hash, V: std.Clone>(r: Results<K, V>, key: K) -> Option<Result<V, kafka.Error>> { r.map.get_cloned(key) }
+
+/// All of them if none has failed, otherwise the first error.
+pub fn Results.all<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(r: Results<K, V>) -> std.OrderedMap<K, V> fails { kafka.Error } {
+    let all: std.OrderedMap<K, V> = std.OrderedMap.new()
+    for (key, one) in r.map.entries() { all.insert(key.clone(), one.clone()?) }
+    all
+}
+
+/// Fails with the first error if there is one.
+pub fn Results.check<K: std.Clone, V: std.Clone>(r: Results<K, V>) fails { kafka.Error } {
+    for (_, one) in r.map.entries() { if one is .Err(e) { fail e.clone() } }
+}
+
+/// What failed, and why.
+pub fn Results.failed<K: std.Clone, V: std.Clone>(r: Results<K, V>) -> Vec<(K, kafka.Error)> {
+    let failed: Vec<(K, kafka.Error)> = []
+    for (key, one) in r.map.entries() { if one is .Err(e) { failed.push((key.clone(), e.clone())) } }
+    failed
+}
+
+pub fn Results.entries<K: std.Clone, V: std.Clone>(r: Results<K, V>) -> Vec<(K, Result<V, kafka.Error>)> { r.map.entries() }
+
+pub fn Results.len<K, V>(r: Results<K, V>) -> u64 { r.map.len() }
+
+/// Changes by what they are for. Something that is there twice gets all of its changes, in their order.
+priv fn gathered<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(rows: [(K, Vec<V>)]) -> std.OrderedMap<K, Vec<V>> {
+    let all: std.OrderedMap<K, Vec<V>> = std.OrderedMap.new()
+    for (key, some) in rows {
+        let known = all.get_cloned(key) ?? []
+        for one in some { known.push(one.clone()) }
+        all.insert(key.clone(), known)
+    }
+    all
+}

@@ -1,22 +1,21 @@
 namespace examples
 
 /// Writes three records and reads them back.
-fn hello(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+fn hello(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] }) } {
         for i in 0..3 {
-            let sent = kafka.Producer.send(kafka.record(topic, "key$i", "value$i")?)?
-            let where = sent.get()?
-            say("wrote key$i to partition ${where.partition} at offset ${where.offset}")
+            let where = kafka.Producer.write(kafka.record(topic, "key$i", "value$i")?)?
+            println("wrote key$i to partition ${where.partition} at offset ${where.offset}")
         }
     }
 
-    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("group.id", topic.clone()), ("group.protocol", "consumer"), ("auto.offset.reset", "earliest")]
-    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
-        kafka.Consumer.subscribe([topic.clone()])?
+    let config = kafka.Consumer.Config { bootstrap_servers: [broker.clone()], group_id: topic.clone(), group_protocol: .Consumer, auto_offset_reset: .Earliest }
+    provide { kafka.Consumer.Live(config) } {
+        kafka.Consumer.subscribe_to(topic)?
         let left = 3i32
         while left > 0 {
-            for r in kafka.Consumer.poll<str, str>(1000)?.records {
-                say("read ${r.key}=${r.value}")
+            for r in kafka.Consumer.poll<str, str>()?.records {
+                println("read ${r.key}=${r.value}")
                 left -= 1
             }
         }

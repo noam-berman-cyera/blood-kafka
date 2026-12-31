@@ -75,7 +75,7 @@ fn show(step: kafka.share.Step) -> str {
             .Done => "done"
             .Subscription { topics } => "$topics"
             .Records { records } => std.text.join(records.map({ r => "${r.partition}:${r.offset}*${r.delivery_count}" }), " ")
-            .Unreadable { origin, record } => "$origin ${record.offset}"
+            .Unreadable { part, record } => "$part ${record.offset}"
             .Committed { results } => std.text.join(results.map({ r => "${r.partition.partition}:${r.offsets}=${if r.error is .Some(e) { "${e.kind}" } else { "ok" }}" }), " ")
             .LockTimeout { ms } => "$ms"
             .InstanceId { id } => "$id"
@@ -84,7 +84,7 @@ fn show(step: kafka.share.Step) -> str {
     }
 }
 
-fn readable(r: kafka.share.Raw) -> Option<kafka.share.Origin> { .None }
+fn readable(r: kafka.share.Raw) -> Option<kafka.BadRecord.Part> { .None }
 
 fn World.poll(mut w: World, user: u64, wait_ms: i64) -> str { w.call(user, .Poll { wait_ms, check: readable }) }
 

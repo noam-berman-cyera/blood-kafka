@@ -72,7 +72,7 @@ pub fn Network.waker<T: std.Storable>(n: Network<T>) -> Option<std.sync.InboxSig
 /// Milliseconds on a clock that never goes back.
 pub fn now_ms() -> i64 { (std.sync.wait_clock_ns() / 1_000_000).to_i64() }
 
-pub fn Network.close<T: std.Storable>(move n: Network<T>) needs { kafka.Host, std.sys.Threads } {
+pub fn Network.close<T: std.Storable>(move n: Network<T>) needs { kafka.Host } {
     while n.conns.len() > 0 { n.hang_up(0) }
     let Network { slot, conns, memory, guard, .. } = move n
     Guard.release(move guard)

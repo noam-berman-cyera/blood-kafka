@@ -204,7 +204,7 @@ fn side(settings: [(str, str)], n: u64) -> Side needs { kafka.assign.Assignors }
 
 fn Side.ask(mut s: Side, move ask: kafka.consumer.Ask, now: i64) { s.core.ask(move ask, kafka.consumer.Now { ms: now, wall: now }) }
 
-fn short(partitions: [kafka.cluster.TopicPartition]) -> str { "[${std.text.join(partitions.to_vec().map({ p => "${p.partition}" }), " ")}]" }
+fn short(partitions: [kafka.TopicPartition]) -> str { "[${std.text.join(partitions.to_vec().map({ p => "${p.partition}" }), " ")}]" }
 
 /// Answers the consumer as a program with a listener that agrees to everything, and polls again. Whether there was anything to answer.
 fn Side.serve(mut s: Side, now: i64) -> bool needs { kafka.assign.Assignors } {
@@ -352,8 +352,8 @@ test "what was read is committed when partitions are given back" {
         let w = world()
         w.enter([])?
         w.pass(1000)?
-        w.sides[0].core.positions.pause(kafka.cluster.TopicPartition { topic: "t", partition: 3 }, true)?
-        w.sides[0].core.positions.seek_validated(kafka.cluster.TopicPartition { topic: "t", partition: 3 }, kafka.consumer.Position { offset: 7 })?
+        w.sides[0].core.positions.pause(kafka.TopicPartition { topic: "t", partition: 3 }, true)?
+        w.sides[0].core.positions.seek_validated(kafka.TopicPartition { topic: "t", partition: 3 }, kafka.consumer.Position { offset: 7 })?
         w.enter([])?
         w.pass(1000)?
         assert w.brokers.committed.lookup(3) == .Some(7)

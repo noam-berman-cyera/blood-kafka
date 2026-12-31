@@ -1,6 +1,12 @@
-/// The admin client: `provide { kafka.admin.Admin.Live([("bootstrap.servers", "localhost:9092")]) } { kafka.admin.create_topics(...) }`.
-/// The functions of this namespace are the operations. They run where they are called and may run
-/// in parallel; the connections belong to one background thread, which ends with the block.
+/// The admin client. `provide { kafka.admin.Live(config) }` starts one, and the functions of this namespace are
+/// what it can do. They run where they are called and may run in parallel; the connections belong to one
+/// background thread, which ends with the block.
+///
+/// ```blood
+/// provide { kafka.admin.Live(kafka.admin.Config { bootstrap_servers: ["localhost:9092"] }) } {
+///     kafka.admin.create_topics([kafka.admin.NewTopic.of("orders").with_partitions(3)]).check()?
+/// }
+/// ```
 namespace kafka.admin
 
 /// The settings of the client, with the defaults that they have in Java.
@@ -103,8 +109,8 @@ pub shareable service Admin {
     /// The next event. Nothing if the background thread is gone.
     fn next(events: std.sync.Channel<Event>) -> Option<Event>
     /// The last known leader of a partition.
-    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32>
-    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>)
+    fn leader(tp: kafka.TopicPartition) -> Option<i32>
+    fn learn_leader(tp: kafka.TopicPartition, leader: Option<i32>)
     /// Has to be released with `release_meters`.
     fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>>
 }
@@ -113,7 +119,7 @@ pub shareable service Admin {
 pub struct Common {
     priv dice: kafka.Dice
     priv callers: u64
-    priv leaders: std.Map<kafka.cluster.TopicPartition, i32>
+    priv leaders: std.Map<kafka.TopicPartition, i32>
 }
 
 pub fn Common.new(seed: u64) -> Common { Common { dice: kafka.Dice.new(seed), callers: 0, leaders: std.Map.new() } }
@@ -125,9 +131,9 @@ pub fn Common.enter(mut c: Common) -> u64 {
     c.callers
 }
 
-pub fn Common.leader(c: Common, tp: kafka.cluster.TopicPartition) -> Option<i32> { c.leaders.get_cloned(tp) }
+pub fn Common.leader(c: Common, tp: kafka.TopicPartition) -> Option<i32> { c.leaders.get_cloned(tp) }
 
-pub fn Common.learn(mut c: Common, tp: kafka.cluster.TopicPartition, leader: Option<i32>) {
+pub fn Common.learn(mut c: Common, tp: kafka.TopicPartition, leader: Option<i32>) {
     if leader is .Some(id) { let _ = c.leaders.insert(tp.clone(), id) } else { let _ = c.leaders.remove(tp) }
 }
 
@@ -146,8 +152,8 @@ priv linear struct Work {
     meters: std.sync.Shared<std.sync.Mutex<Meters>>
 }
 
-pub layer Admin.Live(settings: Vec<(str, str)>): Admin needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
-    let made: kafka.config.Settings = checked(settings)?
+pub layer Live(config: Config): Admin needs { kafka.Host } fails { kafka.Error } {
+    let made: kafka.config.Settings = checked(config)?
     let known: Limits = limits_of(made)?
     let common: std.sync.Mutex<Common> = new_common()
     let shared: std.sync.Shared<std.sync.Mutex<Meters>> = new_meters(made)
@@ -172,8 +178,8 @@ pub layer Admin.Live(settings: Vec<(str, str)>): Admin needs { std.sys.Threads, 
     fn leave(caller: u64) { tell(asks, waker, .Leave(caller)) }
     fn post(move command: Command) { tell(asks, waker, .Do(move command)) }
     fn next(events: std.sync.Channel<Event>) -> Option<Event> { (try events.recv()).ok() }
-    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
-    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
+    fn leader(tp: kafka.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
+    fn learn_leader(tp: kafka.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
     fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>> { shared.share() }
 }
 
@@ -181,9 +187,9 @@ priv fn new_meters(made: kafka.config.Settings) -> std.sync.Shared<std.sync.Mute
     std.sync.Shared.new_mutex<Meters>(Meters.of(made, std.sys.Clock.wall().ns / 1_000_000, kafka.net.now_ms()))
 }
 
-/// The same client over a cluster in memory, for tests of programs that manage topics.
-pub layer Admin.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, settings: Vec<(str, str)>): Admin needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
-    let made: kafka.config.Settings = memory_settings(settings)?
+/// The same with a cluster in memory, for tests of programs that manage topics.
+pub layer Memory(config: Config): Admin needs { kafka.memory.Cluster, kafka.Host } fails { kafka.Error } {
+    let made: kafka.config.Settings = memory_settings(config)?
     let known: Limits = limits_of(made)?
     let common: std.sync.Mutex<Common> = new_common()
     let shared: std.sync.Shared<std.sync.Mutex<Meters>> = new_meters(made)
@@ -193,7 +199,7 @@ pub layer Admin.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broke
     // One for the callers and one for the end.
     let wakers: std.sync.Channel<std.sync.InboxSignal> = std.sync.Channel.new(2)
     defer hang_up(move wakers)
-    let worker: std.sync.Mutex<std.sys.Thread<()>> = start_in_memory(made, asks, wakers, broker, shared)?
+    let worker: std.sync.Mutex<std.sys.Thread<()>> = start_in_memory(made, asks, wakers, shared)?
     defer stop(asks, wakers, move worker)
     let waker: std.sync.InboxSignal = take_waker(wakers)?
     defer std.sync.InboxSignal.release(move waker)
@@ -208,20 +214,20 @@ pub layer Admin.Memory(broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broke
     fn leave(caller: u64) { tell(asks, waker, .Leave(caller)) }
     fn post(move command: Command) { tell(asks, waker, .Do(move command)) }
     fn next(events: std.sync.Channel<Event>) -> Option<Event> { (try events.recv()).ok() }
-    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
-    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
+    fn leader(tp: kafka.TopicPartition) -> Option<i32> { common.with({ mut c => c.leader(tp) }) }
+    fn learn_leader(tp: kafka.TopicPartition, leader: Option<i32>) { common.with({ mut c => c.learn(tp, leader) }) }
     fn meters() -> std.sync.Shared<std.sync.Mutex<Meters>> { shared.share() }
 }
 
 priv const NOT_MADE: str = "Failed to create new KafkaAdminClient"
 
-priv fn checked(given: Vec<(str, str)>) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
-    kafka.config.read(.Admin, given, NOT_MADE)?
+priv fn checked(config: Config) -> kafka.config.Settings needs { std.Log } fails { kafka.Error } {
+    kafka.config.read(.Admin, config.settings(), NOT_MADE)?
 }
 
-priv fn memory_settings(given: Vec<(str, str)>) -> kafka.config.Settings fails { kafka.Error } {
+priv fn memory_settings(config: Config) -> kafka.config.Settings fails { kafka.Error } {
     let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
-    for one in given { all.push(one.clone()) }
+    for one in config.settings() { all.push(one.clone()) }
     kafka.config.Settings.admin(all)?
 }
 
@@ -229,17 +235,17 @@ priv fn limits_of(made: kafka.config.Settings) -> Limits fails { kafka.Error } {
 
 priv fn not_started() -> kafka.Error { kafka.Error { kind: .Kafka, message: NOT_MADE } }
 
-priv fn start(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+priv fn start(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { kafka.Host } fails { kafka.Error } {
     let options = Options.of(made)
     launch(options, kafka.net.Network.open(options.cluster(std.sync.wait_clock_ns()), made, NOT_MADE)?, asks, wakers, meters)?
 }
 
-priv fn start_in_memory(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+priv fn start_in_memory(made: kafka.config.Settings, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { kafka.memory.Cluster, kafka.Host } fails { kafka.Error } {
     let options = Options.of(made)
-    launch(options, kafka.net.Network.in_memory(options.cluster(std.sync.wait_clock_ns()), broker.share()), asks, wakers, meters)?
+    launch(options, kafka.net.Network.in_memory(options.cluster(std.sync.wait_clock_ns()), kafka.memory.Cluster.share()), asks, wakers, meters)?
 }
 
-priv fn launch(options: Options, move net: kafka.net.Network<CallId>, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { std.sys.Threads, kafka.Host } fails { kafka.Error } {
+priv fn launch(options: Options, move net: kafka.net.Network<CallId>, asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.InboxSignal>, meters: std.sync.Shared<std.sync.Mutex<Meters>>) -> std.sync.Mutex<std.sys.Thread<()>> needs { kafka.Host } fails { kafka.Error } {
     for _ in 0u64..2 { if net.waker() is .Some(waker) { if wakers.try_send(move waker) is .Err(e) { lose(move e) } } }
     let work = Work { asks: asks.with_receiver({ r => r.share() }), net: move net, calls: Calls.new(options.request_timeout_ms.to_i64(), options.retry_backoff_ms), meters: meters.share() }
     match std.sys.Thread.spawn(move work, { move w => serve(move w) }) {
@@ -262,7 +268,7 @@ priv fn take_waker(wakers: std.sync.Channel<std.sync.InboxSignal>) -> std.sync.I
 
 priv fn hang_up(move wakers: std.sync.Channel<std.sync.InboxSignal>) { std.sync.Channel.close_drain(move wakers) { move waker => waker.release() } }
 
-priv fn end(move work: Work) needs { kafka.Host, std.sys.Threads } {
+priv fn end(move work: Work) needs { kafka.Host } {
     let Work { asks, net, meters, .. } = move work
     asks.release()
     release_meters(move meters)
@@ -300,7 +306,7 @@ priv fn stop(asks: std.sync.Channel<Ask>, wakers: std.sync.Channel<std.sync.Inbo
 
 priv linear struct Caller { number: u64, events: std.sync.Sink<Event> }
 
-priv fn serve(move work: Work) needs { kafka.Host, std.sys.Threads } {
+priv fn serve(move work: Work) needs { kafka.Host } {
     let Work { asks, net, calls, meters } = move work
     let callers: Vec<Caller> = []
     while true {

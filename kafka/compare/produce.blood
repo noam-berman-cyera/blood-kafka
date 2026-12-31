@@ -5,20 +5,20 @@ namespace kafka_compare
 pub fn produce(port: u16, topic: str) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error, kafka.net.Error, std.sys.IoError } {
     create(port, topic, 3)?
     for codec in ["none", "gzip", "snappy", "lz4", "zstd"].to_vec() {
-        provide { kafka.Producer.Live([("bootstrap.servers", "localhost:$port"), ("compression.type", codec.clone()), ("batch.size", "2000")]) } {
+        provide { kafka.Producer.Live(kafka.Producer.Config.of([("bootstrap.servers", "localhost:$port"), ("compression.type", codec.clone()), ("batch.size", "2000")])) } {
             let inbox = kafka.Producer.inbox()
             for i in 0u64..400 {
                 let key: Option<Vec<u8>> = if i % 2 == 0 { .Some(std.bytes.of_str("$codec-$i")) } else { .None }
-                kafka.Producer.send_into(kafka.Record { topic: topic.clone(), key, value: .Some(std.bytes.of_str("$codec value $i")) }, inbox, i)?
+                inbox.send(kafka.Record { topic: topic.clone(), key, value: .Some(std.bytes.of_str("$codec value $i")) }, i)?
             }
             for _ in 0..400 {
-                let .Some(next) = kafka.Producer.next_delivery(inbox, 30_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
+                let .Some(next) = inbox.next(30_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
                 let at = next.result?
                 std.sys.Stdio.write_out("${at.partition} ${at.offset} ${if next.tag % 2 == 0 { "$codec-${next.tag}" } else { "null" }} $codec value ${next.tag}\n")?
             }
         }
     }
-    provide { kafka.Producer.Live([("bootstrap.servers", "localhost:$port"), ("transactional.id", "made-by-blood")]) } {
+    provide { kafka.Producer.Live(kafka.Producer.Config.of([("bootstrap.servers", "localhost:$port"), ("transactional.id", "made-by-blood")])) } {
         kafka.Producer.init_transactions()?
         for round in 0..4 {
             kafka.Producer.begin_transaction()?
@@ -52,18 +52,18 @@ pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs 
     if more.len() == 0 { create(port, topic, 1)? }
     let settings = more.clone()
     settings.push(("bootstrap.servers", "localhost:$port"))
-    provide { kafka.Producer.Live(settings), Printed } {
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(settings)), Printed } {
         let inbox = kafka.Producer.inbox()
         let sent = 0u64
         let until = kafka.net.now_ms() + seconds * 1000
         while kafka.net.now_ms() < until {
-            kafka.Producer.send_into(kafka.record(topic, (), "$sent")?, inbox, sent)?
+            inbox.send(kafka.record(topic, (), "$sent")?, sent)?
             sent += 1
             std.sys.Clock.sleep(std.time.millis(5))
         }
         let failed = 0u64
         for _ in 0..sent {
-            let .Some(next) = kafka.Producer.next_delivery(inbox, 130_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
+            let .Some(next) = inbox.next(130_000) else { fail kafka.Error { kind: .Timeout, message: "no outcome" } }
             match next.result {
                 .Ok(at) => std.sys.Stdio.write_out("0 ${at.offset} null ${next.tag}\n")?
                 .Err(e) => { failed += 1; std.sys.Stdio.eprintln("${next.tag}: $e") }
@@ -77,14 +77,14 @@ pub fn steady(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs 
 pub fn follow(port: u16, topic: str, seconds: i64, more: Vec<(str, str)>) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error, std.sys.IoError } {
     let settings = more.clone()
     for one in [("bootstrap.servers", "localhost:$port"), ("group.id", "$topic-group"), ("auto.offset.reset", "earliest")] { settings.push((one.0.clone(), one.1.clone())) }
-    provide { Printed, kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?) } { provide { kafka.Consumer.Live(settings), kafka.consumer.Listener.None, kafka.consumer.Commits.None, kafka.consumer.Interceptors.None } {
+    provide { Printed, kafka.Consumer.Live(kafka.Consumer.Config.of(settings)) } {
         kafka.Consumer.subscribe([topic.clone()])?
         let until = kafka.net.now_ms() + seconds * 1000
         while kafka.net.now_ms() < until {
             for r in kafka.Consumer.poll<Option<str>, str>(200)?.records { std.sys.Stdio.write_out("${r.partition} ${r.offset} ${r.key ?? "null"} ${r.value}\n")? }
         }
-        kafka.Consumer.close(.None, .Default)?
-    } }
+        kafka.Consumer.close()?
+    }
 }
 
 /// Prints the log, so that a script can see what happened to the connections.

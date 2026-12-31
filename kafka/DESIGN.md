@@ -1,13 +1,13 @@
 # kafka
 
-A Kafka client for [Blood](https://github.com/anomalyco/blood) that behaves like `org.apache.kafka:kafka-clients` 4.4.0 (released October 22, 2026). To a broker and to a user it should be the same client; inside it is ordinary Blood.
+A Kafka client for [Blood](https://github.com/anomalyco/blood) that behaves like `org.apache.kafka:kafka-clients` 4.4.0 (released October 22, 2026). It can do what the Java client can, and to a broker it is the same client. A program sees an API made for Blood.
 
 State: messages, record batches, configs, errors, connections, serializers, assignors and all four clients work. The table at the end says how far each part is.
 
 ## Rules
 
 1. The reference is the 4.4.0 source, then its docs. Nothing about its behaviour is written from memory.
-2. Names stay: operations, configs, errors and metrics are called what Java calls them.
+2. Configs, errors and metrics have the names that Java gives them. Calls have them too, unless Blood has a better way to say it.
 3. Protocol logic does no I/O and reads no clock. It gets events and the time, and returns what to send. That makes timeouts, retries and rebalances testable without a broker or a sleep.
 4. Messages are generated from Kafka's own definition files. Generated files are committed and never edited.
 5. A part that is missing or differs is in the parity table with the reason.
@@ -43,22 +43,41 @@ A caller that has to wait notes the number of the last change, lets go of the lo
 The thread belongs to a layer: it starts when the `provide` block opens and is stopped and joined when the block ends, so `close()` cannot be forgotten.
 
 ```blood
-provide { kafka.Producer.Live([("bootstrap.servers", "localhost:9092")]) } {
-    let sent = kafka.Producer.send(kafka.record("orders", id, amount)?)?
-    let where = sent.get()?
+provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: ["localhost:9092"] }) } {
+    let where = kafka.Producer.write(kafka.record("orders", id, amount)?)?
 }
 ```
 
-`Sent` is linear: the program asks what became of the record or says `forget`. A program that sends many records gives them an inbox instead (`send_into`, `next_delivery`), which returns the outcomes in the order in which Java would run the callbacks. Blood can store only functions that capture nothing, so there are no callbacks.
+## The API
 
-An interceptor or a partitioner is a layer around the producer. `..` leaves the other operations as they are:
+**Settings are types.** `Producer.Config`, `Consumer.Config`, `ShareConsumer.Config` and `admin.Config` have a field for each setting, with Kafka's name and default: `linger_ms: 10`. `security` takes the place of `ssl.*` and `sasl.*`, and `properties` takes the settings that have no field. A mistake in a name or a type does not compile. What excludes each other is one enum, such as `security: .SaslTls { .. }`, and passwords are `std.Redacted`. `Config.of(pairs)` takes the names and texts of Kafka, for settings from a file. Both go through the same checks at the start.
+
+**Sending.** `write` sends a record and waits. `send` gives a `Sent`, which is linear: the program asks what became of the record or says `forget`. For many records there is an inbox: `inbox.send(record, tag)` and `inbox.next(wait_ms)`, which gives the outcomes in the order in which Java would run the callbacks. Blood can store only functions that capture nothing, so there are no callbacks.
+
+**Blocks instead of pairs of calls.** `Producer.transaction { => .. }` commits at the end of the block and aborts when it fails. `Consumer.each<K, V> { r => .. }` polls until the block fails or a `Waker` ends it, and commits as the settings say. The calls that they are made of are there too.
+
+**One layer for everything around a client.** What Java has interceptors, partitioners, rebalance listeners and commit callbacks for is a layer around the client. `..` leaves the other operations as they are:
 
 ```blood
 layer Traced: kafka.Producer needs { kafka.Producer } {
-    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } { kafka.Producer.send(traced(record))? }
+    fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } { kafka.Producer.send(record.clone().with_header("trace", "7"))? }
+    ..
+}
+
+layer Reports: kafka.Consumer needs { kafka.Consumer, std.sys.Stdio } {
+    fn rebalanced(change: kafka.consumer.Change) -> bool fails { kafka.Error } {
+        if change is .Assigned { partitions } { std.sys.Stdio.eprintln("got $partitions") }
+        true
+    }
     ..
 }
 ```
+
+**Records that cannot be read** are in the error: `e.bad_record()` has the place and the bytes, and `Consumer.skip(bad)` goes on after it.
+
+**Admin** answers with `Results`, one result for each topic, group or partition: `get(key)?`, `check()?` for "all or the first error", `failed()`. Inputs are lists of pairs. Operations that Java has once for each type of group are here once.
+
+**Tests** provide `kafka.memory.Cluster` and the `.Memory` layer of each client. They share the cluster, and `Cluster.fail_next` lets a request go wrong.
 
 ## How Java maps to Blood
 
@@ -66,14 +85,19 @@ layer Traced: kafka.Producer needs { kafka.Producer } {
 | --- | --- |
 | `KafkaProducer`, thread safe | `shareable service Producer` |
 | `KafkaConsumer`, throws when two threads use it | `service Consumer`, not shareable, so parallel use does not compile |
-| `wakeup()`, the one consumer call other threads may make | A `Wakeup` handle that can be given to another thread |
-| `Future<RecordMetadata>`, `Callback` | A linear `Sent`, or an inbox, see above |
+| `wakeup()`, the one consumer call other threads may make | `Consumer.waker()`, a handle that can be given to another thread |
+| `Future<RecordMetadata>`, `Callback` | A linear `Sent`, or an `Inbox` |
+| `commitSync()`, `commitAsync()` | `commit()`, `commit_later()`; `commit_offsets` and `commit_offsets_later` for offsets of your own |
+| Overloads with a `Duration` | A last argument `wait_ms` with a default |
 | Exceptions | `fails { .. }` with Java's names; `is_retriable` and Kafka's code on each |
-| `Properties` | The same keys and text values, checked at start; a bad one fails with `ConfigException` |
+| `Properties` | `Config` with typed fields, or `Config.of` with the same keys and texts. A bad value fails at the start with `ConfigException` |
 | `Serializer<T>`, `Deserializer<T>` | Traits, chosen by type instead of by class name. `null` is `Option`; `List<T>` and `Void` are `kafka.List<T>` and `()` |
-| `Partitioner`, interceptors | A layer around the client |
-| Assignors | The service `kafka.assign.Assignors`; a layer replaces the default |
-| `MockProducer`, `MockConsumer`, `MockShareConsumer` | `.Memory` layers over one in-memory broker |
+| `Partitioner`, interceptors, `ConsumerRebalanceListener`, `OffsetCommitCallback` | A layer around the client |
+| `AcknowledgementCommitCallback` | `watch_commits` and `take_committed` |
+| Assignors of your own | `Consumer.LiveWithAssignors` with a layer of `kafka.assign.Assignors` |
+| `KafkaFuture` for each key | `kafka.admin.Results` |
+| `listConsumerGroups`, `listClientMetricsResources`, `deleteShareGroups` and the like | `list_groups` with `protocols`, `list_config_resources([.ClientMetrics])`, `delete_groups` |
+| `MockProducer`, `MockConsumer`, `MockShareConsumer` | `.Memory` layers over one `kafka.memory.Cluster` |
 | Metrics reporter | None: the program reads `metrics()`, which has the same names, groups and tags |
 
 Configs that name a Java class cannot load one. The names of Kafka's own classes are accepted and select the same behaviour; any other name is a `ConfigException` that says which layer to provide.
@@ -136,13 +160,13 @@ Done means tested against a real broker and compared with the Java client.
 | Consumer, new group protocol | Heartbeats, server-side assignors, pattern subscription | Works, in the same comparison |
 | Consumer, positions | Commits, seeks, offsets by time, pause, `read_committed`, truncation, fetch from followers | Works, in the same comparison, except truncation after a new leader and reading from the closest replica: these need more than one broker and are tested without one |
 | Share consumer | Both acknowledgement and acquire modes, renewal | Works. `java/share_compare.sh` takes 12 scenarios with both clients: what a program sees is the same (136 lines), and so are the requests, apart from those whose number depends on time |
-| Admin | Every operation of `Admin`, from brokers or from controllers | Works. `java/admin_compare.sh` runs 305 cases with both clients against one broker: 304 answers are the same, errors and texts included. The other is a broker config for a name that is not a number: Java throws `NumberFormatException`, here that key fails with `IllegalArgument`. See below for what differs and what one broker cannot show |
+| Admin | Every operation of `Admin`, from brokers or from controllers | Works. `java/admin_compare.sh` runs 304 cases with both clients against one broker: the answers are the same, errors and texts included. A broker has a number here, so the config of a broker called `word`, for which Java throws `NumberFormatException`, cannot be written. See below for what differs and what one broker cannot show |
 | Assignors | Range, round robin, sticky, cooperative sticky | Done, 12,000 rebalances compared with Java |
 | Interceptors | | Layers, see above |
 | Serializers | Every built-in serializer | Done, 4,255 cases compared with Java. Text is always UTF-8: `serializer.encoding` and `deserializer.encoding` do not exist, another encoding is a type of your own |
 | Metrics | Names, groups, tags and values | Works for all four clients: 923 names in 10 states of a client and 180 runs of the statistics are the same as in Java, and `java/metrics.sh`, `java/share_metrics.sh` and `java/consumer_metrics.sh` find the same names after the same steps against a broker. For the consumer, 10 cases with both group protocols, the values that time does not decide are the same too. `metrics()` answers with a copy, not a live view; own metrics get their values from `record_metric`, since a callback cannot be stored |
 | Telemetry | Client metrics pushed to the broker | Works for all four clients: 150 runs are the same as in Java up to the compression, and a real broker gets the same metrics from both, in as many pushes give or take one. When a session of TLS with SASL ends while a fetch waits and a push is behind it, the broker closes the connection and gets no more pushes; that happens to Java by chance as well. With one broker, the first question about telemetry goes over the first connection in Java and over the broker's own connection here |
-| In-memory layers | Producer, consumer, share consumer, admin | Work over the same `kafka.memory.Broker`, so a test can use them together: `Producer.Memory`, `Consumer.Memory`, `ShareConsumer.Memory`, `Admin.Memory`. It has groups of both protocols, share groups and transactions. Members of both protocols cannot be in one group there. For admin it knows topics, partitions and offsets; it answers other operations like a broker that is too old for them |
+| In-memory layers | Producer, consumer, share consumer, admin | Work over the same `kafka.memory.Cluster`, so a test can use them together: `Producer.Memory`, `Consumer.Memory`, `ShareConsumer.Memory`, `admin.Memory`. It has groups of both protocols, share groups and transactions. Members of both protocols cannot be in one group there. For admin it knows topics, partitions and offsets; it answers other operations like a broker that is too old for them |
 | `config.providers` | The three that Kafka brings: environment, file, directory | Done, 104 cases compared with Java. The program calls `kafka.config.resolve(settings)`, where Java does it inside the client: then a client needs no access to the environment. Providers of your own are code that runs before the client is made |
 | JMX, `metric.reporters` and other classes by name | Java-only mechanisms | Not here: `metrics()` gives the values, layers take the place of the other classes. A class name that Blood cannot follow fails at the start and says what to do instead |
 
@@ -163,9 +187,9 @@ Only tested against a played broker, because one plain broker cannot do it: dele
 Differs from Java:
 
 - Connections go on working between two polls. The classic protocol in Java uses the network only while the program is in a call, telemetry included.
-- The listener, the callbacks of commits and interceptors are services that the program provides. Interceptors see bytes, not typed values.
-- A listener can commit, seek and pause. That it cannot poll, subscribe or close is checked by the compiler.
-- The callback of a `commit_async` runs in the next `poll`, `commit_sync` or `close`, not in the next `commit_async`.
+- Listeners, the callbacks of commits and interceptors are the functions `rebalanced`, `commit_ended` and `intercept` of a layer. `intercept` sees bytes, not typed values.
+- Inside `rebalanced` and `commit_ended` a program can commit, seek and pause. To poll, subscribe, assign or close there fails with `IllegalState`.
+- `commit_ended` for a `commit_later` runs in the next `poll`, `commit` or `close`, not in the next `commit_later`.
 - A damaged record in a batch fails at the first record of the batch.
 - The end of the `provide` block closes a consumer that the program did not close, without its callbacks.
 - If a callback fails while a consumer of the classic protocol closes, the last automatic commit still goes out. Java skips it.
@@ -175,7 +199,7 @@ Differs from Java:
 
 Differs from Java:
 
-- What became of acknowledgements comes through an inbox (`watch_commits`, `committed`), with the same contents and in the same order as Java's callback.
+- What became of acknowledgements comes from `take_committed` after `watch_commits`, with the same contents and in the same order as Java's callback.
 - The types already keep a consumer from being used by two threads, so there is no check for it.
 - If a node's session is removed while acknowledgements for it wait, they are refused. Java sends them with the old epoch.
 - Damage in the middle of a compressed batch fails once, not once for each record that is left.

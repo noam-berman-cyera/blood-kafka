@@ -55,8 +55,8 @@ priv layer Played(move world: std.sync.Shared<std.sync.Mutex<World>>): kafka.adm
     fn leave(caller: u64) { world.with_mutex({ mut w => w.calls.leave(caller) }) }
     fn post(move command: kafka.admin.Command) { world.with_mutex({ mut w => w.take(command) }) }
     fn next(_events: std.sync.Channel<kafka.admin.Event>) -> Option<kafka.admin.Event> { world.with_mutex({ mut w => w.next() }) }
-    fn leader(tp: kafka.cluster.TopicPartition) -> Option<i32> { world.with_mutex({ mut w => w.common.leader(tp) }) }
-    fn learn_leader(tp: kafka.cluster.TopicPartition, leader: Option<i32>) { world.with_mutex({ mut w => w.common.learn(tp, leader) }) }
+    fn leader(tp: kafka.TopicPartition) -> Option<i32> { world.with_mutex({ mut w => w.common.leader(tp) }) }
+    fn learn_leader(tp: kafka.TopicPartition, leader: Option<i32>) { world.with_mutex({ mut w => w.common.learn(tp, leader) }) }
     fn meters() -> std.sync.Shared<std.sync.Mutex<kafka.admin.Meters>> { std.sync.Shared.new_mutex<kafka.admin.Meters>(kafka.admin.Meters.of(settings, 0, 0)) }
 }
 
@@ -170,7 +170,7 @@ priv fn metadata_of(controller: i32, leaders: [i32]) -> kafka.messages.MetadataR
 priv fn log(w: std.sync.Shared<std.sync.Mutex<World>>) -> str { std.text.join(w.with_mutex({ mut w => w.log.clone() }), "; ") }
 
 /// Each key with `ok` or its error.
-priv fn told<K: Show + std.Clone, V: std.Clone>(results: std.OrderedMap<K, Result<V, kafka.Error>>) -> str {
+priv fn told<K: Show + std.Clone, V: std.Clone>(results: kafka.admin.Results<K, V>) -> str {
     std.text.join(results.entries().map({ one => match one.1 { .Ok(_) => "${one.0} ok", .Err(e) => "${one.0} $e" } }), "; ")
 }
 
@@ -191,7 +191,7 @@ test "topics are created at the controller, and at the next one if it has moved"
     ])?))
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        let got = kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }, kafka.admin.NewTopic { name: "" }, kafka.admin.NewTopic { name: "b" }], kafka.admin.CreateTopicsOptions {})
+        let got = kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }, kafka.admin.NewTopic { name: "" }, kafka.admin.NewTopic { name: "b" }])
         assert told(got) == "a ok;  InvalidTopicException: The given topic name '' cannot be represented in a request.; b TopicExistsException: Topic with this name already exists."
     }
     assert log(w) == "1 -1 METADATA v13; 3 1 CREATE_TOPICS v7; 102 1 METADATA v13; 105 2 CREATE_TOPICS v7"
@@ -199,13 +199,7 @@ test "topics are created at the controller, and at the next one if it has moved"
 
 priv fn shared(move w: World) -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new(std.sync.Mutex.new(w)) }
 
-priv fn ordered<V: std.Clone>(rows: [(kafka.cluster.TopicPartition, V)]) -> std.OrderedMap<kafka.cluster.TopicPartition, V> {
-    let map: std.OrderedMap<kafka.cluster.TopicPartition, V> = std.OrderedMap.new()
-    for row in rows { map.insert(row.0.clone(), row.1.clone()) }
-    map
-}
-
-priv fn tp(partition: i32) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: "t", partition } }
+priv fn tp(partition: i32) -> kafka.TopicPartition { kafka.TopicPartition { topic: "t", partition } }
 
 priv fn cut_to(partitions: [i32], code: i16) -> Play {
     says(21, kafka.messages.DeleteRecordsResponse { topics: [kafka.messages.DeleteRecordsResponse.DeleteRecordsTopicResult {
@@ -228,7 +222,7 @@ test "a partition whose leader has moved is asked for again, the others are not"
     let w = shared(world([cut_to([1], 0), cut_to([0], 6), says(3, metadata_of(1, [1, 2, 3])), says(3, metadata_of(1, [1, 2, 3])), says(3, metadata_of(1, [3, 2, 3])), cut_to([0], 0)])?)
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        assert told(kafka.admin.delete_records(ordered([(tp(0), 5i64), (tp(1), 5)]), .None)) == "t-0 ok; t-1 ok"
+        assert told(kafka.admin.delete_records([(tp(0), 5i64), (tp(1), 5)])) == "t-0 ok; t-1 ok"
     }
     assert log(w) == "1 -1 METADATA v13; 3 2 METADATA v13; 4 2 DELETE_RECORDS v2; 6 1 DELETE_RECORDS v2; 7 1 METADATA v13; 9 3 DELETE_RECORDS v2"
 }
@@ -237,7 +231,7 @@ test "a leader that is known from before is asked at once" {
     let w = shared(world([cut_to([0], 0), cut_to([0], 0)])?)
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        for _ in 0..2 { assert told(kafka.admin.delete_records(ordered([(tp(0), 5i64)]), .None)) == "t-0 ok" }
+        for _ in 0..2 { assert told(kafka.admin.delete_records([(tp(0), 5i64)])) == "t-0 ok" }
     }
     assert log(w) == "1 -1 METADATA v13; 3 2 METADATA v13; 5 1 DELETE_RECORDS v2; 6 1 DELETE_RECORDS v2"
 }
@@ -245,14 +239,14 @@ test "a leader that is known from before is asked at once" {
 test "a group whose coordinator has moved is looked up again" {
     let w = shared(world([coordinators(["g", "h"], 1), deleted(["g", "h"], 16), coordinators(["g", "h"], 3, 15), coordinators(["g", "h"], 2), deleted(["g", "h"], 0)])?)
     defer std.sync.Shared.release_mutex(move w)
-    provide { Played(w.share()) } { assert told(kafka.admin.delete_consumer_groups(["g", "h"], .None)) == "g ok; h ok" }
+    provide { Played(w.share()) } { assert told(kafka.admin.delete_groups(["g", "h"])) == "g ok; h ok" }
     assert log(w) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v6; 5 1 DELETE_GROUPS v3; 6 2 FIND_COORDINATOR v6; 7 1 FIND_COORDINATOR v6; 8 2 DELETE_GROUPS v3"
 }
 
 test "a coordinator that is still loading is asked again" {
     let w = shared(world([coordinators(["g"], 1), deleted(["g"], 14), deleted(["g"], 14), deleted(["g"], 69)])?)
     defer std.sync.Shared.release_mutex(move w)
-    provide { Played(w.share()) } { assert told(kafka.admin.delete_consumer_groups(["g"], .None)) == "g GroupIdNotFoundException: The group id does not exist." }
+    provide { Played(w.share()) } { assert told(kafka.admin.delete_groups(["g"])) == "g GroupIdNotFoundException: The group id does not exist." }
     assert log(w) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v6; 5 1 DELETE_GROUPS v3; 106 1 DELETE_GROUPS v3; 307 1 DELETE_GROUPS v3"
 }
 
@@ -261,14 +255,14 @@ test "old brokers are asked for one coordinator at a time" {
     w.newest = [(10, 3)]
     let s = shared(w)
     defer std.sync.Shared.release_mutex(move s)
-    provide { Played(s.share()) } { assert told(kafka.admin.delete_consumer_groups(["g", "h"], .None)) == "g ok; h ok" }
+    provide { Played(s.share()) } { assert told(kafka.admin.delete_groups(["g", "h"])) == "g ok; h ok" }
     assert log(s) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v3; 4 2 FIND_COORDINATOR v3; 6 1 DELETE_GROUPS v3; 7 1 DELETE_GROUPS v3"
 }
 
 test "a request that ends with its connection, or gets no answer in time, is sent again" {
     let w = shared(world_of(kafka.admin.Options { servers: [("seed", 1)], request_timeout_ms: 1000 }, [Play { api: 19, deed: .Break }, Play { api: 19, deed: .Ignore }, created([("a", 0)])])?)
     defer std.sync.Shared.release_mutex(move w)
-    provide { Played(w.share()) } { assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }], kafka.admin.CreateTopicsOptions {})) == "a ok" }
+    provide { Played(w.share()) } { assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }])) == "a ok" }
     assert log(w) == "1 -1 METADATA v13; 3 1 CREATE_TOPICS v7; 103 3 METADATA v13; 105 1 CREATE_TOPICS v7; 1105 3 METADATA v13; 1306 1 CREATE_TOPICS v7"
 }
 
@@ -283,7 +277,7 @@ test "retries can be limited" {
     let breaks = Play { api: 19, deed: .Break }
     let w = shared(world_of(kafka.admin.Options { servers: [("seed", 1)], retries: 1 }, [breaks.clone(), breaks.clone(), breaks.clone()])?)
     defer std.sync.Shared.release_mutex(move w)
-    provide { Played(w.share()) } { assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }], kafka.admin.CreateTopicsOptions {})) == "a TimeoutException: Call(callName=createTopics, deadlineMs=1060000, tries=2, nextAllowedTryMs=1000306) timed out at 1000106 after 2 attempt(s)" }
+    provide { Played(w.share()) } { assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }])) == "a TimeoutException: Call(callName=createTopics, deadlineMs=1060000, tries=2, nextAllowedTryMs=1000306) timed out at 1000106 after 2 attempt(s)" }
     assert log(w) == "1 -1 METADATA v13; 3 1 CREATE_TOPICS v7; 103 3 METADATA v13; 105 1 CREATE_TOPICS v7"
 }
 
@@ -291,7 +285,7 @@ test "a topic over its quota is created later, or fails at once if the caller wa
     let w = shared(world([created([("a", 89), ("b", 0)]), created([("a", 0)]), created([("a", 89)])])?)
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }, kafka.admin.NewTopic { name: "b" }], kafka.admin.CreateTopicsOptions {})) == "a ok; b ok"
+        assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }, kafka.admin.NewTopic { name: "b" }])) == "a ok; b ok"
         assert told(kafka.admin.create_topics([kafka.admin.NewTopic { name: "a" }], kafka.admin.CreateTopicsOptions { retry_on_quota_violation: false })) == "a ThrottlingQuotaExceededException: The throttling quota has been exceeded."
     }
     assert log(w) == "1 -1 METADATA v13; 3 1 CREATE_TOPICS v7; 4 1 CREATE_TOPICS v7; 5 1 CREATE_TOPICS v7"
@@ -309,9 +303,8 @@ test "a group that is not of the new kind is asked for with the older request" {
     let w = shared(world([coordinators(["g"], 2), unknown, classic])?)
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        let got = kafka.admin.describe_consumer_groups(["g"], kafka.admin.DescribeGroupsOptions {})
-        let group = got.get_cloned("g") ?? .Err(kafka.Error { kind: .IllegalState, message: "no group" })
-        let found = group?
+        let got = kafka.admin.describe_consumer_groups(["g"])
+        let found = got.get("g")?
         assert found.kind == .Classic && found.state == .Stable && found.assignor == "range" && found.coordinator.id == 2
     }
     assert log(w) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v6; 4 2 CONSUMER_GROUP_DESCRIBE v1; 5 2 DESCRIBE_GROUPS v6"
@@ -323,7 +316,7 @@ test "brokers without the newer request for groups are asked with the older one"
     w.newest = [(69, -1)]
     let s = shared(w)
     defer std.sync.Shared.release_mutex(move s)
-    provide { Played(s.share()) } { assert told(kafka.admin.describe_consumer_groups(["g"], kafka.admin.DescribeGroupsOptions {})) == "g ok" }
+    provide { Played(s.share()) } { assert told(kafka.admin.describe_consumer_groups(["g"])) == "g ok" }
     assert log(s) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v6; 4 2 DESCRIBE_GROUPS v6"
 }
 
@@ -342,9 +335,9 @@ test "a delegation token is created, renewed, ended and described" {
         let made = kafka.admin.create_delegation_token(kafka.admin.CreateTokenOptions { owner: .Some(kafka.admin.Principal { name: "a" }), renewers: [kafka.admin.Principal { name: "b" }] })?
         assert made.hmac == [7u8, 8]
         assert "$made" == "TokenInformation{owner=User:a, tokenRequester=User:r, renewers=[User:b], issueTimestamp=1, maxTimestamp=3, expiryTimestamp=2, tokenId='id'}"
-        assert kafka.admin.renew_delegation_token(made.hmac, 1000, .None)? == 40
-        assert kafka.admin.expire_delegation_token(made.hmac, 1000, .None)? == 50
-        assert kafka.admin.describe_delegation_tokens(.None, .None)? == [made]
+        assert kafka.admin.renew_delegation_token(made.hmac, .Some(1000))? == 40
+        assert kafka.admin.expire_delegation_token(made.hmac, .Some(1000))? == 50
+        assert kafka.admin.describe_delegation_tokens()? == [made]
     }
 }
 
@@ -360,8 +353,7 @@ test "the steps of a streams topology know those before them" {
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
         let got = kafka.admin.describe_streams_groups(["s"], kafka.admin.DescribeStreamsOptions { include_topology: true })
-        let one = got.get_cloned("s") ?? .Err(kafka.Error { kind: .IllegalState, message: "no group" })
-        let group = one?
+        let group = got.get("s")?
         assert group.topology_status == .Available
         let .Some(found) = group.topology else { fail kafka.Error { kind: .IllegalState, message: "no topology" } }
         let steps = std.text.join(found.subtopologies[0].1.map({ n => "${std.text.join(n.predecessors, ",")}>${n.name}>${std.text.join(n.successors, ",")}" }), " ")
@@ -374,7 +366,7 @@ test "states have the names that the brokers use" {
     assert kafka.admin.GroupType.parse("share") == .Share
     assert kafka.admin.TransactionState.parse("CompleteCommit") == .CompleteCommit
     assert kafka.admin.TransactionState.parse("completecommit") == .Unknown
-    assert "${kafka.admin.ConfigResource { kind: .BrokerLogger, name: "1" }}" == "ConfigResource(type=BROKER_LOGGER, name='1')"
+    assert "${kafka.admin.ConfigResource.BrokerLogger(1)}" == "ConfigResource(type=BROKER_LOGGER, name='1')"
 }
 
 priv fn quorum(leader: i32) -> Play {
@@ -389,10 +381,8 @@ test "with controllers to start from, the active one is asked, and the next one 
     let w = shared(world_of(kafka.admin.Options { controllers: [("seed", 1)] }, [quorum(1), configured(6), quorum(3), configured(0)])?)
     defer std.sync.Shared.release_mutex(move w)
     provide { Played(w.share()) } {
-        let changes: std.OrderedMap<kafka.admin.ConfigResource, Vec<(str, kafka.admin.ConfigChange)>> = std.OrderedMap.new()
-        changes.insert(kafka.admin.ConfigResource { kind: .Broker, name: "" }, [("a", .Set { value: "1" })])
-        assert told(kafka.admin.incremental_alter_configs(changes, kafka.admin.AlterConfigsOptions {})) == "ConfigResource(type=BROKER, name='') ok"
-        assert told(kafka.admin.delete_topics(["t"], kafka.admin.ChangeTopicsOptions {})) == "t UnsupportedEndpointTypeException: This Admin API is not yet supported when communicating directly with the controller quorum."
+        assert told(kafka.admin.alter_configs([(.AllBrokers, [("a", .Set("1"))])])) == "ConfigResource(type=BROKER, name='') ok"
+        assert told(kafka.admin.delete_topics(["t"])) == "t UnsupportedEndpointTypeException: This Admin API is not yet supported when communicating directly with the controller quorum."
     }
     assert log(w) == "1 -1 DESCRIBE_CLUSTER v2; 3 1 INCREMENTAL_ALTER_CONFIGS v1; 102 1 DESCRIBE_CLUSTER v2; 105 3 INCREMENTAL_ALTER_CONFIGS v1"
 }
@@ -404,10 +394,7 @@ test "old brokers are asked for the offsets of one group at a time" {
     let s = shared(w)
     defer std.sync.Shared.release_mutex(move s)
     provide { Played(s.share()) } {
-        let asked: std.OrderedMap<str, Option<Vec<kafka.cluster.TopicPartition>>> = std.OrderedMap.new()
-        asked.insert("g", .None)
-        asked.insert("h", .None)
-        assert told(kafka.admin.list_consumer_group_offsets(asked, kafka.admin.ListGroupOffsetsOptions {})) == "g ok; h ok"
+        assert told(kafka.admin.list_group_offsets([("g", .None), ("h", .None)])) == "g ok; h ok"
     }
     assert log(s) == "1 -1 METADATA v13; 3 2 FIND_COORDINATOR v3; 4 2 FIND_COORDINATOR v3; 6 1 OFFSET_FETCH v7; 7 1 OFFSET_FETCH v7"
 }

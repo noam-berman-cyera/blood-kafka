@@ -1,0 +1,30 @@
+/// What calls about many things at once give back.
+namespace kafka
+
+/// Pairs as a map that keeps their order.
+pub fn ordered<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(rows: [(K, V)]) -> std.OrderedMap<K, V> {
+    let map: std.OrderedMap<K, V> = std.OrderedMap.new()
+    for (key, value) in rows { map.insert(key.clone(), value.clone()) }
+    map
+}
+
+/// The metrics of a client, with their values when they were asked for.
+pub struct Metrics { pub all: Vec<(kafka.metrics.Name, kafka.metrics.Value)> }
+
+/// A metric that is a number: `metrics.number("producer-metrics", "record-send-total")`. `None` if there is none with this name,
+/// or if it is a text. Where several differ by their tags, it is the first one.
+pub fn Metrics.number(m: Metrics, group: str, name: str) -> Option<f64> {
+    for (one, value) in m.all { if one.group == group && one.name == name { return match value { .Number(x) => .Some(x), .Whole(n) => .Some(n.to_f64()), .Text(_) => .None } } }
+    .None
+}
+
+/// Those of one group.
+pub fn Metrics.group(m: Metrics, group: str) -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> { m.all.filter({ one => one.0.group == group }) }
+
+pub fn last_header(headers: [Header], key: str) -> Option<Header> {
+    for i in 0..headers.len() {
+        let one = headers[headers.len() - 1 - i]
+        if one.key == key { return .Some(one.clone()) }
+    }
+    .None
+}

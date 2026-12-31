@@ -1,0 +1,49 @@
+/// The cluster in memory as a service: the `.Memory` layers of the clients that are provided after it use it.
+///
+/// ```blood
+/// provide { kafka.memory.Cluster.New(1), kafka.Producer.Memory(kafka.Producer.Config {}) } {
+///     kafka.memory.Cluster.create_topic("orders", 1)
+///     ..
+///     assert kafka.memory.Cluster.records("orders", 0).len() == 2
+/// }
+/// ```
+namespace kafka.memory
+
+pub shareable service Cluster {
+    /// Has to be released with `std.sync.Shared.release_mutex`.
+    fn share() -> std.sync.Shared<std.sync.Mutex<Broker>>;
+}
+
+priv fn new_broker(nodes: i32) -> std.sync.Shared<std.sync.Mutex<Broker>> { std.sync.Shared.new_mutex(Broker.new(nodes)) }
+
+priv fn drop_broker(move broker: std.sync.Shared<std.sync.Mutex<Broker>>) { std.sync.Shared.release_mutex(move broker) }
+
+/// A new cluster with this many brokers, which ends with the block.
+pub layer Cluster.New(nodes: i32): Cluster {
+    let broker: std.sync.Shared<std.sync.Mutex<Broker>> = new_broker(nodes)
+    defer drop_broker(move broker)
+    fn share() -> std.sync.Shared<std.sync.Mutex<Broker>> { broker.share() }
+}
+
+/// A cluster that the test made.
+pub layer Cluster.Of(broker: std.sync.Shared<std.sync.Mutex<Broker>>): Cluster {
+    fn share() -> std.sync.Shared<std.sync.Mutex<Broker>> { broker.share() }
+}
+
+/// Looks at the cluster or changes it, while no client is served.
+pub fn Cluster.with<T>(work: |mut Broker| -> T from { work }) -> T needs { Cluster } {
+    let broker = Cluster.share()
+    defer std.sync.Shared.release_mutex(move broker)
+    broker.with_mutex(work)
+}
+
+pub fn Cluster.create_topic(name: str, partitions: i32) needs { Cluster } { Cluster.with({ mut b => b.create_topic(name, partitions) }) }
+
+/// Everything that was written to a partition, also by transactions that were aborted.
+pub fn Cluster.records(topic: str, partition: i32) -> Vec<kafka.records.Record> needs { Cluster } { Cluster.with({ mut b => b.records(topic, partition.to_u64()) }) }
+
+/// What a group committed.
+pub fn Cluster.committed(group: str, at: kafka.TopicPartition) -> Option<i64> needs { Cluster } { Cluster.with({ mut b => b.committed(group, at.topic, at.partition) }) }
+
+/// Lets the next request of this kind go wrong: `kafka.messages.ProduceRequest.API`.
+pub fn Cluster.fail_next(api: kafka.wire.Api, fault: Fault) needs { Cluster } { Cluster.with({ mut b => b.fail_next(api, fault) }) }

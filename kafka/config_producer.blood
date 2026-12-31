@@ -1,0 +1,123 @@
+/// The settings of a producer.
+namespace kafka
+
+/// What a producer can be told. Each field has the name of its setting in Kafka with `_` for `.`, and Kafka's default.
+/// A field that has its default counts as not set, as in Java, where some settings follow others.
+pub struct Producer.Config {
+    /// The addresses of some brokers, such as `["localhost:9092"]`; the client finds the others.
+    pub bootstrap_servers: Vec<str> = []
+    pub security: Security = .Plaintext
+    /// The name of this client in logs and metrics of the brokers. Empty for one with a number.
+    pub client_id: str = ""
+    /// Needed for transactions. The same one after a restart, and never two at once.
+    pub transactional_id: str = ""
+    /// How many replicas must have a record before it counts as written.
+    pub acks: Acks = .All
+    pub compression_type: Compression = .None
+    /// How long a batch waits for more records.
+    pub linger_ms: i64 = 5
+    /// The bytes of one batch. A larger record gets a batch of its own.
+    pub batch_size: i64 = 16_384
+    /// Writes each record once, also after a try whose answer was lost. `None` is yes, unless other settings do not allow it.
+    pub enable_idempotence: Option<bool> = .None
+    pub client_dns_lookup: DnsLookup = .UseAllDnsIps
+    /// The bytes of all records that wait to be sent.
+    pub buffer_memory: i64 = 33_554_432
+    /// How often to try again; the time limits usually end it earlier.
+    pub retries: i32 = 2_147_483_647
+    /// From 1 to 9; -1 is the usual one.
+    pub compression_gzip_level: i32 = -1
+    pub partitioner_adaptive_partitioning_enable: bool = true
+    pub partitioner_availability_timeout_ms: i64 = 0
+    /// Spreads records with a key as if they had none.
+    pub partitioner_ignore_keys: bool = false
+    pub partitioner_rack_aware: bool = false
+    /// How long a record may take from `send` to its end, with all tries.
+    pub delivery_timeout_ms: i64 = 120_000
+    /// The rack that this client is in, so that it can read from a replica nearby.
+    pub client_rack: str = ""
+    pub max_request_size: i64 = 1_048_576
+    pub reconnect_backoff_ms: i64 = 50
+    pub reconnect_backoff_max_ms: i64 = 1_000
+    pub retry_backoff_ms: i64 = 100
+    pub retry_backoff_max_ms: i64 = 1_000
+    pub bootstrap_resolve_timeout_ms: i64 = 0
+    /// Sends metrics to brokers that ask for them.
+    pub enable_metrics_push: bool = true
+    /// How long `send` waits for metadata or memory, and a call of a transaction for its answer.
+    pub max_block_ms: i64 = 60_000
+    /// How long to wait for one answer of a broker.
+    pub request_timeout_ms: i64 = 30_000
+    pub metadata_max_age_ms: i64 = 300_000
+    pub metadata_max_idle_ms: i64 = 300_000
+    pub metrics_sample_window_ms: i64 = 30_000
+    pub metrics_num_samples: i32 = 2
+    pub metrics_recording_level: RecordingLevel = .Info
+    pub max_in_flight_requests_per_connection: i32 = 5
+    pub socket_connection_setup_timeout_ms: i64 = 10_000
+    pub socket_connection_setup_timeout_max_ms: i64 = 30_000
+    pub connections_max_idle_ms: i64 = 540_000
+    /// After this the brokers abort a transaction that is still open.
+    pub transaction_timeout_ms: i64 = 60_000
+    pub transaction_two_phase_commit_enable: bool = false
+    pub metadata_recovery_strategy: MetadataRecovery = .Rebootstrap
+    pub metadata_recovery_rebootstrap_trigger_ms: i64 = 300_000
+    pub metadata_cluster_check_enable: bool = true
+    /// Settings by their names in Kafka, as in a properties file. They win over the fields.
+    pub properties: Vec<(str, str)> = []
+}
+
+/// A client with these settings by their names in Kafka and nothing else.
+pub fn Producer.Config.of(properties: [(str, str)]) -> Producer.Config { Producer.Config { properties: properties.to_vec() } }
+
+/// What is set, by the names in Kafka.
+pub fn Producer.Config.settings(c: Producer.Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if c.bootstrap_servers.len() > 0 { out.push(("bootstrap.servers", std.text.join(c.bootstrap_servers, ","))) }
+    out.append_move(c.security.settings())
+    if !c.client_id.is_empty() { out.push(("client.id", c.client_id.clone())) }
+    if !c.transactional_id.is_empty() { out.push(("transactional.id", c.transactional_id.clone())) }
+    if c.acks != .All { out.push(("acks", c.acks.setting())) }
+    if c.compression_type != .None { out.push(("compression.type", c.compression_type.setting())) }
+    if c.linger_ms != 5 { out.push(("linger.ms", "${c.linger_ms}")) }
+    if c.batch_size != 16_384 { out.push(("batch.size", "${c.batch_size}")) }
+    if c.enable_idempotence is .Some(is_on) { out.push(("enable.idempotence", "$is_on")) }
+    if c.client_dns_lookup != .UseAllDnsIps { out.push(("client.dns.lookup", c.client_dns_lookup.setting())) }
+    if c.buffer_memory != 33_554_432 { out.push(("buffer.memory", "${c.buffer_memory}")) }
+    if c.retries != 2_147_483_647 { out.push(("retries", "${c.retries}")) }
+    if c.compression_gzip_level != -1 { out.push(("compression.gzip.level", "${c.compression_gzip_level}")) }
+    if !c.partitioner_adaptive_partitioning_enable { out.push(("partitioner.adaptive.partitioning.enable", "${c.partitioner_adaptive_partitioning_enable}")) }
+    if c.partitioner_availability_timeout_ms != 0 { out.push(("partitioner.availability.timeout.ms", "${c.partitioner_availability_timeout_ms}")) }
+    if c.partitioner_ignore_keys { out.push(("partitioner.ignore.keys", "${c.partitioner_ignore_keys}")) }
+    if c.partitioner_rack_aware { out.push(("partitioner.rack.aware", "${c.partitioner_rack_aware}")) }
+    if c.delivery_timeout_ms != 120_000 { out.push(("delivery.timeout.ms", "${c.delivery_timeout_ms}")) }
+    if !c.client_rack.is_empty() { out.push(("client.rack", c.client_rack.clone())) }
+    if c.max_request_size != 1_048_576 { out.push(("max.request.size", "${c.max_request_size}")) }
+    if c.reconnect_backoff_ms != 50 { out.push(("reconnect.backoff.ms", "${c.reconnect_backoff_ms}")) }
+    if c.reconnect_backoff_max_ms != 1_000 { out.push(("reconnect.backoff.max.ms", "${c.reconnect_backoff_max_ms}")) }
+    if c.retry_backoff_ms != 100 { out.push(("retry.backoff.ms", "${c.retry_backoff_ms}")) }
+    if c.retry_backoff_max_ms != 1_000 { out.push(("retry.backoff.max.ms", "${c.retry_backoff_max_ms}")) }
+    if c.bootstrap_resolve_timeout_ms != 0 { out.push(("bootstrap.resolve.timeout.ms", "${c.bootstrap_resolve_timeout_ms}")) }
+    if !c.enable_metrics_push { out.push(("enable.metrics.push", "${c.enable_metrics_push}")) }
+    if c.max_block_ms != 60_000 { out.push(("max.block.ms", "${c.max_block_ms}")) }
+    if c.request_timeout_ms != 30_000 { out.push(("request.timeout.ms", "${c.request_timeout_ms}")) }
+    if c.metadata_max_age_ms != 300_000 { out.push(("metadata.max.age.ms", "${c.metadata_max_age_ms}")) }
+    if c.metadata_max_idle_ms != 300_000 { out.push(("metadata.max.idle.ms", "${c.metadata_max_idle_ms}")) }
+    if c.metrics_sample_window_ms != 30_000 { out.push(("metrics.sample.window.ms", "${c.metrics_sample_window_ms}")) }
+    if c.metrics_num_samples != 2 { out.push(("metrics.num.samples", "${c.metrics_num_samples}")) }
+    if c.metrics_recording_level != .Info { out.push(("metrics.recording.level", c.metrics_recording_level.setting())) }
+    if c.max_in_flight_requests_per_connection != 5 { out.push(("max.in.flight.requests.per.connection", "${c.max_in_flight_requests_per_connection}")) }
+    if c.socket_connection_setup_timeout_ms != 10_000 { out.push(("socket.connection.setup.timeout.ms", "${c.socket_connection_setup_timeout_ms}")) }
+    if c.socket_connection_setup_timeout_max_ms != 30_000 { out.push(("socket.connection.setup.timeout.max.ms", "${c.socket_connection_setup_timeout_max_ms}")) }
+    if c.connections_max_idle_ms != 540_000 { out.push(("connections.max.idle.ms", "${c.connections_max_idle_ms}")) }
+    if c.transaction_timeout_ms != 60_000 { out.push(("transaction.timeout.ms", "${c.transaction_timeout_ms}")) }
+    if c.transaction_two_phase_commit_enable { out.push(("transaction.two.phase.commit.enable", "${c.transaction_two_phase_commit_enable}")) }
+    if c.metadata_recovery_strategy != .Rebootstrap { out.push(("metadata.recovery.strategy", c.metadata_recovery_strategy.setting())) }
+    if c.metadata_recovery_rebootstrap_trigger_ms != 300_000 { out.push(("metadata.recovery.rebootstrap.trigger.ms", "${c.metadata_recovery_rebootstrap_trigger_ms}")) }
+    if !c.metadata_cluster_check_enable { out.push(("metadata.cluster.check.enable", "${c.metadata_cluster_check_enable}")) }
+    for (name, value) in c.properties {
+        out.retain({ one => one.0 != name })
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}

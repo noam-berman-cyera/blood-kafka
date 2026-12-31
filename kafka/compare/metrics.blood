@@ -5,15 +5,15 @@ pub fn metrics(what: str, port: u16, prefix: str, more: Vec<(str, str)>) needs {
     let settings: Vec<(str, str)> = [("bootstrap.servers", "localhost:$port"), ("client.id", "${prefix}p"), ("client.rack", "r1")]
     for one in more { settings.push(one.clone()) }
     match what {
-        "admin" => provide { kafka.admin.Admin.Live(settings) } { of_admin(prefix)? }
-        "refused" => provide { kafka.Producer.Live(settings) } {
+        "admin" => provide { kafka.admin.Live(kafka.admin.Config.of(settings)) } { of_admin(prefix)? }
+        "refused" => provide { kafka.Producer.Live(kafka.Producer.Config.of(settings)) } {
             let answer = try { kafka.Producer.send(kafka.record("${prefix}a", (), "x")?)?.get()? }
             if answer is .Err(_) { std.sys.Stdio.eprintln("refused") }
             print_metrics(kafka.Producer.metrics(), prefix)?
         }
         _ => {
             for one in [("linger.ms", "60000"), ("max.request.size", "2000")] { settings.push((one.0.clone(), one.1.clone())) }
-            provide { kafka.Producer.Live(settings) } { of_producer(prefix)? }
+            provide { kafka.Producer.Live(kafka.Producer.Config.of(settings)) } { of_producer(prefix)? }
         }
     }
 }
@@ -36,16 +36,16 @@ priv fn of_producer(prefix: str) needs { kafka.Producer, std.sys.Stdio } fails {
 
 priv fn of_admin(prefix: str) needs { kafka.admin.Admin, std.sys.Stdio } fails { kafka.Error, std.sys.IoError } {
     std.sys.Stdio.eprintln("id ${kafka.admin.client_instance_id(10_000)?.is_some()}")
-    let _ = kafka.admin.create_topics([kafka.admin.NewTopic { name: "${prefix}new", partitions: .Some(1), replication: .Some(1) }])
+    let _ = kafka.admin.create_topics([kafka.admin.NewTopic.of("${prefix}new").with_partitions(1).with_replication(1)])
     let _ = kafka.admin.list_topics()?
     let _ = kafka.admin.describe_cluster()?
     let _ = std.sync.Latch.new(1).wait_timeout(std.time.millis(2500))
     print_metrics(kafka.admin.metrics(), prefix)?
 }
 
-priv fn print_metrics(all: Vec<(kafka.metrics.Name, kafka.metrics.Value)>, prefix: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn print_metrics(metrics: kafka.Metrics, prefix: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let lines: Vec<str> = []
-    for (name, value) in all {
+    for (name, value) in metrics.all {
         let tags = name.tags.filter({ t => t.0 != "client-id" }).map({ t => "${t.0}=${t.1.replace(prefix, "")}" })
         tags.sort()
         lines.push("${name.group}\t${name.name}\t{${std.text.join(tags, ", ")}}\t$value\n")

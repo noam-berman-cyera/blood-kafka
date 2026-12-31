@@ -18,33 +18,30 @@ impl kafka.Deserializer for Order {
 }
 
 /// The key is an `i64` and the value an `Order`. One record is damaged, and the consumer goes on after it.
-fn typed(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    let place = kafka.cluster.TopicPartition { topic: topic.clone(), partition: 0 }
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
+fn typed(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    let place = kafka.partition(topic, 0)
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] }) } {
         for record in [
             kafka.record(topic, 1i64, Order { customer: "ada", cents: 1250 })?
             kafka.record(topic, 2i64, "this is not JSON")?
             kafka.record(topic, 3i64, Order { customer: "grace", cents: 990 })?
         ] {
             // All in one partition, so that they are read in this order.
-            let here = record.clone()
-            here.partition = .Some(place.partition)
-            let _ = kafka.Producer.send(here)?.get()?
+            let _ = kafka.Producer.write(record.clone().with_partition(place.partition))?
         }
     }
 
-    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("auto.offset.reset", "earliest")]
-    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
+    provide { kafka.Consumer.Live(kafka.Consumer.Config { bootstrap_servers: [broker.clone()], auto_offset_reset: .Earliest }) } {
         kafka.Consumer.assign([place.clone()])?
-        while kafka.Consumer.position(place, .None)? < 3 {
-            let records = kafka.Consumer.poll<i64, Order>(1000)?.records catch { e => {
-                if e.kind != .RecordDeserialization { fail e }
-                let at = kafka.Consumer.position(place, .None)?
-                say("offset $at cannot be read, going on after it")
-                kafka.Consumer.seek(place, at + 1)?
+        while kafka.Consumer.position(place)? < 3 {
+            let got = kafka.Consumer.poll<i64, Order>() catch { e => {
+                // The place and the bytes of a record that is no `Order` are in the error.
+                let .Some(bad) = e.bad_record() else { fail e }
+                println("offset ${bad.offset} is no order, going on after it")
+                kafka.Consumer.skip(bad)?
                 continue
             } }
-            for r in records { say("order ${r.key}: ${r.value.customer} pays ${r.value.cents} cents") }
+            for r in got.records { println("order ${r.key}: ${r.value.customer} pays ${r.value.cents} cents") }
         }
     }
 }

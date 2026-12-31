@@ -15,7 +15,7 @@ pub linear struct Guard {
 
 /// Reads the `security.protocol`, `ssl.*` and `sasl.*` configs, and logs in when they say so. As in Java that happens
 /// while the client is made, so wrong configs and a token server that refuses are errors of the client itself.
-pub fn Guard.of(s: kafka.config.Settings) -> Guard needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+pub fn Guard.of(s: kafka.config.Settings) -> Guard needs { kafka.Host } fails { kafka.Error } {
     let protocol = s.upper("security.protocol")
     if protocol == "PLAINTEXT" { return Guard.none() }
     let given = s.for_security()
@@ -101,7 +101,7 @@ priv fn end(move w: Renewal) {
     std.sync.Shared.release_mutex(move credentials)
 }
 
-priv fn renew(move w: Renewal) needs { kafka.Host, std.sys.Threads } {
+priv fn renew(move w: Renewal) needs { kafka.Host } {
     let due: Option<i64> = .Some(w.due)
     while due is .Some(at) {
         let wait = std.num.max<i64>(at - wall_ms(), 0)

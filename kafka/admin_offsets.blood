@@ -2,36 +2,40 @@
 namespace kafka.admin
 
 @derive(Eq, Show)
-pub struct CommittedOffset { pub offset: i64, pub leader_epoch: Option<i32> = .None, pub metadata: str = "" }
-
 pub struct ListGroupOffsetsOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// Waits for transactions that are about to change an offset.
     pub require_stable: bool = false
 }
 
-/// The offsets of groups for some partitions, or for all that they have. A partition without an
-/// offset has nothing; one that the broker refused is left out.
-pub fn list_consumer_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.cluster.TopicPartition>>>, options: ListGroupOffsetsOptions = ListGroupOffsetsOptions {}) -> std.OrderedMap<str, Result<std.OrderedMap<kafka.cluster.TopicPartition, Option<CommittedOffset>>, kafka.Error>> needs { Admin } {
+/// What one group has committed, for some partitions or for all that it has: `group_offsets("billing")?`.
+/// A partition without an offset has `None`; one that the broker refused is left out.
+pub fn group_offsets(group: str, partitions: Option<Vec<kafka.TopicPartition>> = .None, options: ListGroupOffsetsOptions = ListGroupOffsetsOptions {}) -> std.OrderedMap<kafka.TopicPartition, Option<kafka.CommittedOffset>> needs { Admin } fails { kafka.Error } {
+    list_group_offsets([(group.clone(), partitions.clone())], options).get(group)?
+}
+
+/// The same for several groups, each with the partitions to look at. For groups of consumers and of Kafka Streams.
+pub fn list_group_offsets(asked: [(str, Option<Vec<kafka.TopicPartition>>)], options: ListGroupOffsetsOptions = ListGroupOffsetsOptions {}) -> Results<str, std.OrderedMap<kafka.TopicPartition, Option<kafka.CommittedOffset>>> needs { Admin } {
+    let groups = kafka.ordered(asked)
     run(job("offsetFetch", options.timeout_ms, "OFFSET_FETCH"), groups.keys(), { id => .Group(id.clone()) }, { peer, ids => try {
         // From version 10 on, topics have ids instead of names.
         peer.ask(Rpc.of(kafka.messages.OffsetFetchRequest.API, "OFFSET_FETCH").to_version(9), { version => try {
             if version < 8 && ids.len() > 1 { fail kafka.Error { kind: .NoBatchedOffsetFetchRequest, message: "Broker does not support batching groups for fetch offset request on version $version" } }
-            let asked: Vec<(str, Option<Vec<(str, Vec<i32>)>>)> = []
+            let wanted: Vec<(str, Option<Vec<(str, Vec<i32>)>>)> = []
             for id in ids {
                 let topics: Option<Vec<(str, Vec<i32>)>> = .None
                 if groups.get_cloned(id) is .Some(.Some(tps)) { topics = .Some(by_topic(tps)) }
                 if version < 2 && topics.is_none() { fail kafka.Error { kind: .UnsupportedVersion, message: "The broker only supports OffsetFetchRequest v$version, but we need v2 or newer to request all topic partitions." } }
-                asked.push((id.clone(), topics))
+                wanted.push((id.clone(), topics))
             }
             let request = kafka.messages.OffsetFetchRequest { require_stable: options.require_stable && version >= 7 }
             if version < 8 {
-                request.group_id = asked[0].0.clone()
+                request.group_id = wanted[0].0.clone()
                 request.topics = .None
-                if asked[0].1 is .Some(topics) { request.topics = .Some(topics.map({ t => kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopic { name: t.0.clone(), partition_indexes: t.1.clone() } })) }
+                if wanted[0].1 is .Some(topics) { request.topics = .Some(topics.map({ t => kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopic { name: t.0.clone(), partition_indexes: t.1.clone() } })) }
                 return .Ok(request)
             }
-            request.groups = asked.map({ one =>
+            request.groups = wanted.map({ one =>
                 let topics: Option<Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics>> = .None
                 if one.1 is .Some(some) { topics = .Some(some.map({ t => kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics { name: t.0.clone(), partition_indexes: t.1.clone() } })) }
                 kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup { group_id: one.0.clone(), topics }
@@ -45,34 +49,31 @@ pub fn list_consumer_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.
             // Before version 2 an error of the group stands at its partitions.
             if answer.version < 2 { for t in got.topics { for p in t.partitions { if code == 0 && is_group_error(p.error_code) { code = p.error_code } } } }
             if out.trouble(ids[0], code, .None) { return .Ok(()) }
-            let offsets: std.OrderedMap<kafka.cluster.TopicPartition, Option<CommittedOffset>> = std.OrderedMap.new()
-            for t in got.topics { for p in t.partitions { if p.error_code == 0 { offsets.insert(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, committed(p.committed_offset, p.committed_leader_epoch, p.metadata)) } } }
+            let offsets: std.OrderedMap<kafka.TopicPartition, Option<kafka.CommittedOffset>> = std.OrderedMap.new()
+            for t in got.topics { for p in t.partitions { if p.error_code == 0 { offsets.insert(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, committed(p.committed_offset, p.committed_leader_epoch, p.metadata)) } } }
             out.done(ids[0], offsets)
             return .Ok(())
         }
         for g in got.groups {
             if out.trouble(g.group_id, g.error_code, .None) { continue }
-            let offsets: std.OrderedMap<kafka.cluster.TopicPartition, Option<CommittedOffset>> = std.OrderedMap.new()
-            for t in g.topics { for p in t.partitions { if p.error_code == 0 { offsets.insert(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, committed(p.committed_offset, p.committed_leader_epoch, p.metadata)) } } }
+            let offsets: std.OrderedMap<kafka.TopicPartition, Option<kafka.CommittedOffset>> = std.OrderedMap.new()
+            for t in g.topics { for p in t.partitions { if p.error_code == 0 { offsets.insert(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, committed(p.committed_offset, p.committed_leader_epoch, p.metadata)) } } }
             out.done(g.group_id, offsets)
         }
     } })
 }
 
-pub fn list_streams_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.cluster.TopicPartition>>>, options: ListGroupOffsetsOptions = ListGroupOffsetsOptions {}) -> std.OrderedMap<str, Result<std.OrderedMap<kafka.cluster.TopicPartition, Option<CommittedOffset>>, kafka.Error>> needs { Admin } {
-    list_consumer_group_offsets(groups, options)
-}
-
 /// Whether an error at a partition is about its group: any that is not about the partition itself.
 priv fn is_group_error(code: i16) -> bool { match code { 0 | 3 | 29 => false, _ => true } }
 
-priv fn committed(offset: i64, epoch: i32, metadata: Option<str>) -> Option<CommittedOffset> {
+priv fn committed(offset: i64, epoch: i32, metadata: Option<str>) -> Option<kafka.CommittedOffset> {
     if offset < 0 { return .None }
-    .Some(CommittedOffset { offset, leader_epoch: if epoch < 0 { .None } else { .Some(epoch) }, metadata: metadata.clone() ?? "" })
+    .Some(kafka.CommittedOffset { offset, leader_epoch: if epoch < 0 { .None } else { .Some(epoch) }, metadata: metadata.clone() ?? "" })
 }
 
 /// Sets the offsets of a group that has no members.
-pub fn alter_consumer_group_offsets(group: str, offsets: std.OrderedMap<kafka.cluster.TopicPartition, CommittedOffset>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn alter_group_offsets(group: str, to: [(kafka.TopicPartition, kafka.CommittedOffset)], timeout_ms: Option<i64> = .None) -> Results<kafka.TopicPartition, ()> needs { Admin } fails { kafka.Error } {
+    let offsets = kafka.ordered(to)
     at_group(job("offsetCommit", timeout_ms, "OFFSET_COMMIT"), group, { peer => try {
         // From version 10 on, topics have ids instead of names.
         peer.ask(Rpc.of(kafka.messages.OffsetCommitRequest.API, "OFFSET_COMMIT").to_version(9), { version => try {
@@ -80,7 +81,7 @@ pub fn alter_consumer_group_offsets(group: str, offsets: std.OrderedMap<kafka.cl
             for t in topics { if t.0.is_empty() { fail kafka.Error { kind: .UnsupportedVersion, message: "The broker offset commit api version $version does require usage of topic names." } } }
             kafka.messages.OffsetCommitRequest { group_id: group.clone(), topics: topics.map({ t => kafka.messages.OffsetCommitRequest.OffsetCommitRequestTopic {
                 name: t.0.clone(), partitions: t.1.map({ p =>
-                    let one = offsets.get_cloned(kafka.cluster.TopicPartition { topic: t.0.clone(), partition: p }) ?? CommittedOffset { offset: -1 }
+                    let one = offsets.get_cloned(kafka.TopicPartition { topic: t.0.clone(), partition: p }) ?? kafka.CommittedOffset { offset: -1 }
                     kafka.messages.OffsetCommitRequest.OffsetCommitRequestPartition { partition_index: p, committed_offset: one.offset, committed_leader_epoch: one.leader_epoch ?? -1, committed_metadata: .Some(one.metadata.clone()) }
                 })
             } }) }
@@ -90,19 +91,15 @@ pub fn alter_consumer_group_offsets(group: str, offsets: std.OrderedMap<kafka.cl
         for t in answer.read<kafka.messages.OffsetCommitResponse>()?.topics {
             for p in t.partitions {
                 if has_passed_on(p.error_code, group, mut out) { return .Ok(()) }
-                results.insert(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, plain(p.error_code, .None))
+                results.insert(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, plain(p.error_code, .None))
             }
         }
-        out.done(group, results)
+        out.done(group, Results.of(results))
     } })?
 }
 
-pub fn alter_streams_group_offsets(group: str, offsets: std.OrderedMap<kafka.cluster.TopicPartition, CommittedOffset>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
-    alter_consumer_group_offsets(group, offsets, timeout_ms)?
-}
-
-priv fn not_attempted(tps: [kafka.cluster.TopicPartition]) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> {
-    let results: std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
+priv fn not_attempted(tps: [kafka.TopicPartition]) -> std.OrderedMap<kafka.TopicPartition, Result<(), kafka.Error>> {
+    let results: std.OrderedMap<kafka.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
     for tp in tps { results.insert(tp.clone(), .Err(bad_argument("Alter offset for partition \"${named(tp)}\" was not attempted"))) }
     results
 }
@@ -118,7 +115,7 @@ priv fn has_passed_on<V>(code: i16, group: str, mut out: Reading<str, V>) -> boo
 }
 
 /// Deletes offsets of a group that does not read these topics any more.
-pub fn delete_consumer_group_offsets(group: str, tps: [kafka.cluster.TopicPartition], timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn delete_group_offsets(group: str, tps: [kafka.TopicPartition], timeout_ms: Option<i64> = .None) -> Results<kafka.TopicPartition, ()> needs { Admin } fails { kafka.Error } {
     at_group(job("offsetDelete", timeout_ms, "OFFSET_DELETE"), group, { peer => try {
         peer.ask(Rpc.of(kafka.messages.OffsetDeleteRequest.API, "OFFSET_DELETE"), { _ => .Ok(kafka.messages.OffsetDeleteRequest {
             group_id: group.clone(), topics: by_topic(tps).map({ t => kafka.messages.OffsetDeleteRequest.OffsetDeleteRequestTopic {
@@ -128,23 +125,20 @@ pub fn delete_consumer_group_offsets(group: str, tps: [kafka.cluster.TopicPartit
     } }, { answer, mut out => try {
         let got = answer.read<kafka.messages.OffsetDeleteResponse>()?
         if out.trouble(group, got.error_code, .None) { return .Ok(()) }
-        let results: std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
+        let results: std.OrderedMap<kafka.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
         for tp in tps { results.insert(tp.clone(), .Err(bad_argument("Offset deletion result for partition \"${named(tp)}\" was not included in the response"))) }
-        for t in got.topics { for p in t.partitions { results.insert(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, plain(p.error_code, .None)) } }
-        out.done(group, results)
+        for t in got.topics { for p in t.partitions { results.insert(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, plain(p.error_code, .None)) } }
+        out.done(group, Results.of(results))
     } })?
-}
-
-pub fn delete_streams_group_offsets(group: str, tps: [kafka.cluster.TopicPartition], timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
-    delete_consumer_group_offsets(group, tps, timeout_ms)?
 }
 
 /// Where a share group is in a partition, and how many records are after that.
 @derive(Copy, Eq, Show)
 pub struct ShareOffset { pub start: i64, pub leader_epoch: Option<i32>, pub lag: Option<i64> }
 
-/// Like `list_consumer_group_offsets`, for share groups.
-pub fn list_share_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.cluster.TopicPartition>>>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<std.OrderedMap<kafka.cluster.TopicPartition, Option<ShareOffset>>, kafka.Error>> needs { Admin } {
+/// Like `list_group_offsets`, for share groups.
+pub fn list_share_group_offsets(asked: [(str, Option<Vec<kafka.TopicPartition>>)], timeout_ms: Option<i64> = .None) -> Results<str, std.OrderedMap<kafka.TopicPartition, Option<ShareOffset>>> needs { Admin } {
+    let groups = kafka.ordered(asked)
     run(job("describeShareGroupOffsets", timeout_ms, "DESCRIBE_SHARE_GROUP_OFFSETS"), groups.keys(), { id => .Group(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.DescribeShareGroupOffsetsRequest.API, "DESCRIBE_SHARE_GROUP_OFFSETS"), { _ => .Ok(kafka.messages.DescribeShareGroupOffsetsRequest {
             groups: ids.to_vec().map({ id =>
@@ -157,12 +151,12 @@ pub fn list_share_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.clu
         let got = answer.read<kafka.messages.DescribeShareGroupOffsetsResponse>()?
         for g in got.groups {
             if out.trouble(g.group_id, g.error_code, g.error_message) { continue }
-            let offsets: std.OrderedMap<kafka.cluster.TopicPartition, Option<ShareOffset>> = std.OrderedMap.new()
+            let offsets: std.OrderedMap<kafka.TopicPartition, Option<ShareOffset>> = std.OrderedMap.new()
             for t in g.topics {
                 for p in t.partitions {
                     if p.error_code != 0 { continue }
                     let one: Option<ShareOffset> = if p.start_offset < 0 { .None } else { .Some(ShareOffset { start: p.start_offset, leader_epoch: if p.leader_epoch < 0 { .None } else { .Some(p.leader_epoch) }, lag: if p.lag < 0 { .None } else { .Some(p.lag) } }) }
-                    offsets.insert(kafka.cluster.TopicPartition { topic: t.topic_name.clone(), partition: p.partition_index }, one)
+                    offsets.insert(kafka.TopicPartition { topic: t.topic_name.clone(), partition: p.partition_index }, one)
                 }
             }
             out.done(g.group_id, offsets)
@@ -173,12 +167,13 @@ pub fn list_share_group_offsets(groups: std.OrderedMap<str, Option<Vec<kafka.clu
 }
 
 /// Sets where a share group without members goes on.
-pub fn alter_share_group_offsets(group: str, offsets: std.OrderedMap<kafka.cluster.TopicPartition, i64>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn alter_share_group_offsets(group: str, to: [(kafka.TopicPartition, i64)], timeout_ms: Option<i64> = .None) -> Results<kafka.TopicPartition, ()> needs { Admin } fails { kafka.Error } {
+    let offsets = kafka.ordered(to)
     at_group(job("alterShareGroupOffsets", timeout_ms, "ALTER_SHARE_GROUP_OFFSETS"), group, { peer => try {
         peer.ask(Rpc.of(kafka.messages.AlterShareGroupOffsetsRequest.API, "ALTER_SHARE_GROUP_OFFSETS"), { _ => .Ok(kafka.messages.AlterShareGroupOffsetsRequest {
             group_id: group.clone(), topics: by_topic(offsets.keys()).map({ t => kafka.messages.AlterShareGroupOffsetsRequest.AlterShareGroupOffsetsRequestTopic {
                 topic_name: t.0.clone(), partitions: t.1.map({ p => kafka.messages.AlterShareGroupOffsetsRequest.AlterShareGroupOffsetsRequestPartition {
-                    partition_index: p, start_offset: offsets.get_cloned(kafka.cluster.TopicPartition { topic: t.0.clone(), partition: p }) ?? 0
+                    partition_index: p, start_offset: offsets.get_cloned(kafka.TopicPartition { topic: t.0.clone(), partition: p }) ?? 0
                 } })
             } })
         }) })?
@@ -187,14 +182,14 @@ pub fn alter_share_group_offsets(group: str, offsets: std.OrderedMap<kafka.clust
         if has_passed_on(got.error_code, group, mut out) { return .Ok(()) }
         let results = not_attempted(offsets.keys())
         if got.error_code != 0 { for tp in offsets.keys() { results.insert(tp.clone(), plain(got.error_code, got.error_message)) } } else {
-            for t in got.responses { for p in t.partitions { results.insert(kafka.cluster.TopicPartition { topic: t.topic_name.clone(), partition: p.partition_index }, plain(p.error_code, p.error_message)) } }
+            for t in got.responses { for p in t.partitions { results.insert(kafka.TopicPartition { topic: t.topic_name.clone(), partition: p.partition_index }, plain(p.error_code, p.error_message)) } }
         }
-        out.done(group, results)
+        out.done(group, Results.of(results))
     } })?
 }
 
 /// Deletes what a share group without members knows about some topics.
-pub fn delete_share_group_offsets(group: str, topics: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn delete_share_group_offsets(group: str, topics: [str], timeout_ms: Option<i64> = .None) -> Results<str, ()> needs { Admin } fails { kafka.Error } {
     at_group(job("deleteShareGroupOffsets", timeout_ms, "DELETE_SHARE_GROUP_OFFSETS"), group, { peer => try {
         peer.ask(Rpc.of(kafka.messages.DeleteShareGroupOffsetsRequest.API, "DELETE_SHARE_GROUP_OFFSETS"), { _ => .Ok(kafka.messages.DeleteShareGroupOffsetsRequest {
             group_id: group.clone(), topics: topics.to_vec().map({ name => kafka.messages.DeleteShareGroupOffsetsRequest.DeleteShareGroupOffsetsRequestTopic { topic_name: name.clone() } })
@@ -205,6 +200,6 @@ pub fn delete_share_group_offsets(group: str, topics: [str], timeout_ms: Option<
         let results: std.OrderedMap<str, Result<(), kafka.Error>> = std.OrderedMap.new()
         for name in topics { results.insert(name.clone(), .Err(bad_argument("Offset deletion result for topic \"$name\" was not included in the response"))) }
         for t in got.responses { results.insert(t.topic_name.clone(), plain(t.error_code, t.error_message)) }
-        out.done(group, results)
+        out.done(group, Results.of(results))
     } })?
 }

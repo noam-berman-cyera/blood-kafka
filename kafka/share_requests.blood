@@ -50,7 +50,7 @@ struct Requests {
     /// Known once the coordinator let the member in.
     has_member: bool = false
     /// The partitions to read. With `RecordLimit` the one that was asked last moves to the end.
-    assigned: Vec<kafka.cluster.TopicPartition> = []
+    assigned: Vec<kafka.TopicPartition> = []
     sessions: std.OrderedMap<i32, Session> = std.OrderedMap.new()
     /// Nodes that have not answered. Each gets one request at a time.
     busy: std.Set<i32> = std.Set.new()
@@ -58,7 +58,7 @@ struct Requests {
     /// With `RecordLimit`, the only node that is asked for records.
     record_node: Option<i32> = .None
     leaders: std.Map<TopicIdPartition, (i32, i32)> = std.Map.new()
-    ids: std.Map<kafka.cluster.TopicPartition, TopicIdPartition> = std.Map.new()
+    ids: std.Map<kafka.TopicPartition, TopicIdPartition> = std.Map.new()
     /// Names of what was asked for, for when the metadata forgets them before the answer comes.
     names: std.Map<(kafka.wire.Uuid, i32), str> = std.Map.new()
     /// Acknowledgements for the next fetch, by node, and those in the last one.
@@ -122,7 +122,7 @@ fn ascending(move ids: Vec<i32>) -> Vec<i32> {
 fn Requests.node_ids(r: Requests) -> Vec<i32> { ascending(r.sessions.keys()) }
 
 /// Where the partition is read from now. Nothing when it is not known, and then the metadata is asked for.
-fn Requests.locate(mut r: Requests, tp: kafka.cluster.TopicPartition, mut known: kafka.cluster.Metadata) -> Option<TopicIdPartition> {
+fn Requests.locate(mut r: Requests, tp: kafka.TopicPartition, mut known: kafka.cluster.Metadata) -> Option<TopicIdPartition> {
     let tip = if r.ids.lookup(tp) is .Some(t) { t.clone() } else {
         let id = if known.topic(tp.topic) is .Some(t) { t.id } else { kafka.wire.NO_UUID }
         if id == kafka.wire.NO_UUID {

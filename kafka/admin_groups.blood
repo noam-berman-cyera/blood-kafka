@@ -35,7 +35,7 @@ pub struct GroupListing {
 pub struct Groups { pub listings: Vec<GroupListing>, pub errors: Vec<kafka.Error> }
 
 pub struct ListGroupsOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// Only groups in these states, if there are any. The same goes for the others.
     pub states: Vec<GroupState> = []
     pub kinds: Vec<GroupType> = []
@@ -46,19 +46,11 @@ pub fn ListGroupsOptions.for_consumer_groups() -> ListGroupsOptions { ListGroups
 pub fn ListGroupsOptions.for_share_groups() -> ListGroupsOptions { ListGroupsOptions { kinds: [.Share] } }
 pub fn ListGroupsOptions.for_streams_groups() -> ListGroupsOptions { ListGroupsOptions { kinds: [.Streams] } }
 
-pub fn list_groups(options: ListGroupsOptions = ListGroupsOptions {}) -> Groups needs { Admin } { list_groups_as("listGroups", options) }
-
-/// The groups that consumers can use. Older than `list_groups`.
-pub fn list_consumer_groups(options: ListGroupsOptions = ListGroupsOptions {}) -> Groups needs { Admin } {
-    let named = options.clone()
-    named.protocols = ["", kafka.assign.PROTOCOL_TYPE]
-    list_groups_as("listConsumerGroups", named)
-}
-
-priv fn list_groups_as(name: str, options: ListGroupsOptions) -> Groups needs { Admin } {
+/// Asks all brokers, because each knows only its own groups.
+pub fn list_groups(options: ListGroupsOptions = ListGroupsOptions {}) -> Groups needs { Admin } {
     let work = job("findAllBrokers", options.timeout_ms)
     let brokers = all_brokers(work) catch { e => return Groups { listings: [], errors: [kafka.Error { kind: .Kafka, message: "Failed to find brokers to send ListGroups", cause: "$e" }] } }
-    work.name = name.clone()
+    work.name = "listGroups"
     let done = run<i32, Vec<GroupListing>>(work, brokers.map({ n => n.id }), { id => .At(.Broker(id)) }, { peer, _ => try {
         peer.ask(Rpc.of(kafka.messages.ListGroupsRequest.API, "LIST_GROUPS"), { version => try {
             if options.states.len() > 0 { need_version(version, 4, "StatesFilter", "LIST_GROUPS")? }
@@ -87,7 +79,7 @@ priv fn list_groups_as(name: str, options: ListGroupsOptions) -> Groups needs { 
     let groups: std.OrderedMap<str, GroupListing> = std.OrderedMap.new()
     let errors: Vec<kafka.Error> = []
     for node in brokers {
-        match done.get_cloned(node.id) {
+        match done.find(node.id) {
             .Some(.Ok(listings)) => { for one in listings { groups.insert(one.id.clone(), one.clone()) } }
             .Some(.Err(e)) => errors.push(listing_error(e, node))
             .None => {}
@@ -122,9 +114,9 @@ pub struct Member {
     pub rack: Option<str> = .None
     pub client_id: str
     pub host: str
-    pub partitions: Vec<kafka.cluster.TopicPartition>
+    pub partitions: Vec<kafka.TopicPartition>
     /// What the group wants the member to have, and the state of the member. Only new groups have these.
-    pub target: Option<Vec<kafka.cluster.TopicPartition>> = .None
+    pub target: Option<Vec<kafka.TopicPartition>> = .None
     pub epoch: Option<i32> = .None
     /// Whether the member uses the new protocol, if its group is moving to it.
     pub is_upgraded: Option<bool> = .None
@@ -145,10 +137,10 @@ pub struct ConsumerGroup {
     pub target_epoch: Option<i32>
 }
 
-pub struct DescribeGroupsOptions { pub timeout_ms: Option<i32> = .None, pub include_authorized_operations: bool = false }
+pub struct DescribeGroupsOptions { pub timeout_ms: Option<i64> = .None, pub include_authorized_operations: bool = false }
 
 /// Describes groups of consumers, with the old request if the broker or the group is an old one.
-pub fn describe_consumer_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> std.OrderedMap<str, Result<ConsumerGroup, kafka.Error>> needs { Admin } {
+pub fn describe_consumer_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> Results<str, ConsumerGroup> needs { Admin } {
     let work = job("describeConsumerGroups", options.timeout_ms, "CONSUMER_GROUP_DESCRIBE")
     work.has_old_way = true
     run<str, ConsumerGroup>(work, ids, { id => .Group(id.clone()) }, { peer, ids => try {
@@ -194,9 +186,9 @@ pub fn describe_consumer_groups(ids: [str], options: DescribeGroupsOptions = Des
 priv const UNSUPPORTED_VERSION: i16 = 35
 priv const GROUP_ID_NOT_FOUND: i16 = 69
 
-priv fn assigned(a: kafka.messages.ConsumerGroupDescribeResponse.Assignment) -> Vec<kafka.cluster.TopicPartition> {
-    let tps: Vec<kafka.cluster.TopicPartition> = []
-    for t in a.topic_partitions { for p in t.partitions { tps.push(kafka.cluster.TopicPartition { topic: t.topic_name.clone(), partition: p }) } }
+priv fn assigned(a: kafka.messages.ConsumerGroupDescribeResponse.Assignment) -> Vec<kafka.TopicPartition> {
+    let tps: Vec<kafka.TopicPartition> = []
+    for t in a.topic_partitions { for p in t.partitions { tps.push(kafka.TopicPartition { topic: t.topic_name.clone(), partition: p }) } }
     tps
 }
 
@@ -209,7 +201,7 @@ priv fn classic_members(g: kafka.messages.DescribeGroupsResponse.DescribedGroup,
     for m in g.members {
         members.push(Member {
             id: m.member_id.clone(), instance_id: m.group_instance_id.clone(), client_id: m.client_id.clone(), host: m.client_host.clone()
-            partitions: if is_consumer && m.member_assignment.len() > 0 { kafka.assign.Assignment.decode(m.member_assignment)?.partitions.map({ tp => kafka.cluster.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }) } else { [] }
+            partitions: if is_consumer && m.member_assignment.len() > 0 { kafka.assign.Assignment.decode(m.member_assignment)?.partitions.map({ tp => kafka.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }) } else { [] }
         })
     }
     members
@@ -227,7 +219,7 @@ pub struct ClassicGroup {
 }
 
 /// Describes groups of the old protocol, of consumers or of anything else.
-pub fn describe_classic_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> std.OrderedMap<str, Result<ClassicGroup, kafka.Error>> needs { Admin } {
+pub fn describe_classic_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> Results<str, ClassicGroup> needs { Admin } {
     run(job("describeClassicGroups", options.timeout_ms, "DESCRIBE_GROUPS"), ids, { id => .Group(id.clone()) }, { peer, ids => try { ask_classic(peer, ids, options)? } }, { answer, _, mut out => try {
         for g in answer.read<kafka.messages.DescribeGroupsResponse>()?.groups {
             if out.trouble(g.group_id, g.error_code, .None) { continue }
@@ -242,7 +234,7 @@ pub fn describe_classic_groups(ids: [str], options: DescribeGroupsOptions = Desc
 }
 
 @derive(Eq, Show)
-pub struct ShareMember { pub id: str, pub rack: Option<str>, pub client_id: str, pub host: str, pub partitions: Vec<kafka.cluster.TopicPartition>, pub epoch: i32 }
+pub struct ShareMember { pub id: str, pub rack: Option<str>, pub client_id: str, pub host: str, pub partitions: Vec<kafka.TopicPartition>, pub epoch: i32 }
 
 @derive(Eq, Show)
 pub struct ShareGroup {
@@ -255,7 +247,7 @@ pub struct ShareGroup {
     pub authorized_operations: Option<Vec<AclOperation>>
 }
 
-pub fn describe_share_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> std.OrderedMap<str, Result<ShareGroup, kafka.Error>> needs { Admin } {
+pub fn describe_share_groups(ids: [str], options: DescribeGroupsOptions = DescribeGroupsOptions {}) -> Results<str, ShareGroup> needs { Admin } {
     run(job("describeShareGroups", options.timeout_ms, "SHARE_GROUP_DESCRIBE"), ids, { id => .Group(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.ShareGroupDescribeRequest.API, "SHARE_GROUP_DESCRIBE"), { _ => .Ok(kafka.messages.ShareGroupDescribeRequest { group_ids: ids.to_vec(), include_authorized_operations: options.include_authorized_operations }) })?
     } }, { answer, _, mut out => try {
@@ -265,8 +257,8 @@ pub fn describe_share_groups(ids: [str], options: DescribeGroupsOptions = Descri
                 id: g.group_id.clone(), state: GroupState.parse(g.group_state), coordinator: answer.node.clone(), epoch: g.group_epoch, target_epoch: g.assignment_epoch
                 authorized_operations: operations_of(g.authorized_operations)
                 members: g.members.map({ m =>
-                    let partitions: Vec<kafka.cluster.TopicPartition> = []
-                    for t in m.assignment.topic_partitions { for p in t.partitions { partitions.push(kafka.cluster.TopicPartition { topic: t.topic_name.clone(), partition: p }) } }
+                    let partitions: Vec<kafka.TopicPartition> = []
+                    for t in m.assignment.topic_partitions { for p in t.partitions { partitions.push(kafka.TopicPartition { topic: t.topic_name.clone(), partition: p }) } }
                     ShareMember { id: m.member_id.clone(), rack: m.rack_id.clone(), client_id: m.client_id.clone(), host: m.client_host.clone(), partitions, epoch: m.member_epoch }
                 })
             })
@@ -274,13 +266,9 @@ pub fn describe_share_groups(ids: [str], options: DescribeGroupsOptions = Descri
     } })
 }
 
-/// Deletes groups that have no members, with their offsets.
-pub fn delete_consumer_groups(ids: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } { delete_groups("deleteConsumerGroups", ids, timeout_ms) }
-pub fn delete_streams_groups(ids: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } { delete_groups("deleteConsumerGroups", ids, timeout_ms) }
-pub fn delete_share_groups(ids: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } { delete_groups("deleteShareGroups", ids, timeout_ms) }
-
-priv fn delete_groups(name: str, ids: [str], timeout_ms: Option<i32>) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } {
-    run(job(name, timeout_ms, "DELETE_GROUPS"), ids, { id => .Group(id.clone()) }, { peer, ids => try {
+/// Deletes groups that have no members, with their offsets. For groups of every type.
+pub fn delete_groups(ids: [str], timeout_ms: Option<i64> = .None) -> Results<str, ()> needs { Admin } {
+    run(job("deleteConsumerGroups", timeout_ms, "DELETE_GROUPS"), ids, { id => .Group(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.DeleteGroupsRequest.API, "DELETE_GROUPS"), { _ => .Ok(kafka.messages.DeleteGroupsRequest { groups_names: ids.to_vec() }) })?
     } }, { answer, _, mut out => try {
         for g in answer.read<kafka.messages.DeleteGroupsResponse>()?.results { if !out.trouble(g.group_id, g.error_code, .None) { out.done(g.group_id, ()) } }
@@ -292,17 +280,16 @@ priv fn delete_groups(name: str, ids: [str], timeout_ms: Option<i32>) -> std.Ord
 pub struct MemberId { pub member: str = "", pub instance: Option<str> = .None }
 
 pub struct RemoveMembersOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// For the log of the broker.
     pub reason: str = ""
 }
 
 /// Takes members with these instance ids out of a group, or all members if there are no ids.
-pub fn remove_members_from_consumer_group(group: str, instances: [str], options: RemoveMembersOptions = RemoveMembersOptions {}) -> std.OrderedMap<MemberId, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn remove_members(group: str, instances: [str] = [], options: RemoveMembersOptions = RemoveMembersOptions {}) -> Results<MemberId, ()> needs { Admin } fails { kafka.Error } {
     let members: Vec<MemberId> = instances.to_vec().map({ id => MemberId { instance: .Some(id.clone()) } })
     if members.len() == 0 {
-        let described = describe_consumer_groups([group.clone()], DescribeGroupsOptions {}).get_cloned(group) ?? .Err(bad_argument(group))
-        let found = described? catch { e => fail kafka.Error { kind: .Kafka, message: "Encounter exception when trying to get members from group: $group", cause: "$e" } }
+        let found = describe_consumer_groups([group.clone()]).get(group) catch { e => fail kafka.Error { kind: .Kafka, message: "Encounter exception when trying to get members from group: $group", cause: "$e" } }
         members = found.members.map({ m => if m.instance_id.is_some() { MemberId { instance: m.instance_id.clone() } } else { MemberId { member: m.id.clone() } } })
     }
     let reason = if options.reason.is_empty() { "member was removed by an admin" } else { shortened(options.reason) }
@@ -322,7 +309,7 @@ pub fn remove_members_from_consumer_group(group: str, instances: [str], options:
         let results: std.OrderedMap<MemberId, Result<(), kafka.Error>> = std.OrderedMap.new()
         for m in members { results.insert(m.clone(), .Err(bad_argument("Member \"MemberIdentity(memberId='${m.member}', groupInstanceId=${if m.instance is .Some(id) { "'$id'" } else { "null" }}, reason='$reason')\" was not included in the removal response"))) }
         for m in got.members { results.insert(MemberId { member: m.member_id.clone(), instance: m.group_instance_id.clone() }, plain(m.error_code, .None)) }
-        out.done(group, results)
+        out.done(group, Results.of(results))
     } })?
 }
 
@@ -343,5 +330,5 @@ priv fn plain(code: i16, message: Option<str>) -> Result<(), kafka.Error> { matc
 /// Runs an operation about one group.
 priv fn at_group<V: std.Clone + std.Storable>(work: Job, group: str, ask: Peer -> Result<Body, kafka.Error>, read: (Answer, mut Reading<str, V>) -> Result<(), kafka.Error>) -> V needs { Admin } fails { kafka.Error } {
     let done = run<str, V>(work, [group.clone()], { id => .Group(id.clone()) }, { peer, _ => ask(peer) }, { answer, _, mut out => read(answer, mut out) })
-    match done.get_cloned(group) { .Some(one) => one?, .None => fail kafka.Error { kind: .IllegalState, message: "The operation ended without a result" } }
+    done.get(group)?
 }

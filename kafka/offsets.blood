@@ -1,0 +1,45 @@
+/// A partition of a topic, and places in it.
+namespace kafka
+
+@derive(Eq, Hash)
+pub struct TopicPartition { pub topic: str, pub partition: i32 }
+
+/// `kafka.partition("orders", 0)`
+pub fn partition(topic: str, number: i32) -> TopicPartition { TopicPartition { topic: topic.clone(), partition: number } }
+
+/// As Java prints it.
+impl Show for TopicPartition {
+    fn show(tp: TopicPartition, mut out: str) { out.push("${tp.topic}-${tp.partition}") }
+}
+
+/// By topic, then by number.
+impl Ord for TopicPartition {
+    fn cmp(a: TopicPartition, b: TopicPartition) -> Ordering { kafka.assign.compare(a.topic, b.topic).then(a.partition.cmp(b.partition)) }
+    fn unordered(_v: TopicPartition) -> bool { false }
+}
+
+/// Where a group goes on in a partition: the offset of the next record that it wants. Java's `OffsetAndMetadata`.
+@derive(Eq)
+pub struct CommittedOffset {
+    pub offset: i64
+    /// Of the last record that was read, so that a log that was cut off since is noticed.
+    pub leader_epoch: Option<i32> = .None
+    /// Any text to keep with it.
+    pub metadata: str = ""
+}
+
+impl Show for CommittedOffset {
+    fn show(o: CommittedOffset, mut out: str) {
+        let epoch = if o.leader_epoch is .Some(e) { "$e" } else { "null" }
+        out.push("OffsetAndMetadata{offset=${o.offset}, leaderEpoch=$epoch, metadata='${o.metadata}'}")
+    }
+}
+
+/// What a search by time or for an end of a partition finds.
+@derive(Eq)
+pub struct FoundOffset {
+    /// -1 in the admin client if there is no such record, like the time.
+    pub offset: i64
+    pub timestamp: i64
+    pub leader_epoch: Option<i32> = .None
+}

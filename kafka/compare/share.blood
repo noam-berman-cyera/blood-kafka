@@ -1,7 +1,7 @@
 namespace kafka_compare
 
 /// The same steps as `java/ShareCases.java`, to compare what a program sees and what the broker gets.
-pub fn share(port: u16, prefix: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+pub fn share(port: u16, prefix: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let s = Steps { port, prefix: prefix.clone() }
     s.implicit()?
     s.explicit()?
@@ -39,10 +39,7 @@ fn shown(e: kafka.Error) -> str { "${e.kind.name()}: ${e.message}" }
 fn how(end: Result<(), kafka.Error>) -> str { match end { .Ok(_) => "ok", .Err(e) => shown(e) } }
 
 fn poll(wait_ms: i64) -> Vec<kafka.share.Record<Option<str>, str>> needs { kafka.ShareConsumer } fails { kafka.Error } {
-    kafka.ShareConsumer.poll<Option<str>, str>(wait_ms) catch {
-        kafka.Error { kind, message, cause } => fail kafka.Error { kind, message, cause }
-        kafka.share.Unreadable { why, .. } => fail why
-    }
+    kafka.ShareConsumer.poll<Option<str>, str>(wait_ms)?
 }
 
 fn some() -> Vec<kafka.share.Record<Option<str>, str>> needs { kafka.ShareConsumer } fails { kafka.Error } {
@@ -63,7 +60,7 @@ fn ending(error: Option<kafka.Error>) -> str { if error is .Some(e) { shown(e) }
 
 fn Steps.commit(s: Steps) needs { kafka.ShareConsumer, std.sys.Stdio } {
     let end = try {
-        let results = kafka.ShareConsumer.commit_sync(.None)?
+        let results = kafka.ShareConsumer.commit()?
         results.sort_by({ a, b => a.partition.name().cmp(b.partition.name()) })
         for r in results { s.say("commit ${r.partition.name()} ${ending(r.error)}") }
     }
@@ -71,7 +68,7 @@ fn Steps.commit(s: Steps) needs { kafka.ShareConsumer, std.sys.Stdio } {
 }
 
 fn Steps.hear(s: Steps) needs { kafka.ShareConsumer, std.sys.Stdio } fails { kafka.Error } {
-    for r in kafka.ShareConsumer.committed()? {
+    for r in kafka.ShareConsumer.take_committed()? {
         let offsets = r.offsets.clone()
         offsets.sort()
         s.say("heard ${r.partition.name()} $offsets ${ending(r.error)}")
@@ -80,92 +77,92 @@ fn Steps.hear(s: Steps) needs { kafka.ShareConsumer, std.sys.Stdio } fails { kaf
 
 const EXPLICIT: (str, str) = ("share.acknowledgement.mode", "explicit")
 
-fn Steps.implicit(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.implicit(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("implicit")
-    provide { kafka.ShareConsumer.Live(s.configs("implicit", [])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("implicit", []))) } {
+        kafka.ShareConsumer.watch_commits()?
         s.say("lock ${kafka.ShareConsumer.acquisition_lock_timeout_ms()?.is_some()}")
         kafka.ShareConsumer.subscribe([topic.clone()])?
         s.say("subscription ${kafka.ShareConsumer.subscription()?}")
         let got = some()?
         s.show("got", got)
         s.say("lock ${kafka.ShareConsumer.acquisition_lock_timeout_ms()? ?? -1}")
-        s.say("acknowledge ${how(try { kafka.ShareConsumer.acknowledge(got[0], .Accept)? })}")
+        s.say("acknowledge ${how(try { got[0].accept()? })}")
         s.say("then ${poll(300)?.len()}")
         s.commit()
         s.hear()?
     }
-    provide { kafka.ShareConsumer.Live(s.configs("implicit", [])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("implicit", []))) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         s.say("another ${poll(2500)?.len()}")
     }
 }
 
-fn Steps.explicit(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.explicit(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("explicit")
-    provide { kafka.ShareConsumer.Live(s.configs("explicit", [EXPLICIT])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("explicit", [EXPLICIT]))) } {
+        kafka.ShareConsumer.watch_commits()?
         kafka.ShareConsumer.subscribe([topic.clone()])?
         let got = some()?
         s.show("got", got)
         s.say("poll too early ${poll_ends(0)}")
-        kafka.ShareConsumer.acknowledge(got[0], .Accept)?
-        kafka.ShareConsumer.acknowledge(got[1], .Release)?
-        kafka.ShareConsumer.acknowledge(got[2], .Reject)?
-        kafka.ShareConsumer.acknowledge(got[3], .Renew)?
-        s.say("by offset ${how(try { kafka.ShareConsumer.acknowledge_offset(topic, 0, 4, .Accept)? })}")
-        s.say("unknown offset ${how(try { kafka.ShareConsumer.acknowledge_offset(topic, 0, 77, .Accept)? })}")
-        s.say("unknown partition ${how(try { kafka.ShareConsumer.acknowledge_offset(topic, 3, 1, .Accept)? })}")
+        got[0].accept()?
+        got[1].release()?
+        got[2].reject()?
+        got[3].renew()?
+        s.say("by offset ${how(try { kafka.ShareConsumer.acknowledge_offset(kafka.partition(topic, 0), 4, .Accept)? })}")
+        s.say("unknown offset ${how(try { kafka.ShareConsumer.acknowledge_offset(kafka.partition(topic, 0), 77, .Accept)? })}")
+        s.say("unknown partition ${how(try { kafka.ShareConsumer.acknowledge_offset(kafka.partition(topic, 3), 1, .Accept)? })}")
         s.say("poll with one left ${poll_ends(0)}")
-        kafka.ShareConsumer.acknowledge(got[4], .Accept)?
-        kafka.ShareConsumer.acknowledge(got[5], .Accept)?
-        kafka.ShareConsumer.acknowledge(got[5], .Release)?
+        got[4].accept()?
+        got[5].accept()?
+        got[5].release()?
         s.commit()
         s.hear()?
         let renewed = some()?
         s.show("renewed", renewed)
-        for r in renewed { kafka.ShareConsumer.acknowledge(r, .Accept)? }
+        for r in renewed { r.accept()? }
         s.commit()
         s.hear()?
         let again = some()?
         s.show("again", again)
-        for r in again { kafka.ShareConsumer.acknowledge(r, .Accept)? }
-        kafka.ShareConsumer.commit_async()?
+        for r in again { r.accept()? }
+        kafka.ShareConsumer.commit_later()?
         s.say("then ${poll(500)?.len()}")
         s.hear()?
     }
 }
 
-fn Steps.expired(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.expired(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("expired")
-    provide { kafka.ShareConsumer.Live(s.configs("expired", [EXPLICIT])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("expired", [EXPLICIT]))) } {
+        kafka.ShareConsumer.watch_commits()?
         kafka.ShareConsumer.subscribe([topic.clone()])?
         let got = some()?
         s.show("got", got)
         s.say("lock ${kafka.ShareConsumer.acquisition_lock_timeout_ms()? ?? -1}")
         std.time.sleep(std.time.seconds(3))
-        for r in got { kafka.ShareConsumer.acknowledge(r, .Accept)? }
+        for r in got { r.accept()? }
         s.commit()
         s.hear()?
         let again = some()?
         s.show("again", again)
-        for r in again { kafka.ShareConsumer.acknowledge(r, .Accept)? }
-        kafka.ShareConsumer.close(.None)?
+        for r in again { r.accept()? }
+        kafka.ShareConsumer.close()?
         s.hear()?
     }
 }
 
-fn Steps.limit(mut s: Steps, name: str, mode: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.limit(mut s: Steps, name: str, mode: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic(name)
-    provide { kafka.ShareConsumer.Live(s.configs(name, [("share.acquire.mode", mode.clone()), ("max.poll.records", "4")])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs(name, [("share.acquire.mode", mode.clone()), ("max.poll.records", "4")]))) } {
+        kafka.ShareConsumer.watch_commits()?
         kafka.ShareConsumer.subscribe([topic.clone()])?
         s.show("first", some()?)
         s.show("second", poll(1500)?)
         s.show("third", poll(300)?)
         s.hear()?
-        kafka.ShareConsumer.close(.None)?
+        kafka.ShareConsumer.close()?
         s.hear()?
     }
 }
@@ -173,35 +170,32 @@ fn Steps.limit(mut s: Steps, name: str, mode: str) needs { kafka.Host, std.sys.T
 /// Polls until something comes, for records whose value is no number.
 fn numbers() -> str needs { kafka.ShareConsumer } {
     for _ in 0i32..30 {
-        let got = kafka.ShareConsumer.poll<Option<str>, i32>(330) catch {
-            kafka.Error { kind, message, .. } => return "${kind.name()}: $message"
-            kafka.share.Unreadable { origin, record, why } => return "${kafka.share.Unreadable { origin, record, why }}"
-        }
+        let got = kafka.ShareConsumer.poll<Option<str>, i32>(330) catch { e => return shown(e) }
         if got.len() > 0 { return "ok" }
     }
     "ok"
 }
 
-fn Steps.unreadable(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.unreadable(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("unreadable")
-    provide { kafka.ShareConsumer.Live(s.configs("unreadable", [EXPLICIT])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("unreadable", [EXPLICIT]))) } {
+        kafka.ShareConsumer.watch_commits()?
         kafka.ShareConsumer.subscribe([topic.clone()])?
         for _ in 0i32..3 {
             s.say("poll ${numbers()}")
             s.hear()?
         }
-        s.say("reject ${how(try { kafka.ShareConsumer.acknowledge_offset(topic, 0, 0, .Reject)? })}")
+        s.say("reject ${how(try { kafka.ShareConsumer.acknowledge_offset(kafka.partition(topic, 0), 0, .Reject)? })}")
         s.commit()
         s.hear()?
         s.say("poll ${numbers()}")
-        kafka.ShareConsumer.close(.None)?
+        kafka.ShareConsumer.close()?
         s.hear()?
     }
 }
 
 /// Two members, each with its own thread, as each `provide` has one consumer.
-fn Steps.pair(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.pair(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("pair")
     let other = s.configs("pair", [("client.id", "pair2")])
     let one = s.configs("pair", [])
@@ -219,38 +213,38 @@ fn Steps.pair(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio }
     s.say("together $seen")
 }
 
-fn share_member(configs: Vec<(str, str)>, topic: str) -> Vec<str> needs { kafka.Host, std.sys.Threads } {
+fn share_member(configs: Vec<(str, str)>, topic: str) -> Vec<str> needs { kafka.Host } {
     let seen: Vec<str> = []
-    provide { kafka.ShareConsumer.Live(configs) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(configs)) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         for _ in 0i32..20 { for r in poll(200)? { seen.push("${r.partition}/${r.offset}") } }
     } catch { e => seen.push("$e") }
     seen
 }
 
-fn opened(configs: Vec<(str, str)>) -> str needs { kafka.Host, std.sys.Threads } {
-    how(try { provide { kafka.ShareConsumer.Live(configs) } { let _ = kafka.ShareConsumer.subscription()? } })
+fn opened(configs: Vec<(str, str)>) -> str needs { kafka.Host } {
+    how(try { provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(configs)) } { let _ = kafka.ShareConsumer.subscription()? } })
 }
 
-fn Steps.misuse(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.misuse(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("misuse")
-    provide { kafka.ShareConsumer.Live(s.configs("misuse", [])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("misuse", []))) } {
         s.say("poll without topics ${poll_ends(0)}")
         s.say("empty topic ${how(try { kafka.ShareConsumer.subscribe([" "])? })}")
         kafka.ShareConsumer.subscribe([topic.clone()])?
-        let waker = kafka.ShareConsumer.wakeup()
-        waker.wakeup()
-        kafka.share.Wakeup.release(move waker)
+        let waker = kafka.ShareConsumer.waker()
+        waker.wake()
+        kafka.share.Waker.release(move waker)
         s.say("poll after wakeup ${poll_ends(5000)}")
         s.show("got", some()?)
         s.say("unsubscribe ${how(try { kafka.ShareConsumer.unsubscribe()? })}")
         s.say("subscription ${kafka.ShareConsumer.subscription()?}")
         s.say("poll without topics ${poll_ends(0)}")
-        s.say("negative ${how(try { kafka.ShareConsumer.close(.Some(-1))? })}")
-        s.say("close ${how(try { kafka.ShareConsumer.close(.None)? })}")
-        s.say("close ${how(try { kafka.ShareConsumer.close(.None)? })}")
+        s.say("negative ${how(try { kafka.ShareConsumer.close(-1)? })}")
+        s.say("close ${how(try { kafka.ShareConsumer.close()? })}")
+        s.say("close ${how(try { kafka.ShareConsumer.close()? })}")
         s.say("poll ${poll_ends(0)}")
-        s.say("commit async ${how(try { kafka.ShareConsumer.commit_async()? })}")
+        s.say("commit async ${how(try { kafka.ShareConsumer.commit_later()? })}")
         s.say("subscription ${how(try { let _ = kafka.ShareConsumer.subscription()? })}")
     }
     s.say("no group ${opened([("bootstrap.servers", "localhost:${s.port}")])}")
@@ -259,37 +253,37 @@ fn Steps.misuse(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio
     s.say("bad acquire ${opened(s.configs("misuse", [("share.acquire.mode", "maybe")]))}")
 }
 
-fn Steps.worn(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.worn(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("worn")
-    provide { kafka.ShareConsumer.Live(s.configs("worn", [EXPLICIT])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("worn", [EXPLICIT]))) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         for i in 0i32..6 {
             let got = if i < 5 { some()? } else { poll(1000)? }
             s.show("round $i", got)
-            for r in got { kafka.ShareConsumer.acknowledge(r, .Release)? }
+            for r in got { r.release()? }
         }
     }
 }
 
-fn Steps.left(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.left(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("left")
-    provide { kafka.ShareConsumer.Live(s.configs("left", [EXPLICIT])) } {
-        kafka.ShareConsumer.watch_commits(true)?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("left", [EXPLICIT]))) } {
+        kafka.ShareConsumer.watch_commits()?
         kafka.ShareConsumer.subscribe([topic.clone()])?
         let got = some()?
-        kafka.ShareConsumer.acknowledge(got[0], .Accept)?
-        kafka.ShareConsumer.close(.None)?
+        got[0].accept()?
+        kafka.ShareConsumer.close()?
         s.hear()?
     }
-    provide { kafka.ShareConsumer.Live(s.configs("left", [])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("left", []))) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         s.show("after", some()?)
     }
 }
 
-fn Steps.absent(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.absent(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("absent")
-    provide { kafka.ShareConsumer.Live(s.configs("absent", [])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("absent", []))) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         s.say("poll ${how(try { s.say("got ${poll(700)?.len()}") })}")
         kafka.ShareConsumer.subscribe(["not a topic"])?
@@ -297,9 +291,9 @@ fn Steps.absent(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio
     }
 }
 
-fn Steps.many(mut s: Steps) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
+fn Steps.many(mut s: Steps) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
     let topic = s.topic("many")
-    provide { kafka.ShareConsumer.Live(s.configs("many", [("max.poll.records", "100")])) } {
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config.of(s.configs("many", [("max.poll.records", "100")]))) } {
         kafka.ShareConsumer.subscribe([topic.clone()])?
         let (count, sum) = (0i64, 0i64)
         for _ in 0i32..200 {

@@ -13,7 +13,7 @@ priv struct One {
     rack: Option<str>
     topics: Vec<str>
     assignors: Vec<Assignor>
-    held: Vec<Vec<TopicPartition>>
+    held: Vec<Vec<kafka.TopicPartition>>
     generation: Vec<i32>
 }
 
@@ -32,7 +32,7 @@ priv struct Story {
 }
 
 /// What differs for one member in one round.
-priv struct Oddity { version: i16, data: u64, missed: bool, extra: Option<TopicPartition> }
+priv struct Oddity { version: i16, data: u64, missed: bool, extra: Option<kafka.TopicPartition> }
 
 priv fn all_four() -> Vec<Assignor> { [Assignor { strategy } for strategy in STRATEGIES] }
 
@@ -226,10 +226,10 @@ test "12,000 rebalances of random groups give the same assignments and bytes as 
                     let version: i16 = if d.one(8) { d.below(4).to_i16() } else { 3 }
                     let data = if d.one(25) { 1 + d.below(9) } else { 0 }
                     let missed = d.one(9)
-                    let extra: Option<TopicPartition> = .None
+                    let extra: Option<kafka.TopicPartition> = .None
                     if d.one(15) {
                         let topic = s.topics[d.below(s.topics.len())].name.clone()
-                        extra = .Some(TopicPartition { topic, partition: d.below(8).to_i32() })
+                        extra = .Some(kafka.TopicPartition { topic, partition: d.below(8).to_i32() })
                     }
                     odd.push(Oddity { version, data, missed, extra })
                 }

@@ -3,19 +3,19 @@ namespace kafka_compare
 /// The same steps as `java/Traffic.java`, to compare what both clients send.
 pub fn traffic(port: u16, prefix: str) needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } fails { kafka.Error } {
     let common = [("bootstrap.servers", "localhost:$port"), ("linger.ms", "50")].to_vec()
-    provide { kafka.Producer.Live(with(common, [("client.id", "plain")])) } { five("${prefix}a")? }
-    provide { kafka.Producer.Live(with(common, [("client.id", "one"), ("acks", "1"), ("enable.idempotence", "false"), ("compression.type", "gzip")])) } { five("${prefix}a")? }
-    provide { kafka.Producer.Live(with(common, [("client.id", "none"), ("acks", "0"), ("enable.idempotence", "false")])) } { five("${prefix}a")? }
-    provide { kafka.Producer.Live(with(common, [("client.id", "new")])) } {
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(with(common, [("client.id", "plain")]))) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(with(common, [("client.id", "one"), ("acks", "1"), ("enable.idempotence", "false"), ("compression.type", "gzip")]))) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(with(common, [("client.id", "none"), ("acks", "0"), ("enable.idempotence", "false")]))) } { five("${prefix}a")? }
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(with(common, [("client.id", "new")]))) } {
         let _ = kafka.Producer.partitions_for("${prefix}made")?
         let _ = kafka.Producer.send(kafka.record("${prefix}made", (), "x")?)?.get()?
     }
-    provide { kafka.Producer.Live(with(common, [("client.id", "txn"), ("transactional.id", "${prefix}t")])) } {
+    provide { kafka.Producer.Live(kafka.Producer.Config.of(with(common, [("client.id", "txn"), ("transactional.id", "${prefix}t")]))) } {
         kafka.Producer.init_transactions()?
         kafka.Producer.begin_transaction()?
         kafka.Producer.send(to("${prefix}a", 0, "one"))?.forget()
         kafka.Producer.send(to("${prefix}b", 0, "two"))?.forget()
-        kafka.Producer.send_offsets([(kafka.cluster.TopicPartition { topic: "${prefix}b", partition: 0 }, kafka.consumer.OffsetAndMetadata { offset: 3, metadata: "note" })], kafka.consumer.GroupMetadata { group_id: "${prefix}g" })?
+        kafka.Producer.send_offsets([(kafka.TopicPartition { topic: "${prefix}b", partition: 0 }, kafka.CommittedOffset { offset: 3, metadata: "note" })], kafka.consumer.GroupMetadata { group_id: "${prefix}g" })?
         kafka.Producer.commit_transaction()?
         kafka.Producer.begin_transaction()?
         let _ = kafka.Producer.send(to("${prefix}a", 1, "three"))?.get()?

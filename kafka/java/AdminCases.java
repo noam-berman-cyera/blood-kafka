@@ -198,7 +198,7 @@ public class AdminCases {
 
     static void configs() {
         ConfigResource topic = new ConfigResource(ConfigResource.Type.TOPIC, x("a")), missing = new ConfigResource(ConfigResource.Type.TOPIC, "missing"), broker = new ConfigResource(ConfigResource.Type.BROKER, "1"), all = new ConfigResource(ConfigResource.Type.BROKER, ""),
-            logger = new ConfigResource(ConfigResource.Type.BROKER_LOGGER, "1"), group = new ConfigResource(ConfigResource.Type.GROUP, x("g")), metrics = new ConfigResource(ConfigResource.Type.CLIENT_METRICS, x("m")), word = new ConfigResource(ConfigResource.Type.BROKER, "word");
+            logger = new ConfigResource(ConfigResource.Type.BROKER_LOGGER, "1"), group = new ConfigResource(ConfigResource.Type.GROUP, x("g")), metrics = new ConfigResource(ConfigResource.Type.CLIENT_METRICS, x("m"));
         each("incrementalAlterConfigs", () -> admin.incrementalAlterConfigs(Map.of(
             topic, List.of(op("retention.ms", "5000", AlterConfigOp.OpType.SET), op("cleanup.policy", "compact", AlterConfigOp.OpType.APPEND)),
             missing, List.of(op("retention.ms", "5000", AlterConfigOp.OpType.SET)), group, List.of(op("consumer.session.timeout.ms", "50000", AlterConfigOp.OpType.SET)),
@@ -206,7 +206,6 @@ public class AdminCases {
             all, List.of(op("log.cleaner.threads", "2", AlterConfigOp.OpType.SET)))).values());
         each("incrementalAlterConfigs bad", () -> admin.incrementalAlterConfigs(Map.of(topic, List.of(op("retention.ms", "word", AlterConfigOp.OpType.SET)), all, List.of(op("node.id", "3", AlterConfigOp.OpType.SET)))).values());
         each("incrementalAlterConfigs validate", () -> admin.incrementalAlterConfigs(Map.of(topic, List.of(op("retention.ms", "1", AlterConfigOp.OpType.SET))), new AlterConfigsOptions().validateOnly(true)).values());
-        each("incrementalAlterConfigs word", () -> admin.incrementalAlterConfigs(Map.of(word, List.of(op("retention.ms", "1", AlterConfigOp.OpType.SET)))).values());
         pause();
         DescribeConfigsOptions full = new DescribeConfigsOptions().includeSynonyms(true).includeDocumentation(true);
         each("describeConfigs", () -> admin.describeConfigs(List.of(topic, missing, all, group, metrics), full).values(), c -> list(c.entries(), e -> entry(e, true)));

@@ -15,7 +15,7 @@ enum Fact {
     /// The user has everything of one answer, for each of its topics.
     Fetched { topics: Vec<(str, Amount)> }
     /// How far the user is from both ends of a partition.
-    Reached { tp: kafka.cluster.TopicPartition, lag: Option<i64>, lead: Option<i64> }
+    Reached { tp: kafka.TopicPartition, lag: Option<i64>, lead: Option<i64> }
     Joined { ms: i64 }
     Synced { ms: i64 }
     Rebalanced { ms: i64 }
@@ -65,8 +65,8 @@ struct Meters {
     fetches: kafka.metrics.Set<kafka.metrics.Fetch>
     own: Own
     topics: Map<str, Vec<kafka.metrics.Set<kafka.metrics.FetchTopic>>>
-    reaches: Map<kafka.cluster.TopicPartition, Vec<kafka.metrics.Set<Reach>>>
-    sources: Map<kafka.cluster.TopicPartition, Vec<kafka.metrics.Set<Source>>>
+    reaches: Map<kafka.TopicPartition, Vec<kafka.metrics.Set<Reach>>>
+    sources: Map<kafka.TopicPartition, Vec<kafka.metrics.Set<Source>>>
     /// The `Positions.assignment_id` that `sources` is for.
     assignment: u64 = 0
     /// `None` when the user does not want it.
@@ -150,11 +150,11 @@ fn Meters.fetched(mut m: Meters, topics: [(str, Amount)], now: i64) {
     m.metrics.record(m.fetches, .RecordsFetched, all.records.to_f64(), now)
 }
 
-priv fn Meters.open_partition<S: kafka.metrics.Sensors + std.Variants>(mut m: Meters, tp: kafka.cluster.TopicPartition, now: i64) -> Vec<kafka.metrics.Set<S>> {
+priv fn Meters.open_partition<S: kafka.metrics.Sensors + std.Variants>(mut m: Meters, tp: kafka.TopicPartition, now: i64) -> Vec<kafka.metrics.Set<S>> {
     names_of(tp.topic).map({ name => m.metrics.open<S>(PREFIX, [("topic", name.clone()), ("partition", "${tp.partition}")], now) })
 }
 
-fn Meters.reached(mut m: Meters, tp: kafka.cluster.TopicPartition, lag: Option<i64>, lead: Option<i64>, now: i64) {
+fn Meters.reached(mut m: Meters, tp: kafka.TopicPartition, lag: Option<i64>, lead: Option<i64>, now: i64) {
     if !m.reaches.contains(tp) { m.reaches.insert(tp.clone(), m.open_partition<Reach>(tp, now)) }
     let sets = m.reaches.lookup(tp) ?? []
     if lag is .Some(n) {

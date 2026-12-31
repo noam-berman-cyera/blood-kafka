@@ -14,9 +14,9 @@ priv struct Local { epoch: i64 = -1, partitions: Vec<(kafka.wire.Uuid, Vec<i32>)
 /// A change of the assignment that is on its way.
 priv struct Plan {
     to: Local
-    all: Vec<kafka.cluster.TopicPartition>
-    revoked: Vec<kafka.cluster.TopicPartition>
-    added: Vec<kafka.cluster.TopicPartition>
+    all: Vec<kafka.TopicPartition>
+    revoked: Vec<kafka.TopicPartition>
+    added: Vec<kafka.TopicPartition>
     /// The commit that goes first.
     commit: Option<u64> = .None
 }
@@ -28,8 +28,8 @@ priv enum Then { Revoked, Assigned, Fenced, Fatal, Stale, Leaving }
 /// What the user's thread has to do or to hear at its next poll.
 priv enum Event {
     Error { error: kafka.Error }
-    Removed { is_lost: bool, partitions: Vec<kafka.cluster.TopicPartition>, then: Then }
-    Assigned { all: Vec<kafka.cluster.TopicPartition>, added: Vec<kafka.cluster.TopicPartition> }
+    Removed { is_lost: bool, partitions: Vec<kafka.TopicPartition>, then: Then }
+    Assigned { all: Vec<kafka.TopicPartition>, added: Vec<kafka.TopicPartition> }
 }
 
 /// What the broker was told last. Only what changed is sent again.
@@ -150,7 +150,7 @@ pub fn Core.lose_all(mut k: Core, then: Then) {
 }
 
 /// Tells the listener that partitions go, if there is one, and then goes on.
-pub fn Core.remove(mut k: Core, is_lost: bool, partitions: [kafka.cluster.TopicPartition], then: Then) {
+pub fn Core.remove(mut k: Core, is_lost: bool, partitions: [kafka.TopicPartition], then: Then) {
     if partitions.len() > 0 && k.modern.has_listener {
         k.modern.events.push(.Removed { is_lost, partitions: partitions.to_vec(), then })
         k.is_dirty = true
@@ -203,7 +203,7 @@ pub fn Core.end_plan(mut k: Core) {
 pub fn Core.reconcile(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, may_commit: bool, now: i64) {
     if k.modern.stage != .Reconciling || k.modern.plan is .Some(_) || k.modern.current == k.modern.target { return }
     let to = Local { epoch: k.modern.target.epoch }
-    let all: Vec<kafka.cluster.TopicPartition> = []
+    let all: Vec<kafka.TopicPartition> = []
     let has_unknown = false
     for (id, numbers) in k.modern.target.partitions {
         let known: Option<str> = k.name_of(c, id)
@@ -214,8 +214,9 @@ pub fn Core.reconcile(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, may_commit
         }
         if !k.modern.names.any({ n => n.0 == id }) { k.modern.names.push((id, name.clone())) }
         to.partitions.push((id, numbers.clone()))
-        for n in numbers { all.push(kafka.cluster.TopicPartition { topic: name.clone(), partition: n }) }
+        for n in numbers { all.push(kafka.TopicPartition { topic: name.clone(), partition: n }) }
     }
+    all.sort()
     if has_unknown { c.metadata.want(true) }
     if k.modern.current.epoch != -1 && k.modern.current.partitions == to.partitions {
         if k.modern.current.epoch != to.epoch {

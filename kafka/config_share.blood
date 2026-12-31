@@ -1,0 +1,100 @@
+/// The settings of a member of a share group.
+namespace kafka
+
+/// What a share consumer can be told. Each field has the name of its setting in Kafka with `_` for `.`, and Kafka's default.
+/// A field that has its default counts as not set, as in Java, where some settings follow others.
+pub struct ShareConsumer.Config {
+    /// The addresses of some brokers, such as `["localhost:9092"]`; the client finds the others.
+    pub bootstrap_servers: Vec<str> = []
+    pub security: Security = .Plaintext
+    /// The name of this client in logs and metrics of the brokers. Empty for one with a number.
+    pub client_id: str = ""
+    /// The group that shares the topics. Needed for `subscribe` and for commits.
+    pub group_id: str = ""
+    /// The most records that one `poll` gives.
+    pub max_poll_records: i32 = 500
+    /// `Explicit`: the program says of each record what became of it.
+    pub share_acknowledgement_mode: AcknowledgementMode = .Implicit
+    /// `RecordLimit` never gets more than `max_poll_records` at once.
+    pub share_acquire_mode: kafka.share.AcquireMode = .BatchOptimized
+    pub client_dns_lookup: DnsLookup = .UseAllDnsIps
+    pub bootstrap_resolve_timeout_ms: i64 = 0
+    pub metadata_max_age_ms: i64 = 300_000
+    /// The rack that this client is in, so that it can read from a replica nearby.
+    pub client_rack: str = ""
+    pub max_partition_fetch_bytes: i64 = 1_048_576
+    /// A broker waits for this many bytes, but not longer than `fetch_max_wait_ms`.
+    pub fetch_min_bytes: i64 = 1
+    pub fetch_max_bytes: i64 = 52_428_800
+    pub fetch_max_wait_ms: i64 = 500
+    pub reconnect_backoff_ms: i64 = 50
+    pub reconnect_backoff_max_ms: i64 = 1_000
+    pub retry_backoff_ms: i64 = 100
+    pub retry_backoff_max_ms: i64 = 1_000
+    /// Sends metrics to brokers that ask for them.
+    pub enable_metrics_push: bool = true
+    pub check_crcs: bool = true
+    pub metrics_sample_window_ms: i64 = 30_000
+    pub metrics_num_samples: i32 = 2
+    pub metrics_recording_level: RecordingLevel = .Info
+    /// How long to wait for one answer of a broker.
+    pub request_timeout_ms: i64 = 30_000
+    /// How long a call may take that does not say so itself.
+    pub default_api_timeout_ms: i64 = 60_000
+    pub socket_connection_setup_timeout_ms: i64 = 10_000
+    pub socket_connection_setup_timeout_max_ms: i64 = 30_000
+    pub connections_max_idle_ms: i64 = 540_000
+    /// A member that does not poll for this long loses its partitions.
+    pub max_poll_interval_ms: i64 = 300_000
+    pub metadata_recovery_strategy: MetadataRecovery = .Rebootstrap
+    pub metadata_recovery_rebootstrap_trigger_ms: i64 = 300_000
+    pub metadata_cluster_check_enable: bool = true
+    /// Settings by their names in Kafka, as in a properties file. They win over the fields.
+    pub properties: Vec<(str, str)> = []
+}
+
+/// A client with these settings by their names in Kafka and nothing else.
+pub fn ShareConsumer.Config.of(properties: [(str, str)]) -> ShareConsumer.Config { ShareConsumer.Config { properties: properties.to_vec() } }
+
+/// What is set, by the names in Kafka.
+pub fn ShareConsumer.Config.settings(c: ShareConsumer.Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if c.bootstrap_servers.len() > 0 { out.push(("bootstrap.servers", std.text.join(c.bootstrap_servers, ","))) }
+    out.append_move(c.security.settings())
+    if !c.client_id.is_empty() { out.push(("client.id", c.client_id.clone())) }
+    if !c.group_id.is_empty() { out.push(("group.id", c.group_id.clone())) }
+    if c.max_poll_records != 500 { out.push(("max.poll.records", "${c.max_poll_records}")) }
+    if c.share_acknowledgement_mode != .Implicit { out.push(("share.acknowledgement.mode", c.share_acknowledgement_mode.setting())) }
+    if c.share_acquire_mode != .BatchOptimized { out.push(("share.acquire.mode", c.share_acquire_mode.setting())) }
+    if c.client_dns_lookup != .UseAllDnsIps { out.push(("client.dns.lookup", c.client_dns_lookup.setting())) }
+    if c.bootstrap_resolve_timeout_ms != 0 { out.push(("bootstrap.resolve.timeout.ms", "${c.bootstrap_resolve_timeout_ms}")) }
+    if c.metadata_max_age_ms != 300_000 { out.push(("metadata.max.age.ms", "${c.metadata_max_age_ms}")) }
+    if !c.client_rack.is_empty() { out.push(("client.rack", c.client_rack.clone())) }
+    if c.max_partition_fetch_bytes != 1_048_576 { out.push(("max.partition.fetch.bytes", "${c.max_partition_fetch_bytes}")) }
+    if c.fetch_min_bytes != 1 { out.push(("fetch.min.bytes", "${c.fetch_min_bytes}")) }
+    if c.fetch_max_bytes != 52_428_800 { out.push(("fetch.max.bytes", "${c.fetch_max_bytes}")) }
+    if c.fetch_max_wait_ms != 500 { out.push(("fetch.max.wait.ms", "${c.fetch_max_wait_ms}")) }
+    if c.reconnect_backoff_ms != 50 { out.push(("reconnect.backoff.ms", "${c.reconnect_backoff_ms}")) }
+    if c.reconnect_backoff_max_ms != 1_000 { out.push(("reconnect.backoff.max.ms", "${c.reconnect_backoff_max_ms}")) }
+    if c.retry_backoff_ms != 100 { out.push(("retry.backoff.ms", "${c.retry_backoff_ms}")) }
+    if c.retry_backoff_max_ms != 1_000 { out.push(("retry.backoff.max.ms", "${c.retry_backoff_max_ms}")) }
+    if !c.enable_metrics_push { out.push(("enable.metrics.push", "${c.enable_metrics_push}")) }
+    if !c.check_crcs { out.push(("check.crcs", "${c.check_crcs}")) }
+    if c.metrics_sample_window_ms != 30_000 { out.push(("metrics.sample.window.ms", "${c.metrics_sample_window_ms}")) }
+    if c.metrics_num_samples != 2 { out.push(("metrics.num.samples", "${c.metrics_num_samples}")) }
+    if c.metrics_recording_level != .Info { out.push(("metrics.recording.level", c.metrics_recording_level.setting())) }
+    if c.request_timeout_ms != 30_000 { out.push(("request.timeout.ms", "${c.request_timeout_ms}")) }
+    if c.default_api_timeout_ms != 60_000 { out.push(("default.api.timeout.ms", "${c.default_api_timeout_ms}")) }
+    if c.socket_connection_setup_timeout_ms != 10_000 { out.push(("socket.connection.setup.timeout.ms", "${c.socket_connection_setup_timeout_ms}")) }
+    if c.socket_connection_setup_timeout_max_ms != 30_000 { out.push(("socket.connection.setup.timeout.max.ms", "${c.socket_connection_setup_timeout_max_ms}")) }
+    if c.connections_max_idle_ms != 540_000 { out.push(("connections.max.idle.ms", "${c.connections_max_idle_ms}")) }
+    if c.max_poll_interval_ms != 300_000 { out.push(("max.poll.interval.ms", "${c.max_poll_interval_ms}")) }
+    if c.metadata_recovery_strategy != .Rebootstrap { out.push(("metadata.recovery.strategy", c.metadata_recovery_strategy.setting())) }
+    if c.metadata_recovery_rebootstrap_trigger_ms != 300_000 { out.push(("metadata.recovery.rebootstrap.trigger.ms", "${c.metadata_recovery_rebootstrap_trigger_ms}")) }
+    if !c.metadata_cluster_check_enable { out.push(("metadata.cluster.check.enable", "${c.metadata_cluster_check_enable}")) }
+    for (name, value) in c.properties {
+        out.retain({ one => one.0 != name })
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}

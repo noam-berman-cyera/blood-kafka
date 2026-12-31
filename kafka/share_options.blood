@@ -5,6 +5,8 @@ namespace kafka.share
 @derive(Copy, Eq, Show)
 pub enum AcquireMode { BatchOptimized, RecordLimit }
 
+pub fn AcquireMode.setting(m: AcquireMode) -> str { match m { .BatchOptimized => "batch_optimized", .RecordLimit => "record_limit" } }
+
 /// The settings that the state machine reads. The rest belongs to the connections.
 pub struct Options {
     pub group_id: str

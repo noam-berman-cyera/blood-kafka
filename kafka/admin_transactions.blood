@@ -19,18 +19,18 @@ pub struct TransactionDescription {
     pub producer_epoch: i16
     pub timeout_ms: i32
     pub started_ms: Option<i64>
-    pub partitions: Vec<kafka.cluster.TopicPartition>
+    pub partitions: Vec<kafka.TopicPartition>
 }
 
-pub fn describe_transactions(ids: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<TransactionDescription, kafka.Error>> needs { Admin } {
+pub fn describe_transactions(ids: [str], timeout_ms: Option<i64> = .None) -> Results<str, TransactionDescription> needs { Admin } {
     run(job("describeTransactions", timeout_ms, "DESCRIBE_TRANSACTIONS"), ids, { id => .Transaction(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.DescribeTransactionsRequest.API, "DESCRIBE_TRANSACTIONS"), { _ => .Ok(kafka.messages.DescribeTransactionsRequest { transactional_ids: ids.to_vec() }) })?
     } }, { answer, _, mut out => try {
         for t in answer.read<kafka.messages.DescribeTransactionsResponse>()?.transaction_states {
             let why = match t.error_code { 53 => "failed due to authorization failure", 105 => "failed because the ID could not be found", _ => "failed due to unexpected error" }
             if out.trouble(t.transactional_id, t.error_code, .Some("DescribeTransactions request for transactionalId `${t.transactional_id}` $why")) { continue }
-            let partitions: Vec<kafka.cluster.TopicPartition> = []
-            for one in t.topics { for p in one.partitions { partitions.push(kafka.cluster.TopicPartition { topic: one.topic.clone(), partition: p }) } }
+            let partitions: Vec<kafka.TopicPartition> = []
+            for one in t.topics { for p in one.partitions { partitions.push(kafka.TopicPartition { topic: one.topic.clone(), partition: p }) } }
             out.done(t.transactional_id, TransactionDescription {
                 coordinator: answer.node.id, state: TransactionState.parse(t.transaction_state), producer_id: t.producer_id, producer_epoch: t.producer_epoch
                 timeout_ms: t.transaction_timeout_ms, started_ms: if t.transaction_start_time_ms < 0 { .None } else { .Some(t.transaction_start_time_ms) }, partitions
@@ -43,7 +43,7 @@ pub fn describe_transactions(ids: [str], timeout_ms: Option<i32> = .None) -> std
 pub struct TransactionListing { pub id: str, pub producer_id: i64, pub state: TransactionState }
 
 pub struct ListTransactionsOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// Only transactions in these states, or of these producers, if there are any.
     pub states: Vec<TransactionState> = []
     pub producer_ids: Vec<i64> = []
@@ -54,7 +54,7 @@ pub struct ListTransactionsOptions {
 }
 
 /// The transactions that each broker coordinates.
-pub fn list_transactions(options: ListTransactionsOptions = ListTransactionsOptions {}) -> std.OrderedMap<i32, Result<Vec<TransactionListing>, kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn list_transactions(options: ListTransactionsOptions = ListTransactionsOptions {}) -> Results<i32, Vec<TransactionListing>> needs { Admin } fails { kafka.Error } {
     let work = job("listTransactions", options.timeout_ms, "METADATA")
     let brokers = all_brokers(work)?
     work.api = "LIST_TRANSACTIONS"
@@ -83,10 +83,10 @@ pub fn list_transactions(options: ListTransactionsOptions = ListTransactionsOpti
 pub struct ProducerEpoch { pub id: i64, pub epoch: i16 }
 
 /// Shuts out the producers that use these transactional ids, and aborts what they have open.
-pub fn fence_producers(ids: [str], timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<ProducerEpoch, kafka.Error>> needs { Admin } {
+pub fn fence_producers(ids: [str], timeout_ms: Option<i64> = .None) -> Results<str, ProducerEpoch> needs { Admin } {
     let work = job("fenceProducer", timeout_ms, "INIT_PRODUCER_ID")
     work.one_by_one = true
-    let transaction_timeout_ms = timeout_ms ?? Admin.limits().request_timeout_ms
+    let transaction_timeout_ms = if timeout_ms is .Some(ms) { std.num.clamp<i64>(ms, -2_147_483_648, 2_147_483_647).to_i32() } else { Admin.limits().request_timeout_ms }
     run(work, ids, { id => .Transaction(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.InitProducerIdRequest.API, "INIT_PRODUCER_ID"), { _ => try {
             if transaction_timeout_ms <= 0 { fail bad_argument("transaction timeout value is not positive: $transaction_timeout_ms") }
@@ -105,6 +105,6 @@ pub fn fence_producers(ids: [str], timeout_ms: Option<i32> = .None) -> std.Order
 priv const CONCURRENT_TRANSACTIONS: i16 = 51
 
 /// Ends the open transaction of an id, whoever has it open.
-pub fn force_terminate_transaction(id: str, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
-    if fence_producers([id.clone()], timeout_ms).get_cloned(id) is .Some(one) { let _ = one? }
+pub fn force_terminate_transaction(id: str, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
+    let _ = fence_producers([id.clone()], timeout_ms).get(id)?
 }

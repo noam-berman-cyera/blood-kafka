@@ -1,0 +1,4 @@
+namespace examples
+
+/// Blood writes to standard output with `write_out`, which can fail. The examples do not care if it does.
+fn println(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }

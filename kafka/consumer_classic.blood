@@ -19,7 +19,7 @@ priv enum Joining {
 }
 
 /// How far the steps before a new join are.
-priv enum Preparing { No, Committing { id: u64, until: i64 }, Resting { until: i64, at: i64 }, Told { keep: Vec<kafka.cluster.TopicPartition> } }
+priv enum Preparing { No, Committing { id: u64, until: i64 }, Resting { until: i64, at: i64 }, Told { keep: Vec<kafka.TopicPartition> } }
 
 @derive(Copy, Eq)
 priv enum Completing { No, Revoked, Taking, Assigned }
@@ -63,10 +63,6 @@ priv enum Turn {
     Ask { what: AssignorCall }
 }
 
-priv fn own(tp: kafka.cluster.TopicPartition) -> kafka.assign.TopicPartition { kafka.assign.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }
-
-priv fn theirs(tp: kafka.assign.TopicPartition) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: tp.topic.clone(), partition: tp.partition } }
-
 /// What the user's thread has to have done by its assignors, which it owns.
 pub enum AssignorCall {
     /// This member joins.
@@ -95,10 +91,10 @@ pub fn AssignorCall.run(call: AssignorCall) -> AssignorAnswer needs { kafka.assi
 }
 
 /// Partitions in the order in which Java tells a listener about them.
-priv fn in_order(partitions: [kafka.cluster.TopicPartition]) -> Vec<kafka.cluster.TopicPartition> {
-    let all = partitions.to_vec().map({ tp => own(tp) })
+priv fn in_order(partitions: [kafka.TopicPartition]) -> Vec<kafka.TopicPartition> {
+    let all = partitions.to_vec()
     all.sort()
-    all.map({ tp => theirs(tp) })
+    all
 }
 
 /// The topics as the assignors want them.
@@ -347,7 +343,7 @@ pub fn Core.complete(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, bytes: Vec<
     }
     let name = k.classic.generation.protocol.clone() ?? ""
     let assignment = kafka.assign.received(bytes)?
-    let now_mine: Vec<kafka.cluster.TopicPartition> = assignment.partitions.map({ tp => theirs(tp) })
+    let now_mine: Vec<kafka.TopicPartition> = assignment.partitions
     let owned = k.positions.assigned()
     if k.classic.completing == .No {
         if !k.classic.is_leader { k.classic.assigned_with = .None }
@@ -378,7 +374,7 @@ pub fn Core.complete(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, bytes: Vec<
 }
 
 /// The leader can know topics of a pattern that this member has not seen yet.
-pub fn Core.widen(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) {
+pub fn Core.widen(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, partitions: [kafka.TopicPartition]) {
     if !(k.positions.by is .Pattern { .. }) { return }
     let joined = k.classic.joined.clone() ?? []
     let added: Vec<str> = []
@@ -396,7 +392,7 @@ pub fn Core.widen(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, partitions: [k
 /// What this member tells the leader.
 pub fn Core.joining_with(k: Core) -> kafka.assign.Subscription {
     kafka.assign.Subscription {
-        topics: k.positions.topics.clone(), owned: k.positions.assigned().map({ tp => own(tp) })
+        topics: k.positions.topics.clone(), owned: k.positions.assigned()
         generation: if k.classic.generation.id >= 0 { .Some(k.classic.generation.id) } else { .None }
         rack: if k.options.client_rack == "" { .None } else { .Some(k.options.client_rack.clone()) }
     }

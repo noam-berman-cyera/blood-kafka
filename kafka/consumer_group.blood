@@ -21,10 +21,10 @@ priv enum CommitKind {
     Prepare
 }
 
-priv struct Commit {
+priv struct OffsetCommit {
     id: u64
     kind: CommitKind
-    offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>
+    offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>
     is_sent: bool = false
     failures: i64 = 0
     retry_at: i64 = 0
@@ -37,20 +37,20 @@ priv struct Commit {
 /// Committed offsets that are looked up. Several calls for the same partitions share one.
 priv struct Lookup {
     id: u64
-    partitions: Vec<kafka.cluster.TopicPartition>
+    partitions: Vec<kafka.TopicPartition>
     generation: Generation
     is_sent: bool = false
     failures: i64 = 0
     retry_at: i64 = 0
     is_done: bool = false
     error: Option<kafka.Error> = .None
-    found: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> = []
+    found: Vec<(kafka.TopicPartition, Option<kafka.CommittedOffset>)> = []
     /// What is known although some partitions must be asked for again.
     is_half: bool = false
 }
 
 /// The end of a commit that the user hears about.
-priv struct Completed { id: Option<u64>, offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>, error: Option<kafka.Error> }
+priv struct Completed { id: Option<u64>, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, error: Option<kafka.Error> }
 
 pub struct Group {
     pub id: Option<str>
@@ -60,7 +60,7 @@ pub struct Group {
     priv look_failures: i64 = 0
     /// Why the coordinator cannot be had at all.
     priv look_error: Option<kafka.Error> = .None
-    priv commits: Vec<Commit> = []
+    priv commits: Vec<OffsetCommit> = []
     priv lookups: Vec<Lookup> = []
     priv completed: Vec<Completed> = []
     /// Another member took this one's instance id: every later call fails.
@@ -190,11 +190,11 @@ pub fn Core.needs_coordinator(k: Core) -> bool {
 priv const GROUP_DENIED: i16 = 30
 
 /// Hands offsets over to be committed. Answers the number of the commit.
-pub fn Core.commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, kind: CommitKind, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], deadline: i64, now: i64) -> u64 {
+pub fn Core.commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, kind: CommitKind, offsets: [(kafka.TopicPartition, kafka.CommittedOffset)], deadline: i64, now: i64) -> u64 {
     let id = k.group.next_id
     k.group.next_id += 1
-    for (tp, at) in offsets { if at.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
-    k.group.commits.push(Commit { id, kind, offsets: offsets.to_vec(), deadline })
+    for (tp, at) in offsets { if at.leader_epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
+    k.group.commits.push(OffsetCommit { id, kind, offsets: offsets.to_vec(), deadline })
     if offsets.len() == 0 { k.end_commit(k.group.commits.len() - 1, .None, now) }
     id
 }
@@ -202,7 +202,7 @@ pub fn Core.commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, kind: CommitK
 pub fn Core.find_commit(k: Core, id: u64) -> Option<u64> { k.group.commits.find_index({ one => one.id == id }) }
 
 /// The end of a commit, if it came. A finished commit is forgotten.
-pub fn Core.take_commit(mut k: Core, id: u64) -> Option<Commit> {
+pub fn Core.take_commit(mut k: Core, id: u64) -> Option<OffsetCommit> {
     let .Some(i) = k.find_commit(id) else { return .None }
     if !k.group.commits[i].is_done { return .None }
     .Some(k.group.commits.remove(i) catch { _ => return .None })
@@ -268,7 +268,7 @@ pub fn Core.lookup_generation(k: Core) -> Generation { if !k.is_modern() && k.cl
 /// The topics of a request body, by name or by id when all ids are known and wanted.
 priv struct Grouping { topics: Vec<(str, kafka.wire.Uuid, Vec<u64>)> = [], has_ids: bool = true }
 
-priv fn grouped(c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) -> Grouping {
+priv fn grouped(c: kafka.cluster.Cluster<Tag>, partitions: [kafka.TopicPartition]) -> Grouping {
     let out = Grouping {}
     for i in 0..partitions.len() {
         let name = partitions[i].topic
@@ -284,7 +284,7 @@ priv fn grouped(c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicP
 }
 
 /// The request for a commit, by topic id when `by_id` and all ids are known.
-pub fn Core.commit_request(k: Core, c: kafka.cluster.Cluster<Tag>, was: Generation, instance: Option<str>, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)], by_id: bool) -> Request {
+pub fn Core.commit_request(k: Core, c: kafka.cluster.Cluster<Tag>, was: Generation, instance: Option<str>, offsets: [(kafka.TopicPartition, kafka.CommittedOffset)], by_id: bool) -> Request {
     let grouping = grouped(c, offsets.to_vec().map({ o => o.0.clone() }))
     let with_ids = by_id && grouping.has_ids
     let topics: Vec<kafka.messages.OffsetCommitRequest.OffsetCommitRequestTopic> = []
@@ -293,7 +293,7 @@ pub fn Core.commit_request(k: Core, c: kafka.cluster.Cluster<Tag>, was: Generati
             name: name.clone(), topic_id: if with_ids { id } else { kafka.wire.NO_UUID }
             partitions: members.map({ i => kafka.messages.OffsetCommitRequest.OffsetCommitRequestPartition {
                 partition_index: offsets[i].0.partition, committed_offset: offsets[i].1.offset
-                committed_leader_epoch: offsets[i].1.epoch ?? -1, committed_metadata: .Some(offsets[i].1.metadata.clone())
+                committed_leader_epoch: offsets[i].1.leader_epoch ?? -1, committed_metadata: .Some(offsets[i].1.metadata.clone())
             } })
         })
     }
@@ -304,7 +304,7 @@ pub fn Core.commit_request(k: Core, c: kafka.cluster.Cluster<Tag>, was: Generati
 }
 
 /// The request for committed offsets, and the newest version it may go in.
-pub fn Core.lookup_request(k: Core, c: kafka.cluster.Cluster<Tag>, partitions: [kafka.cluster.TopicPartition]) -> (kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup, i16) {
+pub fn Core.lookup_request(k: Core, c: kafka.cluster.Cluster<Tag>, partitions: [kafka.TopicPartition]) -> (kafka.messages.OffsetFetchRequest.OffsetFetchRequestGroup, i16) {
     let grouping = grouped(c, partitions)
     let with_ids = k.is_modern() && grouping.has_ids
     let topics: Vec<kafka.messages.OffsetFetchRequest.OffsetFetchRequestTopics> = []
@@ -385,7 +385,7 @@ pub fn Core.auto_commit(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, now: i64
 }
 
 /// Asks for the committed offsets of these partitions, together with an earlier request for the same.
-pub fn Core.look_up(mut k: Core, partitions: [kafka.cluster.TopicPartition]) -> u64 {
+pub fn Core.look_up(mut k: Core, partitions: [kafka.TopicPartition]) -> u64 {
     let generation = k.lookup_generation()
     for one in k.group.lookups {
         if one.is_done || one.partitions.len() != partitions.len() || (one.is_sent && one.generation != generation) { continue }
@@ -404,7 +404,7 @@ pub fn Core.lookup(k: Core, id: u64) -> Option<Lookup> {
 }
 
 /// The new client answers with what it has when the time is up.
-pub fn Core.half_found(k: Core, id: u64) -> Option<Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)>> {
+pub fn Core.half_found(k: Core, id: u64) -> Option<Vec<(kafka.TopicPartition, Option<kafka.CommittedOffset>)>> {
     for one in k.group.lookups { if one.id == id && one.is_half { return .Some(one.found.clone()) } }
     .None
 }
@@ -422,7 +422,7 @@ pub fn Core.lookup_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, id: 
     if was_lost { k.lose_coordinator(mut c, true, now) }
     let .Some(i) = k.group.lookups.find_index({ one => one.id == id }) else { return }
     k.group.lookups[i].is_sent = false
-    let unknown: Vec<kafka.cluster.TopicPartition> = []
+    let unknown: Vec<kafka.TopicPartition> = []
     let got = try { k.committed_of(mut c, move outcome, mut unknown, now)? }
     match move got {
         .Ok(found) => {
@@ -449,7 +449,7 @@ pub fn Core.lookup_answered(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, id: 
     }
 }
 
-pub fn Core.committed_of(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, move outcome: Outcome, mut unknown: Vec<kafka.cluster.TopicPartition>, now: i64) -> Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> fails { kafka.Error } {
+pub fn Core.committed_of(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, move outcome: Outcome, mut unknown: Vec<kafka.TopicPartition>, now: i64) -> Vec<(kafka.TopicPartition, Option<kafka.CommittedOffset>)> fails { kafka.Error } {
     let group = k.group_name()
     let answer = read<kafka.messages.OffsetFetchResponse>(move outcome)?
     let topics: Vec<(str, kafka.wire.Uuid, Vec<(i32, i64, i32, Option<str>, i16)>)> = []
@@ -478,15 +478,15 @@ pub fn Core.committed_of(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, move ou
             fail if e.kind.is_retriable() { e } else { problem(.Kafka, "Unexpected error in fetch offset response: ${e.message}") }
         }
     }
-    let found: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> = []
+    let found: Vec<(kafka.TopicPartition, Option<kafka.CommittedOffset>)> = []
     let denied: Vec<str> = []
     let is_unstable = false
     for (named, id, partitions) in topics {
         let name = if named == "" { k.name_of(c, id) ?? "" } else { named.clone() }
         for (partition, offset, epoch, metadata, error) in partitions {
-            let tp = kafka.cluster.TopicPartition { topic: name.clone(), partition }
+            let tp = kafka.TopicPartition { topic: name.clone(), partition }
             match error {
-                0 => found.push((tp, if offset >= 0 { .Some(OffsetAndMetadata { offset, epoch: if epoch >= 0 { .Some(epoch) } else { .None }, metadata: metadata.clone() ?? "" }) } else { .None }))
+                0 => found.push((tp, if offset >= 0 { .Some(kafka.CommittedOffset { offset, leader_epoch: if epoch >= 0 { .Some(epoch) } else { .None }, metadata: metadata.clone() ?? "" }) } else { .None }))
                 3 | 100 => {
                     if !k.is_modern() { fail problem(.Kafka, "Topic or Partition $tp does not exist") }
                     unknown.push(tp)
@@ -527,8 +527,8 @@ pub fn Core.start_from_committed(mut k: Core, mut c: kafka.cluster.Cluster<Tag>,
     if done.error is .Some(e) { fail e.clone() }
     for (tp, at) in done.found {
         let .Some(offset) = at else { continue }
-        if offset.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) }
-        if k.positions.is_assigned(tp) { k.positions.seek(tp, Position { offset: offset.offset, epoch: offset.epoch, leader: c.metadata.leader(tp) })? }
+        if offset.leader_epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) }
+        if k.positions.is_assigned(tp) { k.positions.seek(tp, Position { offset: offset.offset, epoch: offset.leader_epoch, leader: c.metadata.leader(tp) })? }
     }
     k.positions.reset_initializing(.Some(new))?
     true

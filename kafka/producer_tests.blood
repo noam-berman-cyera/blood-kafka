@@ -182,7 +182,7 @@ fn started(is_v2: bool) -> World needs { std.test.Asserts } fails { kafka.Error 
 
 fn World.write(mut w: World, partition: i32, name: i32) fails { kafka.Error, kafka.records.Error } {
     w.add(.Some(partition), name)?
-    w.p.join(kafka.cluster.TopicPartition { topic: "t", partition })?
+    w.p.join(kafka.TopicPartition { topic: "t", partition })?
 }
 
 test "a committed transaction is read and an aborted one is not" {
@@ -205,7 +205,7 @@ test "a committed transaction is read and an aborted one is not" {
 
 test "offsets become visible with the transaction" {
     let w = started(true)?
-    let offset = (kafka.cluster.TopicPartition { topic: "t", partition: 0 }, kafka.consumer.OffsetAndMetadata { offset: 42 })
+    let offset = (kafka.TopicPartition { topic: "t", partition: 0 }, kafka.CommittedOffset { offset: 42 })
     w.p.begin()?
     std.test.assert_eq_str("", w.await(w.p.send_offsets([offset.clone()], kafka.consumer.GroupMetadata { group_id: "g" })?), "done")
     assert w.b.committed("g", "t", 0) == .None

@@ -18,12 +18,6 @@ pub trait Deserializer {
 @derive(Eq)
 pub struct List<T: std.Storable> { pub items: Vec<T> }
 
-/// A record of typed keys and values.
-/// `kafka.Producer.send(kafka.record("orders", id, order)?)?`
-pub fn record<K: Serializer, V: Serializer>(topic: str, key: K, value: V) -> Record fails { Error } {
-    Record { topic: topic.clone(), key: Serializer.write(key)?, value: Serializer.write(value)? }
-}
-
 /// The bytes of a key or a value as a value of this type.
 pub fn read<T: Deserializer>(bytes: Option<[u8]>) -> T fails { Error } { Deserializer.read<T>(bytes)? }
 

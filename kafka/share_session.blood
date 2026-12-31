@@ -10,7 +10,7 @@ struct Session {
     /// 0 starts a new one.
     epoch: i32 = 0
     /// What the broker knows of.
-    parts: std.OrderedMap<kafka.cluster.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
+    parts: std.OrderedMap<kafka.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
 }
 
 /// Who asks, and for how much.
@@ -31,7 +31,7 @@ fn Session.fetch(mut s: Session, who: Asking, wanted: [TopicIdPartition], what: 
         for tip in wanted { let _ = s.parts.insert(tip.tp(), tip.clone()) }
         added = s.parts.entries().map({ e => e.1.clone() })
     } else {
-        let next: std.OrderedMap<kafka.cluster.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
+        let next: std.OrderedMap<kafka.TopicPartition, TopicIdPartition> = std.OrderedMap.new()
         for tip in wanted { let _ = next.insert(tip.tp(), tip.clone()) }
         let replaced: Vec<TopicIdPartition> = []
         for (tp, before) in s.parts.entries() {

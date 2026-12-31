@@ -173,13 +173,13 @@ priv fn instead_of_class(name: str) -> str {
         "key.serializer" | "value.serializer" => "the serializer follows from the type of the key or value: implement `kafka.Serializer` for it"
         "key.deserializer" | "value.deserializer" => "the deserializer follows from the type of the key or value: implement `kafka.Deserializer` for it"
         "partitioner.class" => "choose the partition in a layer around `kafka.Producer` instead"
-        "partition.assignment.strategy" => "provide a layer of `kafka.assign.Assignors` instead"
+        "partition.assignment.strategy" => "use `kafka.Consumer.LiveWithAssignors` with a layer of `kafka.assign.Assignors` instead"
         "interceptor.classes" => "put a layer around `kafka.Producer` or `kafka.Consumer` instead"
         "metric.reporters" => "read `metrics()` of the client instead"
         "sasl.login.class" | "sasl.login.callback.handler.class" | "sasl.client.callback.handler.class" => "the client logs in by itself, with what `sasl.jaas.config` says"
         "sasl.oauthbearer.jwt.retriever.class" => "put the token into a file and name `org.apache.kafka.common.security.oauthbearer.FileJwtRetriever`"
         "sasl.oauthbearer.jwt.validator.class" => "the client can only use the checks that Kafka brings"
-        "ssl.engine.factory.class" => "the TLS of Blood is the only one"
+        "ssl.engine.factory.class" => "OpenSSL is the only TLS of this client"
         _ => "read the values before the client is made"
     }
     "Blood cannot load Java classes: $how."
@@ -229,6 +229,19 @@ pub enum OffsetReset {
     None
     /// At the first record that is not older than this.
     ByDuration { seconds: i64, nanos: i64 }
+}
+
+/// By the name in `auto.offset.reset`.
+pub fn OffsetReset.setting(r: OffsetReset) -> str {
+    match r {
+        .Latest => "latest"
+        .Earliest => "earliest"
+        .None => "none"
+        .ByDuration { seconds, nanos } => {
+            let digits = "$nanos"
+            "by_duration:PT$seconds.${std.text.repeat("0", 9 - digits.len())}${digits}S"
+        }
+    }
 }
 
 pub fn OffsetReset.parse(text: str) -> Option<OffsetReset> {

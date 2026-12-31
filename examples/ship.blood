@@ -4,7 +4,7 @@ namespace examples
 fn ship(topic: str, orders: [str]) -> u64 needs { kafka.Producer } fails { kafka.Error } {
     let shipped = 0u64
     for order in orders {
-        let _ = kafka.Producer.send(kafka.record(topic, order.clone(), "shipped")?)?.get()?
+        let _ = kafka.Producer.write(kafka.record(topic, order.clone(), "shipped")?)?
         shipped += 1
     }
     shipped

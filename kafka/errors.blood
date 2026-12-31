@@ -9,7 +9,32 @@ pub struct Error {
     pub message: str
     /// What led to it, as text: Java's `getCause`.
     pub cause: str = ""
+    /// `bad_record` has it.
+    pub record: Option<std.Box<BadRecord>> = .None
 }
+
+/// The record that could not be read, of a `RecordDeserialization`: `if e.bad_record() is .Some(bad) { kafka.Consumer.skip(bad)? }`.
+pub fn Error.bad_record(e: Error) -> Option<BadRecord> { if e.record is .Some(b) { .Some(b.get()) } else { .None } }
+
+/// A record whose key or value cannot be read as the wanted type, with its bytes.
+@derive(Eq)
+pub struct BadRecord {
+    pub at: TopicPartition
+    pub offset: i64
+    /// What cannot be read.
+    pub part: BadRecord.Part
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header>
+    pub timestamp: i64
+    pub stamp: kafka.records.Stamp
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadRecord.Part { Key, Value }
+
+/// Whether trying again may help.
+pub fn Error.is_retriable(e: Error) -> bool { e.kind.is_retriable() }
 
 /// As Java prints an exception, without its package.
 impl Show for Error {

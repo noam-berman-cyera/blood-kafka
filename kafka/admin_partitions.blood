@@ -1,28 +1,29 @@
 /// Partitions: their records, leaders, replicas and directories.
 namespace kafka.admin
 
-priv fn named(tp: kafka.cluster.TopicPartition) -> str { "${tp.topic}-${tp.partition}" }
+priv fn named(tp: kafka.TopicPartition) -> str { "${tp.topic}-${tp.partition}" }
 
-priv fn no_partition_result(answer: Answer, tp: kafka.cluster.TopicPartition) -> str {
+priv fn no_partition_result(answer: Answer, tp: kafka.TopicPartition) -> str {
     "The response from broker ${answer.node.id} did not contain a result for topic partition ${named(tp)}"
 }
 
 /// Deletes the records before an offset of each partition; -1 stands for the end. Gives the first offsets that are left.
-pub fn delete_records(before: std.OrderedMap<kafka.cluster.TopicPartition, i64>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<i64, kafka.Error>> needs { Admin } {
-    let time = timeout_ms ?? Admin.limits().default_timeout_ms
+pub fn delete_records(ends: [(kafka.TopicPartition, i64)], timeout_ms: Option<i64> = .None) -> Results<kafka.TopicPartition, i64> needs { Admin } {
+    let before = kafka.ordered(ends)
+    let time = time_of(timeout_ms)
     run(job("deleteRecords", timeout_ms, "DELETE_RECORDS"), before.keys(), { tp => .Leader(tp.clone()) }, { peer, tps => try {
         peer.ask(Rpc.of(kafka.messages.DeleteRecordsRequest.API, "DELETE_RECORDS"), { _ => .Ok(kafka.messages.DeleteRecordsRequest {
             timeout_ms: time
             topics: by_topic(tps).map({ t => kafka.messages.DeleteRecordsRequest.DeleteRecordsTopic {
                 name: t.0.clone(), partitions: t.1.map({ p => kafka.messages.DeleteRecordsRequest.DeleteRecordsPartition {
-                    partition_index: p, offset: before.get_cloned(kafka.cluster.TopicPartition { topic: t.0.clone(), partition: p }) ?? -1
+                    partition_index: p, offset: before.get_cloned(kafka.TopicPartition { topic: t.0.clone(), partition: p }) ?? -1
                 } })
             } })
         }) })?
     } }, { answer, tps, mut out => try {
         for t in answer.read<kafka.messages.DeleteRecordsResponse>()?.topics {
             for p in t.partitions {
-                let tp = kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
+                let tp = kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
                 match kafka.error_of(p.error_code) {
                     .None => out.done(tp, p.low_watermark)
                     .Some(e) => if e.kind.is_invalid_metadata() { out.moved(tp) } else if e.kind.is_retriable() { out.again(tp) } else { out.fail(tp, e) }
@@ -60,35 +61,30 @@ priv fn OffsetSpec.oldest(s: OffsetSpec) -> i16 {
     match s { .EarliestPendingUpload => 11, .LatestTiered => 9, .EarliestLocal => 8, .MaxTimestamp => 7, _ => 1 }
 }
 
-@derive(Eq, Show)
-pub struct FoundOffset {
-    /// -1 if there is no such record, like the time.
-    pub offset: i64
-    pub timestamp: i64
-    pub leader_epoch: Option<i32>
-}
-
 pub struct ListOffsetsOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// Goes only up to the first transaction that is still open.
     pub read_committed: bool = false
 }
 
-pub fn list_offsets(wanted: std.OrderedMap<kafka.cluster.TopicPartition, OffsetSpec>, options: ListOffsetsOptions = ListOffsetsOptions {}) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<FoundOffset, kafka.Error>> needs { Admin } {
+/// Looks offsets up: `list_offsets([(kafka.partition("orders", 0), .Latest)])`.
+pub fn list_offsets(asked: [(kafka.TopicPartition, OffsetSpec)], options: ListOffsetsOptions = ListOffsetsOptions {}) -> Results<kafka.TopicPartition, kafka.FoundOffset> needs { Admin } {
     let work = job("listOffsets", options.timeout_ms, "LIST_OFFSETS")
     work.waits_for_topics = false
-    let time = options.timeout_ms ?? Admin.limits().default_timeout_ms
+    let wanted = kafka.ordered(asked)
+    let time = time_of(options.timeout_ms)
     let results = find_offsets(work, wanted.keys(), wanted, options.read_committed, time)
     // A broker that does not know the latest time can still answer the rest of the request.
     let has_max = wanted.entries().any({ one => one.1 == .MaxTimestamp })
     if !has_max { return results }
-    let left = wanted.keys().filter({ tp => wanted.get_cloned(tp) != .Some(.MaxTimestamp) && results.get_cloned(tp) is .Some(.Err(e)) && e.kind.is_a(.UnsupportedVersion) })
+    let left = wanted.keys().filter({ tp => wanted.get_cloned(tp) != .Some(.MaxTimestamp) && results.find(tp) is .Some(.Err(e)) && e.kind.is_a(.UnsupportedVersion) })
     if left.len() == 0 { return results }
-    for (tp, one) in find_offsets(work, left, wanted, options.read_committed, time).entries() { results.insert(tp.clone(), one.clone()) }
-    results
+    let all = results.map
+    for (tp, one) in find_offsets(work, left, wanted, options.read_committed, time).entries() { all.insert(tp.clone(), one.clone()) }
+    Results.of(all)
 }
 
-priv fn find_offsets(work: Job, tps: [kafka.cluster.TopicPartition], wanted: std.OrderedMap<kafka.cluster.TopicPartition, OffsetSpec>, read_committed: bool, timeout_ms: i32) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<FoundOffset, kafka.Error>> needs { Admin } {
+priv fn find_offsets(work: Job, tps: [kafka.TopicPartition], wanted: std.OrderedMap<kafka.TopicPartition, OffsetSpec>, read_committed: bool, timeout_ms: i32) -> Results<kafka.TopicPartition, kafka.FoundOffset> needs { Admin } {
     run(work, tps, { tp => .Leader(tp.clone()) }, { peer, tps => try {
         let oldest: i16 = if read_committed { 2 } else { 1 }
         for tp in tps { oldest = std.num.max<i16>(oldest, (wanted.get_cloned(tp) ?? OffsetSpec.Latest).oldest()) }
@@ -96,16 +92,16 @@ priv fn find_offsets(work: Job, tps: [kafka.cluster.TopicPartition], wanted: std
             replica_id: -1, isolation_level: if read_committed { 1 } else { 0 }, timeout_ms
             topics: by_topic(tps).map({ t => kafka.messages.ListOffsetsRequest.ListOffsetsTopic {
                 name: t.0.clone(), partitions: t.1.map({ p => kafka.messages.ListOffsetsRequest.ListOffsetsPartition {
-                    partition_index: p, timestamp: (wanted.get_cloned(kafka.cluster.TopicPartition { topic: t.0.clone(), partition: p }) ?? OffsetSpec.Latest).time()
+                    partition_index: p, timestamp: (wanted.get_cloned(kafka.TopicPartition { topic: t.0.clone(), partition: p }) ?? OffsetSpec.Latest).time()
                 } })
             } })
         }) })?
     } }, { answer, tps, mut out => try {
         for t in answer.read<kafka.messages.ListOffsetsResponse>()?.topics {
             for p in t.partitions {
-                let tp = kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
+                let tp = kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
                 match kafka.error_of(p.error_code) {
-                    .None => out.done(tp, FoundOffset { offset: p.offset, timestamp: p.timestamp, leader_epoch: if p.leader_epoch == -1 { .None } else { .Some(p.leader_epoch) } })
+                    .None => out.done(tp, kafka.FoundOffset { offset: p.offset, timestamp: p.timestamp, leader_epoch: if p.leader_epoch == -1 { .None } else { .Some(p.leader_epoch) } })
                     .Some(e) => if e.kind == .NotLeaderOrFollower || e.kind == .LeaderNotAvailable { out.moved(tp) } else if e.kind.is_retriable() { out.again(tp) } else { out.fail(tp, e) }
                 }
             }
@@ -126,12 +122,12 @@ pub struct ProducerState {
 }
 
 pub struct DescribeProducersOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     /// Asks this broker and not the leaders.
     pub broker: Option<i32> = .None
 }
 
-pub fn describe_producers(tps: [kafka.cluster.TopicPartition], options: DescribeProducersOptions = DescribeProducersOptions {}) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<Vec<ProducerState>, kafka.Error>> needs { Admin } {
+pub fn describe_producers(tps: [kafka.TopicPartition], options: DescribeProducersOptions = DescribeProducersOptions {}) -> Results<kafka.TopicPartition, Vec<ProducerState>> needs { Admin } {
     run(job("describeProducers", options.timeout_ms, "DESCRIBE_PRODUCERS"), tps, { tp => if options.broker is .Some(id) { .At(.Broker(id)) } else { .Leader(tp.clone()) } }, { peer, tps => try {
         peer.ask(Rpc.of(kafka.messages.DescribeProducersRequest.API, "DESCRIBE_PRODUCERS"), { _ => .Ok(kafka.messages.DescribeProducersRequest {
             topics: by_topic(tps).map({ t => kafka.messages.DescribeProducersRequest.TopicRequest { name: t.0.clone(), partition_indexes: t.1.clone() } })
@@ -139,7 +135,7 @@ pub fn describe_producers(tps: [kafka.cluster.TopicPartition], options: Describe
     } }, { answer, _, mut out => try {
         for t in answer.read<kafka.messages.DescribeProducersResponse>()?.topics {
             for p in t.partitions {
-                let tp = kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
+                let tp = kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }
                 let name = named(tp)
                 let failed = "Failed to describe active producers for partition $name"
                 let why = match p.error_code {
@@ -173,7 +169,7 @@ priv fn known_message(code: i16) -> str { if kafka.error_of(code) is .Some(e) { 
 
 /// A transaction of one partition that nobody will end.
 pub struct AbortTransactionSpec {
-    pub tp: kafka.cluster.TopicPartition
+    pub at: kafka.TopicPartition
     pub producer_id: i64
     pub producer_epoch: i16
     pub coordinator_epoch: i32
@@ -181,32 +177,32 @@ pub struct AbortTransactionSpec {
 
 impl Show for AbortTransactionSpec {
     fn show(s: AbortTransactionSpec, mut out: str) {
-        out.push("AbortTransactionSpec(topicPartition=${named(s.tp)}, producerId=${s.producer_id}, producerEpoch=${s.producer_epoch}, coordinatorEpoch=${s.coordinator_epoch})")
+        out.push("AbortTransactionSpec(topicPartition=${named(s.at)}, producerId=${s.producer_id}, producerEpoch=${s.producer_epoch}, coordinatorEpoch=${s.coordinator_epoch})")
     }
 }
 
-pub fn abort_transaction(spec: AbortTransactionSpec, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
-    let done = run<kafka.cluster.TopicPartition, ()>(job("abortTransaction", timeout_ms, "WRITE_TXN_MARKERS"), [spec.tp.clone()], { tp => .Leader(tp.clone()) }, { peer, _ => try {
+pub fn abort_transaction(spec: AbortTransactionSpec, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
+    let done = run<kafka.TopicPartition, ()>(job("abortTransaction", timeout_ms, "WRITE_TXN_MARKERS"), [spec.at.clone()], { tp => .Leader(tp.clone()) }, { peer, _ => try {
         peer.ask(Rpc.of(kafka.messages.WriteTxnMarkersRequest.API, "WRITE_TXN_MARKERS"), { _ => .Ok(kafka.messages.WriteTxnMarkersRequest { markers: [
             kafka.messages.WriteTxnMarkersRequest.WritableTxnMarker {
                 producer_id: spec.producer_id, producer_epoch: spec.producer_epoch, coordinator_epoch: spec.coordinator_epoch, transaction_result: false
-                topics: [kafka.messages.WriteTxnMarkersRequest.WritableTxnMarkerTopic { name: spec.tp.topic.clone(), partition_indexes: [spec.tp.partition] }]
+                topics: [kafka.messages.WriteTxnMarkersRequest.WritableTxnMarkerTopic { name: spec.at.topic.clone(), partition_indexes: [spec.at.partition] }]
             }
         ] }) })?
     } }, { answer, _, mut out => try {
         let markers = answer.read<kafka.messages.WriteTxnMarkersResponse>()?.markers
-        let code = marker_code(markers, spec) catch { e => return .Ok(out.fail(spec.tp, e)) }
+        let code = marker_code(markers, spec) catch { e => return .Ok(out.fail(spec.at, e)) }
         let failed = "WriteTxnMarkers request with $spec failed"
         match code {
-            0 => out.done(spec.tp, ())
-            3 | 6 | 8 | 9 => out.moved(spec.tp)
-            31 => out.fail(spec.tp, error_or_unknown(code, "$failed due to cluster authorization error"))
-            47 => out.fail(spec.tp, error_or_unknown(code, "$failed due an invalid producer epoch"))
-            52 => out.fail(spec.tp, error_or_unknown(code, "$failed since the provided coordinator epoch ${spec.coordinator_epoch} has been fenced by the active coordinator"))
-            _ => out.fail(spec.tp, error_or_unknown(code, "$failed due to unexpected error: ${known_message(code)}"))
+            0 => out.done(spec.at, ())
+            3 | 6 | 8 | 9 => out.moved(spec.at)
+            31 => out.fail(spec.at, error_or_unknown(code, "$failed due to cluster authorization error"))
+            47 => out.fail(spec.at, error_or_unknown(code, "$failed due an invalid producer epoch"))
+            52 => out.fail(spec.at, error_or_unknown(code, "$failed since the provided coordinator epoch ${spec.coordinator_epoch} has been fenced by the active coordinator"))
+            _ => out.fail(spec.at, error_or_unknown(code, "$failed due to unexpected error: ${known_message(code)}"))
         }
     } })
-    match done.get_cloned(spec.tp) { .Some(one) => one?, .None => {} }
+    done.get(spec.at)?
 }
 
 /// What the answer says about the one partition that it was asked for.
@@ -214,10 +210,10 @@ priv fn marker_code(markers: [kafka.messages.WriteTxnMarkersResponse.WritableTxn
     let odd = "WriteTxnMarkers response included unexpected"
     if markers.len() != 1 || markers[0].producer_id != spec.producer_id { fail kafka.Error { kind: .Kafka, message: "$odd marker entries: ${markers.len()}(expected to find exactly one entry with producerId ${spec.producer_id})" } }
     let topics = markers[0].topics
-    if topics.len() != 1 || topics[0].name != spec.tp.topic { fail kafka.Error { kind: .Kafka, message: "$odd topic entries: ${topics.len()}(expected to find exactly one entry with topic partition ${named(spec.tp)})" } }
+    if topics.len() != 1 || topics[0].name != spec.at.topic { fail kafka.Error { kind: .Kafka, message: "$odd topic entries: ${topics.len()}(expected to find exactly one entry with topic partition ${named(spec.at)})" } }
     let partitions = topics[0].partitions
-    if partitions.len() != 1 || partitions[0].partition_index != spec.tp.partition {
-        fail kafka.Error { kind: .Kafka, message: "$odd partition entries for topic ${spec.tp.topic}: ${partitions.len()}(expected to find exactly one entry with partition ${spec.tp.partition})" }
+    if partitions.len() != 1 || partitions[0].partition_index != spec.at.partition {
+        fail kafka.Error { kind: .Kafka, message: "$odd partition entries for topic ${spec.at.topic}: ${partitions.len()}(expected to find exactly one entry with partition ${spec.at.partition})" }
     }
     partitions[0].error_code
 }
@@ -226,8 +222,8 @@ priv fn marker_code(markers: [kafka.messages.WriteTxnMarkersResponse.WritableTxn
 pub enum Election { Preferred, Unclean }
 
 /// Chooses new leaders, for all partitions if none are named. A partition without a result needed none.
-pub fn elect_leaders(kind: Election, tps: Option<Vec<kafka.cluster.TopicPartition>>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
-    let done = run_one<Result<std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>>, kafka.Error>>(job("electLeaders", timeout_ms), .Controller, { peer => try {
+pub fn elect_leaders(kind: Election = .Preferred, tps: Option<Vec<kafka.TopicPartition>> = .None, timeout_ms: Option<i64> = .None) -> Results<kafka.TopicPartition, ()> needs { Admin } fails { kafka.Error } {
+    let done = run_one<Result<Results<kafka.TopicPartition, ()>, kafka.Error>>(job("electLeaders", timeout_ms), .Controller, { peer => try {
         peer.ask(Rpc.of(kafka.messages.ElectLeadersRequest.API, "ELECT_LEADERS"), { version => try {
             if kind != .Preferred { need_version(version, 1, "UNCLEAN", "ELECT_LEADERS")? }
             let topics: Option<Vec<kafka.messages.ElectLeadersRequest.TopicPartitions>> = .None
@@ -238,22 +234,31 @@ pub fn elect_leaders(kind: Election, tps: Option<Vec<kafka.cluster.TopicPartitio
         let got = answer.read<kafka.messages.ElectLeadersResponse>()?
         // Java gives this error to its caller too, and does not look for the controller again.
         if kafka.error_of(got.error_code) is .Some(e) { return .Ok(.Err(e)) }
-        let results: std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
+        let results: std.OrderedMap<kafka.TopicPartition, Result<(), kafka.Error>> = std.OrderedMap.new()
         for t in got.replica_election_results {
-            for p in t.partition_result { results.insert(kafka.cluster.TopicPartition { topic: t.topic.clone(), partition: p.partition_id }, match kafka.error_with(p.error_code, p.error_message) { .Some(e) => .Err(e), .None => .Ok(()) }) }
+            for p in t.partition_result { results.insert(kafka.TopicPartition { topic: t.topic.clone(), partition: p.partition_id }, match kafka.error_with(p.error_code, p.error_message) { .Some(e) => .Err(e), .None => .Ok(()) }) }
         }
-        .Ok(results)
+        .Ok(Results.of(results))
     } })?
     done?
 }
 
 pub struct ReassignOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     pub allow_replication_factor_change: bool = true
 }
 
-/// Moves partitions to other brokers. A partition without brokers stops moving.
-pub fn alter_partition_reassignments(wanted: std.OrderedMap<kafka.cluster.TopicPartition, Option<Vec<i32>>>, options: ReassignOptions = ReassignOptions {}) -> std.OrderedMap<kafka.cluster.TopicPartition, Result<(), kafka.Error>> needs { Admin } {
+/// Where the replicas of a partition go.
+@derive(Eq, Show)
+pub enum Reassign {
+    To { brokers: Vec<i32> }
+    /// Ends a move that has not ended yet.
+    Cancel
+}
+
+/// Moves partitions to other brokers: `alter_partition_reassignments([(kafka.partition("orders", 0), .To([1, 2]))])`.
+pub fn alter_partition_reassignments(moves: [(kafka.TopicPartition, Reassign)], options: ReassignOptions = ReassignOptions {}) -> Results<kafka.TopicPartition, ()> needs { Admin } {
+    let wanted = kafka.ordered(moves)
     let work = job("alterPartitionReassignments", options.timeout_ms)
     work.on_controllers = true
     run(work, wanted.keys(), { tp => if bad_partition(tp) is .Some(e) { .Nowhere(e) } else { .At(.Controller) } }, { peer, tps => try {
@@ -261,7 +266,7 @@ pub fn alter_partition_reassignments(wanted: std.OrderedMap<kafka.cluster.TopicP
             timeout_ms: peer.timeout_ms, allow_replication_factor_change: options.allow_replication_factor_change
             topics: by_topic(tps).map({ t => kafka.messages.AlterPartitionReassignmentsRequest.ReassignableTopic {
                 name: t.0.clone(), partitions: t.1.map({ p => kafka.messages.AlterPartitionReassignmentsRequest.ReassignablePartition {
-                    partition_index: p, replicas: wanted.get_cloned(kafka.cluster.TopicPartition { topic: t.0.clone(), partition: p }) ?? .None
+                    partition_index: p, replicas: if wanted.get_cloned(kafka.partition(t.0, p)) is .Some(.To(brokers)) { .Some(brokers) } else { .None }
                 } })
             } })
         }) })?
@@ -281,7 +286,7 @@ pub fn alter_partition_reassignments(wanted: std.OrderedMap<kafka.cluster.TopicP
             for t in got.responses {
                 for p in t.partitions {
                     let (code, message) = if got.error_code != 0 { (got.error_code, got.error_message.clone()) } else { (p.error_code, p.error_message.clone()) }
-                    out.settle(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, code, message, false, ())
+                    out.settle(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, code, message, false, ())
                 }
             }
         }
@@ -289,7 +294,7 @@ pub fn alter_partition_reassignments(wanted: std.OrderedMap<kafka.cluster.TopicP
     } })
 }
 
-priv fn bad_partition(tp: kafka.cluster.TopicPartition) -> Option<kafka.Error> {
+priv fn bad_partition(tp: kafka.TopicPartition) -> Option<kafka.Error> {
     if tp.topic.is_empty() { return .Some(bad_topic("name", tp.topic)) }
     if tp.partition < 0 { return .Some(kafka.Error { kind: .InvalidTopic, message: "The given partition index ${tp.partition} is not valid." }) }
     .None
@@ -299,7 +304,7 @@ priv fn bad_partition(tp: kafka.cluster.TopicPartition) -> Option<kafka.Error> {
 pub struct Reassignment { pub replicas: Vec<i32>, pub adding: Vec<i32>, pub removing: Vec<i32> }
 
 /// The partitions that are moving, of the given ones or of all.
-pub fn list_partition_reassignments(tps: Option<Vec<kafka.cluster.TopicPartition>>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<kafka.cluster.TopicPartition, Reassignment> needs { Admin } fails { kafka.Error } {
+pub fn list_partition_reassignments(tps: Option<Vec<kafka.TopicPartition>> = .None, timeout_ms: Option<i64> = .None) -> std.OrderedMap<kafka.TopicPartition, Reassignment> needs { Admin } fails { kafka.Error } {
     for tp in tps ?? [] { if bad_partition(tp) is .Some(e) { fail e } }
     let work = job("listPartitionReassignments", timeout_ms)
     work.on_controllers = true
@@ -313,10 +318,10 @@ pub fn list_partition_reassignments(tps: Option<Vec<kafka.cluster.TopicPartition
         let got = answer.read<kafka.messages.ListPartitionReassignmentsResponse>()?
         answer.check_controller(got.error_code)?
         check(got.error_code, got.error_message)?
-        let found: std.OrderedMap<kafka.cluster.TopicPartition, Reassignment> = std.OrderedMap.new()
+        let found: std.OrderedMap<kafka.TopicPartition, Reassignment> = std.OrderedMap.new()
         for t in got.topics {
             for p in t.partitions {
-                found.insert(kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, Reassignment { replicas: p.replicas.clone(), adding: p.adding_replicas.clone(), removing: p.removing_replicas.clone() })
+                found.insert(kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, Reassignment { replicas: p.replicas.clone(), adding: p.adding_replicas.clone(), removing: p.removing_replicas.clone() })
             }
         }
         found
@@ -331,13 +336,14 @@ impl Show for Replica {
     fn show(r: Replica, mut out: str) { out.push("${r.topic}-${r.partition}-${r.broker}") }
 }
 
-priv fn Replica.tp(r: Replica) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: r.topic.clone(), partition: r.partition } }
+priv fn Replica.tp(r: Replica) -> kafka.TopicPartition { kafka.TopicPartition { topic: r.topic.clone(), partition: r.partition } }
 
 /// Moves replicas to other directories of their brokers.
-pub fn alter_replica_log_dirs(wanted: std.OrderedMap<Replica, str>, timeout_ms: Option<i32> = .None) -> std.OrderedMap<Replica, Result<(), kafka.Error>> needs { Admin } {
+pub fn alter_replica_log_dirs(moves: [(Replica, str)], timeout_ms: Option<i64> = .None) -> Results<Replica, ()> needs { Admin } {
+    let wanted = kafka.ordered(moves)
     run(job("alterReplicaLogDirs", timeout_ms), wanted.keys(), { r => .At(.Broker(r.broker)) }, { peer, replicas => try {
         peer.ask(Rpc.of(kafka.messages.AlterReplicaLogDirsRequest.API, "ALTER_REPLICA_LOG_DIRS"), { _ =>
-            let dirs: std.OrderedMap<str, Vec<kafka.cluster.TopicPartition>> = std.OrderedMap.new()
+            let dirs: std.OrderedMap<str, Vec<kafka.TopicPartition>> = std.OrderedMap.new()
             for r in replicas {
                 let path = wanted.get_cloned(r) ?? ""
                 let tps = dirs.remove(path) ?? []
@@ -358,7 +364,7 @@ pub fn alter_replica_log_dirs(wanted: std.OrderedMap<Replica, str>, timeout_ms: 
 
 @derive(Eq, Show)
 pub struct ReplicaInfo {
-    pub tp: kafka.cluster.TopicPartition
+    pub at: kafka.TopicPartition
     pub size: i64
     pub offset_lag: i64
     /// Whether this copy is still on its way into the directory.
@@ -379,7 +385,7 @@ priv fn log_dirs(got: kafka.messages.DescribeLogDirsResponse) -> Vec<LogDir> {
     got.results.map({ d =>
         let replicas: Vec<ReplicaInfo> = []
         for t in d.topics {
-            for p in t.partitions { replicas.push(ReplicaInfo { tp: kafka.cluster.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, size: p.partition_size, offset_lag: p.offset_lag, is_future: p.is_future_key }) }
+            for p in t.partitions { replicas.push(ReplicaInfo { at: kafka.TopicPartition { topic: t.name.clone(), partition: p.partition_index }, size: p.partition_size, offset_lag: p.offset_lag, is_future: p.is_future_key }) }
         }
         LogDir {
             path: d.log_dir.clone(), error: kafka.error_of(d.error_code), replicas, is_cordoned: d.is_cordoned
@@ -388,7 +394,7 @@ priv fn log_dirs(got: kafka.messages.DescribeLogDirsResponse) -> Vec<LogDir> {
     })
 }
 
-pub fn describe_log_dirs(brokers: [i32], timeout_ms: Option<i32> = .None) -> std.OrderedMap<i32, Result<Vec<LogDir>, kafka.Error>> needs { Admin } {
+pub fn describe_log_dirs(brokers: [i32], timeout_ms: Option<i64> = .None) -> Results<i32, Vec<LogDir>> needs { Admin } {
     run(job("describeLogDirs", timeout_ms), brokers, { id => .At(.Broker(id)) }, { peer, _ => try {
         peer.ask(Rpc.of(kafka.messages.DescribeLogDirsRequest.API, "DESCRIBE_LOG_DIRS"), { _ => .Ok(kafka.messages.DescribeLogDirsRequest { topics: .None }) })?
     } }, { answer, brokers, mut out => try {
@@ -408,13 +414,13 @@ pub struct ReplicaDirs {
     pub future_offset_lag: i64 = -1
 }
 
-pub fn describe_replica_log_dirs(replicas: [Replica], timeout_ms: Option<i32> = .None) -> std.OrderedMap<Replica, Result<ReplicaDirs, kafka.Error>> needs { Admin } {
+pub fn describe_replica_log_dirs(replicas: [Replica], timeout_ms: Option<i64> = .None) -> Results<Replica, ReplicaDirs> needs { Admin } {
     run(job("describeReplicaLogDirs", timeout_ms), replicas, { r => .At(.Broker(r.broker)) }, { peer, replicas => try {
         peer.ask(Rpc.of(kafka.messages.DescribeLogDirsRequest.API, "DESCRIBE_LOG_DIRS"), { _ => .Ok(kafka.messages.DescribeLogDirsRequest {
             topics: .Some(by_topic(replicas.to_vec().map({ r => r.tp() })).map({ t => kafka.messages.DescribeLogDirsRequest.DescribableLogDirTopic { topic: t.0.clone(), partitions: t.1.clone() } }))
         }) })?
     } }, { answer, replicas, mut out => try {
-        let found: std.Map<kafka.cluster.TopicPartition, ReplicaDirs> = std.Map.new()
+        let found: std.Map<kafka.TopicPartition, ReplicaDirs> = std.Map.new()
         for d in log_dirs(answer.read<kafka.messages.DescribeLogDirsResponse>()?) {
             if d.error is .Some(e) {
                 if e.kind == .KafkaStorage { continue }
@@ -423,7 +429,7 @@ pub fn describe_replica_log_dirs(replicas: [Replica], timeout_ms: Option<i32> = 
                 return .Ok(())
             }
             for one in d.replicas {
-                let dirs = found.get_cloned(one.tp) ?? ReplicaDirs {}
+                let dirs = found.get_cloned(one.at) ?? ReplicaDirs {}
                 if one.is_future {
                     dirs.future = .Some(d.path.clone())
                     dirs.future_offset_lag = one.offset_lag
@@ -431,7 +437,7 @@ pub fn describe_replica_log_dirs(replicas: [Replica], timeout_ms: Option<i32> = 
                     dirs.current = .Some(d.path.clone())
                     dirs.current_offset_lag = one.offset_lag
                 }
-                let _ = found.insert(one.tp.clone(), dirs)
+                let _ = found.insert(one.at.clone(), dirs)
             }
         }
         for r in replicas { out.done(r, found.get_cloned(r.tp()) ?? ReplicaDirs {}) }

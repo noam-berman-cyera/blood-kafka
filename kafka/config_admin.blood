@@ -1,0 +1,77 @@
+/// The settings of an admin client.
+namespace kafka.admin
+
+/// What an admin client can be told. Each field has the name of its setting in Kafka with `_` for `.`, and Kafka's default.
+/// A field that has its default counts as not set, as in Java, where some settings follow others.
+pub struct Config {
+    /// The addresses of some brokers, such as `["localhost:9092"]`; the client finds the others.
+    pub bootstrap_servers: Vec<str> = []
+    /// Or the addresses of some controllers. Only some operations work with these.
+    pub bootstrap_controllers: Vec<str> = []
+    pub security: kafka.Security = .Plaintext
+    /// The name of this client in logs and metrics of the brokers. Empty for one with a number.
+    pub client_id: str = ""
+    pub metadata_max_age_ms: i64 = 300_000
+    pub reconnect_backoff_ms: i64 = 50
+    pub reconnect_backoff_max_ms: i64 = 1_000
+    pub retry_backoff_ms: i64 = 100
+    pub retry_backoff_max_ms: i64 = 1_000
+    pub bootstrap_resolve_timeout_ms: i64 = 0
+    /// Sends metrics to brokers that ask for them.
+    pub enable_metrics_push: bool = false
+    /// How long to wait for one answer of a broker.
+    pub request_timeout_ms: i64 = 30_000
+    pub socket_connection_setup_timeout_ms: i64 = 10_000
+    pub socket_connection_setup_timeout_max_ms: i64 = 30_000
+    pub connections_max_idle_ms: i64 = 300_000
+    /// How often to try again; the time limits usually end it earlier.
+    pub retries: i32 = 2_147_483_647
+    /// How long a call may take that does not say so itself.
+    pub default_api_timeout_ms: i64 = 60_000
+    pub metrics_sample_window_ms: i64 = 30_000
+    pub metrics_num_samples: i32 = 2
+    pub metrics_recording_level: kafka.RecordingLevel = .Info
+    pub client_dns_lookup: kafka.DnsLookup = .UseAllDnsIps
+    pub metadata_recovery_strategy: kafka.MetadataRecovery = .Rebootstrap
+    pub metadata_recovery_rebootstrap_trigger_ms: i64 = 300_000
+    pub metadata_cluster_check_enable: bool = true
+    /// Settings by their names in Kafka, as in a properties file. They win over the fields.
+    pub properties: Vec<(str, str)> = []
+}
+
+/// A client with these settings by their names in Kafka and nothing else.
+pub fn Config.of(properties: [(str, str)]) -> Config { Config { properties: properties.to_vec() } }
+
+/// What is set, by the names in Kafka.
+pub fn Config.settings(c: Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if c.bootstrap_servers.len() > 0 { out.push(("bootstrap.servers", std.text.join(c.bootstrap_servers, ","))) }
+    if c.bootstrap_controllers.len() > 0 { out.push(("bootstrap.controllers", std.text.join(c.bootstrap_controllers, ","))) }
+    out.append_move(c.security.settings())
+    if !c.client_id.is_empty() { out.push(("client.id", c.client_id.clone())) }
+    if c.metadata_max_age_ms != 300_000 { out.push(("metadata.max.age.ms", "${c.metadata_max_age_ms}")) }
+    if c.reconnect_backoff_ms != 50 { out.push(("reconnect.backoff.ms", "${c.reconnect_backoff_ms}")) }
+    if c.reconnect_backoff_max_ms != 1_000 { out.push(("reconnect.backoff.max.ms", "${c.reconnect_backoff_max_ms}")) }
+    if c.retry_backoff_ms != 100 { out.push(("retry.backoff.ms", "${c.retry_backoff_ms}")) }
+    if c.retry_backoff_max_ms != 1_000 { out.push(("retry.backoff.max.ms", "${c.retry_backoff_max_ms}")) }
+    if c.bootstrap_resolve_timeout_ms != 0 { out.push(("bootstrap.resolve.timeout.ms", "${c.bootstrap_resolve_timeout_ms}")) }
+    if c.enable_metrics_push { out.push(("enable.metrics.push", "${c.enable_metrics_push}")) }
+    if c.request_timeout_ms != 30_000 { out.push(("request.timeout.ms", "${c.request_timeout_ms}")) }
+    if c.socket_connection_setup_timeout_ms != 10_000 { out.push(("socket.connection.setup.timeout.ms", "${c.socket_connection_setup_timeout_ms}")) }
+    if c.socket_connection_setup_timeout_max_ms != 30_000 { out.push(("socket.connection.setup.timeout.max.ms", "${c.socket_connection_setup_timeout_max_ms}")) }
+    if c.connections_max_idle_ms != 300_000 { out.push(("connections.max.idle.ms", "${c.connections_max_idle_ms}")) }
+    if c.retries != 2_147_483_647 { out.push(("retries", "${c.retries}")) }
+    if c.default_api_timeout_ms != 60_000 { out.push(("default.api.timeout.ms", "${c.default_api_timeout_ms}")) }
+    if c.metrics_sample_window_ms != 30_000 { out.push(("metrics.sample.window.ms", "${c.metrics_sample_window_ms}")) }
+    if c.metrics_num_samples != 2 { out.push(("metrics.num.samples", "${c.metrics_num_samples}")) }
+    if c.metrics_recording_level != .Info { out.push(("metrics.recording.level", c.metrics_recording_level.setting())) }
+    if c.client_dns_lookup != .UseAllDnsIps { out.push(("client.dns.lookup", c.client_dns_lookup.setting())) }
+    if c.metadata_recovery_strategy != .Rebootstrap { out.push(("metadata.recovery.strategy", c.metadata_recovery_strategy.setting())) }
+    if c.metadata_recovery_rebootstrap_trigger_ms != 300_000 { out.push(("metadata.recovery.rebootstrap.trigger.ms", "${c.metadata_recovery_rebootstrap_trigger_ms}")) }
+    if !c.metadata_cluster_check_enable { out.push(("metadata.cluster.check.enable", "${c.metadata_cluster_check_enable}")) }
+    for (name, value) in c.properties {
+        out.retain({ one => one.0 != name })
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}

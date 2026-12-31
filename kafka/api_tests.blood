@@ -1,0 +1,254 @@
+/// What the client offers a program beyond single calls: blocks, hooks and results, over a cluster in memory.
+namespace kafka.api_tests
+
+priv fn said(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> { std.sync.Shared.with_mutex(notes, { mut all => all.clone() }) }
+
+layer Hears(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): kafka.Consumer needs { kafka.Consumer } {
+    fn rebalanced(change: kafka.consumer.Change) -> bool fails { kafka.Error } {
+        let line = match change {
+            .Subscribed => "subscribed"
+            .Assigned(partitions) => "assigned ${partitions.len()}"
+            .Revoked(partitions) => {
+                // The partitions still belong to this member, so the consumer can be used.
+                kafka.Consumer.commit()?
+                "revoked ${partitions.len()} at ${kafka.Consumer.position(partitions[0])?}"
+            }
+            .Lost(partitions) => "lost ${partitions.len()}"
+        }
+        std.sync.Shared.with_mutex(notes, { mut all => all.push(line) })
+        true
+    }
+    fn commit_ended(commit: kafka.consumer.Commit) fails { kafka.Error } {
+        if commit.id is .Some(id) { std.sync.Shared.with_mutex(notes, { mut all => all.push("commit $id of ${commit.offsets[0].1.offset} ${if commit.error is .None { "ok" } else { "failed" }}") }) }
+    }
+    ..
+}
+
+fn fill() needs { kafka.memory.Cluster, kafka.Host } fails { kafka.Error } {
+    kafka.memory.Cluster.create_topic("orders", 1)
+    kafka.memory.Cluster.with({ mut b => b.groups.heartbeat_ms = 50 })
+    provide { kafka.Producer.Memory(kafka.Producer.Config {}) } {
+        for i in 0i64..3 { let _ = kafka.Producer.write(kafka.record("orders", "k$i", i)?)? }
+    }
+}
+
+test "a layer around the consumer hears of partitions and commits, in both protocols" {
+    provide { kafka.openssl.Sys, kafka.Host } {
+        for protocol in [kafka.consumer.GroupProtocol.Classic, .Consumer] {
+            let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move notes)
+            provide { kafka.memory.Cluster.New(1) } {
+                fill()?
+                let config = kafka.Consumer.Config { group_id: "g", group_protocol: protocol, auto_offset_reset: .Earliest, enable_auto_commit: false }
+                provide { kafka.Consumer.Memory(config), Hears(notes) } {
+                    kafka.Consumer.subscribe_to("orders")?
+                    let got = kafka.Consumer.poll<str, i64>(10_000)?
+                    assert got.records.map({ r => r.value }) == [0, 1, 2] && got.records[0].key == "k0"
+                    let id = got.commit_later()?
+                    let until = kafka.net.now_ms() + 10_000
+                    while !said(notes).any({ line => line.starts_with("commit") }) && kafka.net.now_ms() < until { let _ = kafka.Consumer.poll<str, i64>(20)? }
+                    kafka.Consumer.close()?
+                    let heard = said(notes)
+                    assert heard == ["subscribed", "assigned 1", "commit $id of 3 ok", "revoked 1 at 3"]
+                }
+                assert kafka.memory.Cluster.committed("g", kafka.partition("orders", 0)) == .Some(3)
+            }
+        }
+    }
+}
+
+test "a record that cannot be read is in the error, and the consumer can skip it" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        fill()?
+        provide { kafka.Producer.Memory(kafka.Producer.Config {}) } {
+            let _ = kafka.Producer.write(kafka.record("orders", "bad", "seven")?.with_header("from", "me"))?
+            let _ = kafka.Producer.write(kafka.record("orders", "k4", 4i64)?)?
+        }
+        provide { kafka.Consumer.Memory(kafka.Consumer.Config { auto_offset_reset: .Earliest }) } {
+            kafka.Consumer.assign([kafka.partition("orders", 0)])?
+            assert kafka.Consumer.poll<str, i64>()?.len() == 3
+            let ended = try { let _ = kafka.Consumer.poll<str, i64>()?; kafka.Error { kind: .Kafka, message: "read" } } catch { e => e }
+            assert ended.kind == .RecordDeserialization
+            let .Some(bad) = ended.bad_record() else { assert false }
+            assert bad.at == kafka.partition("orders", 0) && bad.offset == 3 && bad.part == .Value
+            assert bad.key == .Some(std.bytes.of_str("bad")) && bad.value == .Some(std.bytes.of_str("seven")) && bad.headers[0].text() == .Some("me")
+            kafka.Consumer.skip(bad)?
+            assert kafka.Consumer.poll<str, i64>()?.records.map({ r => r.value }) == [4]
+        }
+    }
+}
+
+test "each gives every record until a waker ends it" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        fill()?
+        kafka.memory.Cluster.with({ mut b => b.shares.from_earliest = true })
+        provide { kafka.Consumer.Memory(kafka.Consumer.Config { auto_offset_reset: .Earliest }) } {
+            kafka.Consumer.assign([kafka.partition("orders", 0)])?
+            let waker = kafka.Consumer.waker()
+            defer kafka.consumer.Waker.release(move waker)
+            let seen: Vec<i64> = []
+            kafka.Consumer.each<str, i64> { r =>
+                seen.push(r.value)
+                if r.value == 2 { waker.wake() }
+            }?
+            assert seen == [0, 1, 2]
+        }
+        provide { kafka.ShareConsumer.Memory(kafka.ShareConsumer.Config { group_id: "s", share_acknowledgement_mode: .Explicit }) } {
+            kafka.ShareConsumer.subscribe_to("orders")?
+            let waker = kafka.ShareConsumer.waker()
+            defer kafka.share.Waker.release(move waker)
+            let seen: Vec<i64> = []
+            kafka.ShareConsumer.each<str, i64> { r =>
+                seen.push(r.value)
+                r.accept()?
+                if r.value == 2 { waker.wake() }
+            }?
+            assert seen == [0, 1, 2]
+        }
+    }
+}
+
+test "each stops at a failure of its block" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        fill()?
+        provide { kafka.Consumer.Memory(kafka.Consumer.Config { auto_offset_reset: .Earliest }) } {
+            kafka.Consumer.assign([kafka.partition("orders", 0)])?
+            let count = 0u64
+            let ended = try { kafka.Consumer.each<str, i64> { _ =>
+                count += 1
+                fail kafka.Error { kind: .IllegalState, message: "enough" }
+            }? }
+            assert ended is .Err(e) && e.message == "enough"
+            assert count == 1
+        }
+    }
+}
+
+fn values(topic: str) -> Vec<str> needs { kafka.memory.Cluster } { kafka.memory.Cluster.records(topic, 0).map({ r => str.from_utf8_lossy(r.value ?? []) }) }
+
+test "a transaction block commits at its end, and aborts when it fails" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        provide { kafka.Producer.Memory(kafka.Producer.Config { transactional_id: "t" }) } {
+            let count = kafka.Producer.transaction { =>
+                kafka.Producer.send(kafka.record("out", "a", "kept")?)?.forget()
+                1u64
+            }?
+            assert count == 1
+            let ended = try { kafka.Producer.transaction { =>
+                kafka.Producer.send(kafka.record("out", "a", "lost")?)?.forget()
+                fail kafka.Error { kind: .IllegalState, message: "no" }
+            }? }
+            assert ended is .Err(e) && e.message == "no"
+            kafka.Producer.transaction { => kafka.Producer.send(kafka.record("out", "a", "again")?)?.forget() }?
+        }
+        assert values("out") == ["kept", "again"]
+    }
+}
+
+test "what was read is done if and only if the transaction is committed" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        fill()?
+        let place = kafka.partition("orders", 0)
+        provide {
+            kafka.Producer.Memory(kafka.Producer.Config { transactional_id: "t" })
+            kafka.Consumer.Memory(kafka.Consumer.Config { group_id: "g", auto_offset_reset: .Earliest, enable_auto_commit: false })
+        } {
+            kafka.Consumer.subscribe_to("orders")?
+            let got = kafka.Consumer.poll<str, i64>(10_000)?
+            assert got.len() == 3
+            let ended = try { kafka.Producer.transaction { =>
+                got.commit_in_transaction()?
+                fail kafka.Error { kind: .IllegalState, message: "no" }
+            }? }
+            assert ended is .Err(_)
+            assert kafka.memory.Cluster.committed("g", place) == .None
+            kafka.Producer.transaction { => got.commit_in_transaction()? }?
+            assert kafka.memory.Cluster.committed("g", place) == .Some(3)
+        }
+    }
+}
+
+test "a cluster in memory fails as it is told" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        provide { kafka.Producer.Memory(kafka.Producer.Config {}) } {
+            kafka.memory.Cluster.fail_next(kafka.messages.ProduceRequest.API, .Code(87))
+            let ended = try { kafka.Producer.write(kafka.record("a", "k", "v")?)? }
+            assert ended is .Err(e) && e.kind == .InvalidRecord
+            assert kafka.Producer.write(kafka.record("a", "k", "v")?)?.offset == 0
+        }
+    }
+}
+
+test "results of several things: one, all, or what failed" {
+    let results = kafka.admin.Results.of(kafka.ordered<str, Result<i64, kafka.Error>>([
+        ("a", .Ok(1)), ("b", .Err(kafka.Error { kind: .TopicExists, message: "there" })), ("c", .Ok(3))
+    ]))
+    assert results.len() == 3 && results.get("a")? == 1 && results.get("c")? == 3
+    assert (try results.get("b")) is .Err(e) && e.kind == .TopicExists
+    assert (try results.get("d")) is .Err(e) && e.kind == .IllegalState
+    assert results.find("d").is_none()
+    assert (try results.all()) is .Err(e) && e.message == "there"
+    assert (try results.check()) is .Err(e) && e.message == "there"
+    assert results.failed().map({ one => one.0.clone() }) == ["b"]
+    let good = kafka.admin.Results.of(kafka.ordered<str, Result<i64, kafka.Error>>([("a", .Ok(1))]))
+    good.check()?
+    assert good.all()? == kafka.ordered([("a", 1i64)])
+}
+
+test "a resource with settings has the name of the protocol, and its settings can be looked up" {
+    let all: Vec<(kafka.admin.ConfigResource, str)> = [
+        (.Topic("t"), "TOPIC t"), (.Broker(3), "BROKER 3"), (.AllBrokers, "BROKER "), (.BrokerLogger(1), "BROKER_LOGGER 1"), (.ClientMetrics("m"), "CLIENT_METRICS m"), (.Group("g"), "GROUP g")
+    ]
+    for (resource, text) in all {
+        let words = text.split(" ")
+        assert "$resource" == "ConfigResource(type=${words[0]}, name='${words[1]}')"
+    }
+    let entry = kafka.admin.ConfigEntry { name: "retention.ms", value: .Some("5"), source: .DefaultConfig, is_sensitive: false, is_read_only: false }
+    let configs = kafka.admin.Configs { all: [entry.clone()] }
+    assert configs.value("retention.ms") == .Some("5") && configs.value("other") == .None && configs.entry("retention.ms") == .Some(entry)
+}
+
+test "a new topic is put together step by step" {
+    let topic = kafka.admin.NewTopic.of("orders").with_partitions(3).with_replication(2).with_config("cleanup.policy", "compact").with_config("retention.ms", "1")
+    assert topic.name == "orders" && topic.partitions == .Some(3) && topic.replication == .Some(2)
+    assert topic.configs == [("cleanup.policy", "compact"), ("retention.ms", "1")]
+}
+
+test "a metric can be looked up by its name" {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1), kafka.Producer.Memory(kafka.Producer.Config {}) } {
+        let _ = kafka.Producer.write(kafka.record("a", "k", "v")?)?
+        let metrics = kafka.Producer.metrics()
+        assert metrics.number("producer-metrics", "record-send-total") == .Some(1.0)
+        assert metrics.number("producer-metrics", "no-such-metric") == .None
+        assert metrics.group("producer-topic-metrics").all({ one => one.0.group == "producer-topic-metrics" }) && metrics.group("producer-topic-metrics").len() > 0
+    }
+}
+
+layer Greedy(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): kafka.Consumer needs { kafka.Consumer } {
+    fn rebalanced(change: kafka.consumer.Change) -> bool fails { kafka.Error } {
+        if change is .Assigned { .. } {
+            let polled = try { let _ = kafka.Consumer.poll<str, i64>(0)? }
+            let closed = try { kafka.Consumer.close()? }
+            for ended in [polled, closed] { if ended is .Err(e) { std.sync.Shared.with_mutex(notes, { mut all => all.push("$e") }) } }
+        }
+        true
+    }
+    ..
+}
+
+test "a hook can neither poll nor close, in both protocols" {
+    let refused = "IllegalStateException: The consumer cannot poll, subscribe, assign or close while `rebalanced` or `commit_ended` runs"
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.New(1) } {
+        fill()?
+        for (group, protocol) in [("a", kafka.consumer.GroupProtocol.Classic), ("b", .Consumer)] {
+            let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move notes)
+            provide { kafka.Consumer.Memory(kafka.Consumer.Config { group_id: group.clone(), group_protocol: protocol, auto_offset_reset: .Earliest }), Greedy(notes) } {
+                kafka.Consumer.subscribe_to("orders")?
+                assert kafka.Consumer.poll<str, i64>(10_000)?.len() == 3
+            }
+            let heard = said(notes)
+            assert heard == [refused.clone(), refused.clone()]
+        }
+    }
+}

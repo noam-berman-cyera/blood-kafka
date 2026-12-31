@@ -1,6 +1,6 @@
 namespace kafka.assign
 
-priv fn tp(topic: str, partition: i32) -> TopicPartition { TopicPartition { topic: topic.clone(), partition } }
+priv fn tp(topic: str, partition: i32) -> kafka.TopicPartition { kafka.TopicPartition { topic: topic.clone(), partition } }
 
 priv fn failure<T>(result: Result<T, kafka.Error>) -> Option<kafka.Kind> {
     match result { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
@@ -37,12 +37,12 @@ priv fn snapshot(rack: Option<str>, watched: Vec<str>, shape: Vec<Vec<Vec<u64>>>
 /// One cooperative assignment, right or wrong, and the result of the check.
 priv fn checked(mut d: kafka.javarandom.Dice) -> str {
     let count = 1 + d.below(4)
-    let owned: Vec<Vec<TopicPartition>> = Vec.filled(count, [])
+    let owned: Vec<Vec<kafka.TopicPartition>> = Vec.filled(count, [])
     for p in 0i32..6 { if d.one(2) { owned[d.below(count)].push(tp("t", p)) } }
     let names: Vec<str> = []
     for m in 0..count { if !d.one(9) { names.push("m$m") } }
     if d.one(20) { names.push("stranger") }
-    let given: Vec<Vec<TopicPartition>> = Vec.filled(names.len(), [])
+    let given: Vec<Vec<kafka.TopicPartition>> = Vec.filled(names.len(), [])
     if !names.is_empty() {
         for p in 0i32..6 {
             let owner = owned.find_index({ held => held.contains(tp("t", p)) })
@@ -134,7 +134,7 @@ priv layer Greedy: Assignors needs { Assignors } {
     fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
         if name != "greedy" { return Assignors.assign(name, topics, members)? }
         let all = [Assigned { member: m.id.clone(), assignment: Assignment { partitions: [] } } for m in members]
-        for p in topics[0].partitions { all[0].assignment.partitions.push(TopicPartition { topic: topics[0].name.clone(), partition: p.id }) }
+        for p in topics[0].partitions { all[0].assignment.partitions.push(kafka.TopicPartition { topic: topics[0].name.clone(), partition: p.id }) }
         all[0].assignment.partitions.push(tp("extra", 0))
         all
     }
@@ -159,14 +159,14 @@ test "a user's assignor works beside the built-in ones" {
         let led = lead("greedy", common_protocol(Assignors.offers())?, topics, members)?
         assert led.added == ["extra"] && led.unassigned == ["b"]
         for (id, bytes) in led.assignments {
-            let want: Vec<TopicPartition> = if id == "one" { [tp("a", 0), tp("a", 1), tp("extra", 0)] } else { [] }
+            let want: Vec<kafka.TopicPartition> = if id == "one" { [tp("a", 0), tp("a", 1), tp("extra", 0)] } else { [] }
             assert received(bytes)?.partitions == want
         }
 
         led = lead("range", .Some(Protocol.Eager), topics, members)?
         assert led.added.is_empty() && led.unassigned.is_empty()
         for (id, bytes) in led.assignments {
-            let want: Vec<TopicPartition> = if id == "one" { [tp("a", 0), tp("b", 0)] } else { [tp("a", 1)] }
+            let want: Vec<kafka.TopicPartition> = if id == "one" { [tp("a", 0), tp("b", 0)] } else { [tp("a", 1)] }
             assert received(bytes)?.partitions == want
         }
         assert failure(try { lead("nobody", .None, topics, members)? }) == .Some(kafka.Kind.IllegalState)

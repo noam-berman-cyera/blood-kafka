@@ -1,0 +1,48 @@
+/// The settings of a client that have a few possible values, with the text that Kafka has for each.
+namespace kafka
+
+@derive(Copy, Eq, Show)
+pub enum Acks {
+    /// Every replica that is in sync.
+    All
+    Leader
+    /// The brokers do not even answer, so nobody hears of a record that was lost.
+    None
+}
+
+pub fn Acks.setting(a: Acks) -> str { match a { .All => "all", .Leader => "1", .None => "0" } }
+
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Gzip, Snappy, Lz4, Zstd }
+
+pub fn Compression.setting(c: Compression) -> str { match c { .None => "none", .Gzip => "gzip", .Snappy => "snappy", .Lz4 => "lz4", .Zstd => "zstd" } }
+
+@derive(Copy, Eq, Show)
+pub enum DnsLookup { UseAllDnsIps, ResolveCanonicalBootstrapServersOnly }
+
+pub fn DnsLookup.setting(d: DnsLookup) -> str { match d { .UseAllDnsIps => "use_all_dns_ips", .ResolveCanonicalBootstrapServersOnly => "resolve_canonical_bootstrap_servers_only" } }
+
+/// What a client does when none of the brokers that it knows can be reached.
+@derive(Copy, Eq, Show)
+pub enum MetadataRecovery {
+    /// It starts again from `bootstrap_servers`.
+    Rebootstrap
+    None
+}
+
+pub fn MetadataRecovery.setting(m: MetadataRecovery) -> str { match m { .Rebootstrap => "rebootstrap", .None => "none" } }
+
+@derive(Copy, Eq, Show)
+pub enum RecordingLevel { Info, Debug, Trace }
+
+pub fn RecordingLevel.setting(l: RecordingLevel) -> str { match l { .Info => "INFO", .Debug => "DEBUG", .Trace => "TRACE" } }
+
+@derive(Copy, Eq, Show)
+pub enum AcknowledgementMode {
+    /// The next poll accepts every record of the last one.
+    Implicit
+    /// The program says of each record what became of it.
+    Explicit
+}
+
+pub fn AcknowledgementMode.setting(m: AcknowledgementMode) -> str { match m { .Implicit => "implicit", .Explicit => "explicit" } }

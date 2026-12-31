@@ -7,7 +7,7 @@ namespace kafka.admin
 /// Where a key of an operation belongs.
 pub enum Spot {
     At { place: Place }
-    Leader { tp: kafka.cluster.TopicPartition }
+    Leader { tp: kafka.TopicPartition }
     Group { id: str }
     Transaction { id: str }
     /// A key that cannot be asked for.
@@ -177,11 +177,16 @@ priv struct Run<K, V> {
     is_batched: bool
 }
 
-priv fn deadline(timeout_ms: Option<i32>) -> i64 needs { Admin } {
-    Admin.now() + std.num.max<i32>(timeout_ms ?? Admin.limits().default_timeout_ms, 0).to_i64()
+/// The protocol has 32 bits for a time.
+priv fn time_of(timeout_ms: Option<i64>) -> i32 needs { Admin } {
+    std.num.clamp<i64>(timeout_ms ?? Admin.limits().default_timeout_ms.to_i64(), 0, 2_147_483_647).to_i32()
 }
 
-priv fn job(name: str, timeout_ms: Option<i32>, api: str = "") -> Job needs { Admin } { Job { name: name.clone(), api: api.clone(), deadline: deadline(timeout_ms) } }
+priv fn deadline(timeout_ms: Option<i64>) -> i64 needs { Admin } {
+    Admin.now() + time_of(timeout_ms).to_i64()
+}
+
+priv fn job(name: str, timeout_ms: Option<i64>, api: str = "") -> Job needs { Admin } { Job { name: name.clone(), api: api.clone(), deadline: deadline(timeout_ms) } }
 
 /// Runs an operation to its end. The results are in the order of the keys.
 pub fn run<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Clone + std.Storable>(
@@ -190,7 +195,7 @@ pub fn run<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Clone + std.S
     spot: K -> Spot
     ask: (Peer, [K]) -> Result<Body, kafka.Error>
     read: (Answer, [K], mut Reading<K, V>) -> Result<(), kafka.Error>
-) -> std.OrderedMap<K, Result<V, kafka.Error>> needs { Admin } {
+) -> Results<K, V> needs { Admin } {
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move events)
     let caller = Admin.join(events.sink())
@@ -244,7 +249,7 @@ pub fn run<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.Clone + std.S
     }
     let results: std.OrderedMap<K, Result<V, kafka.Error>> = std.OrderedMap.new()
     for key in keys { if r.results.remove(key) is .Some(one) { results.insert(key.clone(), one) } }
-    results
+    Results.of(results)
 }
 
 priv fn Run.backoff<K: std.Storable, V: std.Storable>(r: Run<K, V>, tries: i64) -> i64 needs { Admin } {
@@ -459,7 +464,7 @@ priv fn Run.learn_where<K: std.Eq + std.Hash + std.Clone + std.Storable, V: std.
 }
 
 /// The leader of a partition, nothing if asking again may help.
-priv fn find_leader(topic: kafka.messages.MetadataResponse.MetadataResponseTopic, tp: kafka.cluster.TopicPartition, waits_for_topics: bool) -> Result<Option<i32>, kafka.Error> {
+priv fn find_leader(topic: kafka.messages.MetadataResponse.MetadataResponseTopic, tp: kafka.TopicPartition, waits_for_topics: bool) -> Result<Option<i32>, kafka.Error> {
     let name = "${tp.topic}-${tp.partition}"
     let failed = "Failed to fetch metadata for partition $name"
     let why = match topic.error_code {
@@ -499,7 +504,7 @@ priv fn find_coordinator(code: i16, id: str, kind: i8) -> Result<bool, kafka.Err
 }
 
 /// Partitions by topic, as requests have them.
-priv fn by_topic(tps: [kafka.cluster.TopicPartition]) -> Vec<(str, Vec<i32>)> {
+priv fn by_topic(tps: [kafka.TopicPartition]) -> Vec<(str, Vec<i32>)> {
     let topics: std.OrderedMap<str, Vec<i32>> = std.OrderedMap.new()
     for tp in tps {
         let ids = topics.remove(tp.topic) ?? []
@@ -518,5 +523,5 @@ priv fn run_one<V: std.Clone + std.Storable>(job: Job, place: Place, ask: Peer -
         }
         .Ok(())
     })
-    match done.get_cloned(0) { .Some(one) => one?, .None => fail kafka.Error { kind: .IllegalState, message: "The operation ended without a result" } }
+    done.get(0)?
 }

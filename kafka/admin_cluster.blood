@@ -2,7 +2,7 @@
 namespace kafka.admin
 
 pub struct DescribeClusterOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     pub include_authorized_operations: bool = false
     pub include_fenced_brokers: bool = false
 }
@@ -56,7 +56,7 @@ pub struct Features {
 }
 
 /// The features of the cluster, as one node or any sees them.
-pub fn describe_features(node: Option<i32>, timeout_ms: Option<i32> = .None) -> Features needs { Admin } fails { kafka.Error } {
+pub fn describe_features(node: Option<i32> = .None, timeout_ms: Option<i64> = .None) -> Features needs { Admin } fails { kafka.Error } {
     let work = job("describeFeatures", timeout_ms)
     work.on_controllers = true
     run_one(work, if node is .Some(id) { .Broker(id) } else { .AnyOrController }, { peer => try {
@@ -79,7 +79,8 @@ pub enum Upgrade { Upgrade, SafeDowngrade, UnsafeDowngrade }
 @derive(Copy, Eq, Show)
 pub struct FeatureUpdate { pub max_level: i16, pub kind: Upgrade = .Upgrade }
 
-pub fn update_features(updates: std.OrderedMap<str, FeatureUpdate>, validate_only: bool, timeout_ms: Option<i32> = .None) -> std.OrderedMap<str, Result<(), kafka.Error>> needs { Admin } fails { kafka.Error } {
+pub fn update_features(changes: [(str, FeatureUpdate)], validate_only: bool = false, timeout_ms: Option<i64> = .None) -> Results<str, ()> needs { Admin } fails { kafka.Error } {
+    let updates = kafka.ordered(changes)
     if updates.is_empty() { fail bad_argument("Feature updates can not be null or empty.") }
     for (name, update) in updates.entries() {
         if update.max_level == 0 && update.kind == .Upgrade { fail bad_argument("The upgradeType flag should be set to SAFE_DOWNGRADE or UNSAFE_DOWNGRADE when the provided maxVersionLevel:0 is < 1.") }
@@ -136,7 +137,7 @@ pub struct Quorum {
 priv const METADATA_TOPIC: str = "__cluster_metadata"
 
 /// The controllers and how far each of them has read the metadata.
-pub fn describe_metadata_quorum(timeout_ms: Option<i32> = .None) -> Quorum needs { Admin } fails { kafka.Error } {
+pub fn describe_metadata_quorum(timeout_ms: Option<i64> = .None) -> Quorum needs { Admin } fails { kafka.Error } {
     let work = job("describeMetadataQuorum", timeout_ms)
     work.on_controllers = true
     work.retries_errors = true
@@ -173,7 +174,7 @@ priv fn quorum_replica(r: kafka.messages.DescribeQuorumResponse.ReplicaState) ->
 }
 
 /// Forgets a broker that is gone for good.
-pub fn unregister_broker(id: i32, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+pub fn unregister_broker(id: i32, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
     unregister("unregisterBroker", timeout_ms, { peer => try {
         peer.ask(Rpc.of(kafka.messages.UnregisterBrokerRequest.API, "UNREGISTER_BROKER"), { _ => .Ok(kafka.messages.UnregisterBrokerRequest { broker_id: id }) })?
     } }, { answer => try {
@@ -183,7 +184,7 @@ pub fn unregister_broker(id: i32, timeout_ms: Option<i32> = .None) needs { Admin
 }
 
 /// Forgets a controller that is gone for good.
-pub fn unregister_controller(id: i32, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+pub fn unregister_controller(id: i32, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
     unregister("unregisterController", timeout_ms, { peer => try {
         peer.ask(Rpc.of(kafka.messages.UnregisterControllerRequest.API, "UNREGISTER_CONTROLLER"), { _ => .Ok(kafka.messages.UnregisterControllerRequest { controller_id: id }) })?
     } }, { answer => try {
@@ -192,7 +193,7 @@ pub fn unregister_controller(id: i32, timeout_ms: Option<i32> = .None) needs { A
     } })?
 }
 
-priv fn unregister(name: str, timeout_ms: Option<i32>, ask: Peer -> Result<Body, kafka.Error>, code: Answer -> Result<(i16, Option<str>), kafka.Error>) needs { Admin } fails { kafka.Error } {
+priv fn unregister(name: str, timeout_ms: Option<i64>, ask: Peer -> Result<Body, kafka.Error>, code: Answer -> Result<(i16, Option<str>), kafka.Error>) needs { Admin } fails { kafka.Error } {
     let work = job(name, timeout_ms)
     work.on_controllers = true
     work.retries_errors = true
@@ -208,7 +209,7 @@ priv fn unregister(name: str, timeout_ms: Option<i32>, ask: Peer -> Result<Body,
 priv const REQUEST_TIMED_OUT: i16 = 7
 
 /// Makes a controller a voter. The controllers refuse if they do not have this cluster id.
-pub fn add_raft_voter(id: i32, directory: kafka.wire.Uuid, endpoints: [RaftEndpoint], cluster_id: Option<str>, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+pub fn add_raft_voter(id: i32, directory: kafka.wire.Uuid, endpoints: [RaftEndpoint], cluster_id: Option<str> = .None, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
     let work = job("addRaftVoter", timeout_ms)
     work.on_controllers = true
     run_one<()>(work, .AnyOrController, { peer => try {
@@ -222,7 +223,7 @@ pub fn add_raft_voter(id: i32, directory: kafka.wire.Uuid, endpoints: [RaftEndpo
     } })?
 }
 
-pub fn remove_raft_voter(id: i32, directory: kafka.wire.Uuid, cluster_id: Option<str>, timeout_ms: Option<i32> = .None) needs { Admin } fails { kafka.Error } {
+pub fn remove_raft_voter(id: i32, directory: kafka.wire.Uuid, cluster_id: Option<str> = .None, timeout_ms: Option<i64> = .None) needs { Admin } fails { kafka.Error } {
     let work = job("removeRaftVoter", timeout_ms)
     work.on_controllers = true
     run_one<()>(work, .AnyOrController, { peer => try {

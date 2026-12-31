@@ -63,9 +63,9 @@ priv fn with_meters<R: std.Storable>(act: (mut Meters) -> R) -> R needs { Admin 
 }
 
 /// What the client has recorded about itself until now.
-pub fn metrics() -> Vec<(kafka.metrics.Name, kafka.metrics.Value)> needs { Admin } {
+pub fn metrics() -> kafka.Metrics needs { Admin } {
     let now = Admin.now()
-    with_meters({ mut m => m.metrics.snapshot(now) })
+    kafka.Metrics { all: with_meters({ mut m => m.metrics.snapshot(now) }) }
 }
 
 /// Lets the brokers that want it have a metric of the application, too.
@@ -82,13 +82,13 @@ pub fn record_metric(name: kafka.metrics.Name, value: f64) needs { Admin } {
 pub fn unregister_metric(name: kafka.metrics.Name) needs { Admin } { with_meters({ mut m => m.metrics.unregister(name) }) }
 
 /// The id that a broker gives this client for its telemetry. `None` if none has within the time.
-pub fn client_instance_id(timeout_ms: i64) -> Option<kafka.wire.Uuid> needs { Admin } fails { kafka.Error } {
-    if timeout_ms < 0 { fail kafka.Error { kind: .IllegalArgument, message: "The timeout cannot be negative." } }
+pub fn client_instance_id(wait_ms: i64 = 30_000) -> Option<kafka.wire.Uuid> needs { Admin } fails { kafka.Error } {
+    if wait_ms < 0 { fail kafka.Error { kind: .IllegalArgument, message: "The timeout cannot be negative." } }
     let is_on = with_meters({ mut m => m.telemetry.is_some() })
     let meters = Admin.meters()
     let has_id = std.sync.Shared.with_mutex(meters, { mut m => m.has_id.share() })
     release_meters(move meters)
-    if is_on { let _ = std.sync.Shared.with(has_id, { l => l.wait_timeout(std.time.millis(std.num.min<i64>(timeout_ms, LONGEST_WAIT_MS))) }) }
+    if is_on { let _ = std.sync.Shared.with(has_id, { l => l.wait_timeout(std.time.millis(std.num.min<i64>(wait_ms, LONGEST_WAIT_MS))) }) }
     std.sync.Shared.release(move has_id)
     if !is_on { fail kafka.Error { kind: .IllegalState, message: "Telemetry is not enabled. Set config `enable.metrics.push` to `true`." } }
     with_meters({ mut m => if m.telemetry is .Some(t) { t.client_instance_id() } else { .None } })

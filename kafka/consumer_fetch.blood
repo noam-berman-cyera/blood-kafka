@@ -23,15 +23,15 @@ pub struct Fetcher {
 priv struct Open { left: u64, topics: Vec<(str, Amount)> = [] }
 
 /// How far the user got in a partition, from the offset `start` on.
-priv struct Reached { tp: kafka.cluster.TopicPartition, start: i64, lag: Option<i64>, lead: Option<i64> }
+priv struct Reached { tp: kafka.TopicPartition, start: i64, lag: Option<i64>, lead: Option<i64> }
 
 /// Records of one partition, and where to go on after them.
 pub struct Taken {
-    pub tp: kafka.cluster.TopicPartition
-    pub records: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>
+    pub tp: kafka.TopicPartition
+    pub records: Vec<Record<Option<Vec<u8>>, Option<Vec<u8>>>>
     /// The position that these records were read from, and the one after them.
-    pub start: OffsetAndMetadata
-    pub next: OffsetAndMetadata
+    pub start: kafka.CommittedOffset
+    pub next: kafka.CommittedOffset
 }
 
 pub struct Collected { pub parts: Vec<Taken> = [], pub count: u64 = 0, pub advanced: bool = false }
@@ -71,7 +71,7 @@ pub fn Fetcher.ask(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluste
         if source(mut s, mut c, tp, now) is .Some(node) { full.push(node.id) }
     }
     let nodes: std.OrderedMap<i32, kafka.cluster.Node> = std.OrderedMap.new<i32, kafka.cluster.Node>()
-    let wanted: Map<i32, Vec<(kafka.cluster.TopicPartition, Wanted)>> = Map.new<i32, Vec<(kafka.cluster.TopicPartition, Wanted)>>()
+    let wanted: Map<i32, Vec<(kafka.TopicPartition, Wanted)>> = Map.new<i32, Vec<(kafka.TopicPartition, Wanted)>>()
     for tp in todo {
         let .Some(node) = source(mut s, mut c, tp, now) else { continue }
         let .Some(position) = s.position(tp) else { continue }
@@ -102,7 +102,7 @@ pub fn Fetcher.ask(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Cluste
 }
 
 /// The broker to read a partition from: the preferred replica while it is online, else the leader.
-priv fn source(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition, now: i64) -> Option<kafka.cluster.Node> {
+priv fn source(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.TopicPartition, now: i64) -> Option<kafka.cluster.Node> {
     let .Some(position) = s.position(tp) else { return .None }
     let .Some(leader) = position.leader.node else {
         c.metadata.want(false)
@@ -116,7 +116,7 @@ priv fn source(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cl
     .Some(leader)
 }
 
-priv fn stale(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition) {
+priv fn stale(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.TopicPartition) {
     c.metadata.want(false)
     let _ = s.forget_preferred(tp)
 }
@@ -167,7 +167,7 @@ pub fn Fetcher.finish(mut f: Fetcher, mut c: kafka.cluster.Cluster<Tag>, mut pos
 pub fn Fetcher.ended(mut f: Fetcher, node: i32) { f.ending.retain({ id => id != node }) }
 
 /// Takes an answer in. The partitions whose leader changed are returned.
-pub fn Fetcher.answered(mut f: Fetcher, node: i32, offsets: Map<kafka.cluster.TopicPartition, i64>, move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>) -> Vec<kafka.cluster.TopicPartition> {
+pub fn Fetcher.answered(mut f: Fetcher, node: i32, offsets: Map<kafka.TopicPartition, i64>, move outcome: Outcome, mut s: Positions, mut c: kafka.cluster.Cluster<Tag>) -> Vec<kafka.TopicPartition> {
     let _ = f.busy.remove(node)
     let .Some(session) = f.sessions.remove(node) else { return [] }
     let version = if outcome is .Answered { version, .. } { version } else { 0i16 }
@@ -192,7 +192,7 @@ pub fn Fetcher.answered(mut f: Fetcher, node: i32, offsets: Map<kafka.cluster.To
             for t in answer.responses {
                 let .Some(topic) = session.name_of(t, version) else { continue }
                 for p in t.partitions {
-                    let tp = kafka.cluster.TopicPartition { topic: topic.clone(), partition: p.partition_index }
+                    let tp = kafka.TopicPartition { topic: topic.clone(), partition: p.partition_index }
                     let .Some(offset) = offsets.lookup(tp) else { continue }
                     if (p.error_code == NOT_LEADER || p.error_code == FENCED_EPOCH) && p.current_leader.leader_id != -1 && p.current_leader.leader_epoch != -1 {
                         moves.push(kafka.cluster.Moved { to: tp.clone(), leader: p.current_leader.leader_id, epoch: p.current_leader.leader_epoch })
@@ -215,8 +215,8 @@ priv const NOT_LEADER: i16 = 6
 priv const FENCED_EPOCH: i16 = 74
 priv const SESSION_TOPIC_ID: i16 = 106
 
-pub fn Fetcher.buffered(f: Fetcher) -> Set<kafka.cluster.TopicPartition> {
-    let out: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+pub fn Fetcher.buffered(f: Fetcher) -> Set<kafka.TopicPartition> {
+    let out: Set<kafka.TopicPartition> = Set.new<kafka.TopicPartition>()
     if f.current is .Some(one) && !one.is_done { let _ = out.insert(one.tp.clone()) }
     for one in f.buffer { let _ = out.insert(one.tp.clone()) }
     out
@@ -228,8 +228,8 @@ pub fn Fetcher.has_records(f: Fetcher, s: Positions) -> bool { f.buffer.any({ on
 pub fn Fetcher.is_busy(f: Fetcher) -> bool { f.busy.len() > 0 }
 
 /// Drops what was fetched for partitions that are not in `keep`.
-pub fn Fetcher.retain(mut f: Fetcher, keep: [kafka.cluster.TopicPartition]) {
-    let kept: Set<kafka.cluster.TopicPartition> = Set.new<kafka.cluster.TopicPartition>()
+pub fn Fetcher.retain(mut f: Fetcher, keep: [kafka.TopicPartition]) {
+    let kept: Set<kafka.TopicPartition> = Set.new<kafka.TopicPartition>()
     for tp in keep { let _ = kept.insert(tp.clone()) }
     let left: Vec<Fetched> = []
     for one in std.mem.replace(mut f.buffer, []) { if kept.contains(one.tp) { left.push(one.clone()) } else { f.count(one) } }
@@ -304,7 +304,7 @@ priv fn Fetcher.step(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.Clus
 }
 
 /// Reads on from one answer, if the user still is where it starts.
-priv fn read_from(mut one: Fetched, mut s: Positions, left: u64, o: Options) -> Option<(Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>, bool, OffsetAndMetadata, (kafka.cluster.TopicPartition, OffsetAndMetadata))> fails { kafka.Error } {
+priv fn read_from(mut one: Fetched, mut s: Positions, left: u64, o: Options) -> Option<(Vec<Record<Option<Vec<u8>>, Option<Vec<u8>>>>, bool, kafka.CommittedOffset, (kafka.TopicPartition, kafka.CommittedOffset))> fails { kafka.Error } {
     let position = s.position(one.tp)
     if !s.is_fetchable(one.tp) || (position ?? Position { offset: -1 }).offset != one.offset {
         one.finish(mut s)
@@ -314,9 +314,9 @@ priv fn read_from(mut one: Fetched, mut s: Positions, left: u64, o: Options) -> 
     let records = one.take(left, Reading { check_crcs: o.check_crcs, isolation: o.isolation })?
     let advanced = one.offset > at.offset
     if advanced { s.advance(one.tp, Position { offset: one.offset, epoch: one.epoch, leader: at.leader })? }
-    let next = (one.tp.clone(), OffsetAndMetadata { offset: one.offset, epoch: one.epoch })
+    let next = (one.tp.clone(), kafka.CommittedOffset { offset: one.offset, leader_epoch: one.epoch })
     if one.is_exhausted { one.finish(mut s) }
-    .Some((move records, advanced, OffsetAndMetadata { offset: at.offset, epoch: at.epoch }, next))
+    .Some((move records, advanced, kafka.CommittedOffset { offset: at.offset, leader_epoch: at.epoch }, next))
 }
 
 /// Gives the other partitions their turn, if this one gave something.
@@ -351,7 +351,7 @@ priv fn Fetcher.prepare(mut f: Fetcher, mut s: Positions, mut c: kafka.cluster.C
 }
 
 /// What a consumer does with the error of one partition.
-priv fn refused(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.cluster.TopicPartition, offset: i64, code: i16) fails { kafka.Error } {
+priv fn refused(mut s: Positions, mut c: kafka.cluster.Cluster<Tag>, tp: kafka.TopicPartition, offset: i64, code: i16) fails { kafka.Error } {
     match code {
         // Not the leader, replica not available, storage error, fenced epoch, offset not available,
         // unknown topic, unknown topic id, inconsistent topic id.
@@ -379,7 +379,7 @@ pub fn Fetcher.put_back(mut f: Fetcher, mut s: Positions, move parts: Vec<Taken>
         let Taken { tp, records, start, .. } = left.pop() catch { _ => break }
         if records.len() == 0 { continue }
         let leader = (s.position(tp) ?? Position { offset: start.offset }).leader
-        if s.has_valid(tp) { s.advance(tp, Position { offset: start.offset, epoch: start.epoch, leader })? }
+        if s.has_valid(tp) { s.advance(tp, Position { offset: start.offset, epoch: start.leader_epoch, leader })? }
         // As if the user had come only as far as the record before these.
         f.reached.retain({ r => r.tp != tp || r.start < start.offset })
         for r in mut f.reached {

@@ -3,7 +3,7 @@
 namespace kafka.consumer
 
 /// A record as a consumer gets it. `K` and `V` are bytes until a deserializer read them.
-pub struct ConsumerRecord<K, V> {
+pub struct Record<K, V> {
     pub topic: str
     pub partition: i32
     pub offset: i64
@@ -14,7 +14,7 @@ pub struct ConsumerRecord<K, V> {
     pub value_size: i32
     pub key: K
     pub value: V
-    pub headers: Vec<kafka.records.Header>
+    pub headers: Vec<kafka.Header>
     pub leader_epoch: Option<i32>
 }
 
@@ -24,7 +24,7 @@ pub struct Reading { pub check_crcs: bool = true, pub isolation: Isolation = .Re
 
 /// The answer for one partition, read as far as the user got.
 pub struct Fetched {
-    pub tp: kafka.cluster.TopicPartition
+    pub tp: kafka.TopicPartition
     pub error: i16 = 0
     /// The offset to go on at.
     pub offset: i64
@@ -56,9 +56,9 @@ pub struct Fetched {
 }
 
 /// A record and its size in the batch.
-priv struct Waiting { record: ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>, size: u64 }
+priv struct Waiting { record: Record<Option<Vec<u8>>, Option<Vec<u8>>>, size: u64 }
 
-pub fn Fetched.of(move tp: kafka.cluster.TopicPartition, offset: i64, move p: kafka.messages.FetchResponse.PartitionData) -> Fetched {
+pub fn Fetched.of(move tp: kafka.TopicPartition, offset: i64, move p: kafka.messages.FetchResponse.PartitionData) -> Fetched {
     let aborted: Vec<(i64, i64)> = []
     for a in p.aborted_transactions ?? [] { aborted.push((a.first_offset, a.producer_id)) }
     aborted.sort_by({ a, b => b.0.cmp(a.0) })
@@ -90,9 +90,9 @@ priv fn why(e: kafka.records.Error) -> str {
 }
 
 /// Up to `most` records from the present position. A failure after some records waits for the next call.
-pub fn Fetched.take(mut f: Fetched, most: u64, how: Reading) -> Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> fails { kafka.Error } {
+pub fn Fetched.take(mut f: Fetched, most: u64, how: Reading) -> Vec<Record<Option<Vec<u8>>, Option<Vec<u8>>>> fails { kafka.Error } {
     if f.broken is .Some(e) { fail f.stopped(e) }
-    let out: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> = []
+    let out: Vec<Record<Option<Vec<u8>>, Option<Vec<u8>>>> = []
     if f.is_done { return out }
     f.given = []
     while out.len() < most {
@@ -177,7 +177,7 @@ priv fn Fetched.plain(f: Fetched, batch: kafka.records.Batch, move records: Vec<
     let out: Vec<Waiting> = Vec.with_capacity<Waiting>(left.len())
     while left.len() > 0 {
         let r = left.pop() catch { _ => break }
-        out.push(Waiting { size: r.size, record: ConsumerRecord {
+        out.push(Waiting { size: r.size, record: Record {
             topic: f.tp.topic.clone(), partition: f.tp.partition, offset: r.offset, timestamp: r.timestamp, stamp: batch.stamp
             key_size: size_of(r.key), value_size: size_of(r.value), key: r.key, value: r.value, headers: r.headers, leader_epoch: f.epoch
         } })
@@ -188,11 +188,11 @@ priv fn Fetched.plain(f: Fetched, batch: kafka.records.Batch, move records: Vec<
 priv fn size_of(bytes: Option<Vec<u8>>) -> i32 { if bytes is .Some(b) { b.len().to_i32() } else { -1 } }
 
 /// Records that were taken but not used go back: `records` is what `take` gave last, or its end.
-pub fn Fetched.put_back(mut f: Fetched, move records: Vec<ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>>, start: OffsetAndMetadata) {
+pub fn Fetched.put_back(mut f: Fetched, move records: Vec<Record<Option<Vec<u8>>, Option<Vec<u8>>>>, start: kafka.CommittedOffset) {
     let left = move records
     if left.len() == 0 { return }
     f.offset = start.offset
-    f.epoch = start.epoch
+    f.epoch = start.leader_epoch
     f.is_exhausted = false
     f.is_done = false
     while left.len() > 0 {

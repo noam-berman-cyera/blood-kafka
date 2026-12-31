@@ -70,8 +70,8 @@ pub fn lead(name: str, protocol: Option<Protocol>, topics: [kafka.partition.Topi
 
 /// With the cooperative protocol a partition may not go to a new member while another one still has it.
 pub fn check_cooperative(members: [Member], assigned: [Assigned]) fails { kafka.Error } {
-    let added: std.Set<TopicPartition> = std.Set.new()
-    let revoked: std.Set<TopicPartition> = std.Set.new()
+    let added: std.Set<kafka.TopicPartition> = std.Set.new()
+    let revoked: std.Set<kafka.TopicPartition> = std.Set.new()
     for one in assigned {
         let owner = members.find_index { m => m.id == one.member }
         let .Some(i) = owner else { fail missing("The assignor gave partitions to ${one.member}, which is not in the group") }
@@ -86,16 +86,16 @@ pub fn check_cooperative(members: [Member], assigned: [Assigned]) fails { kafka.
 
 /// What a new assignment changes for a member, sorted.
 @derive(Eq, Show)
-pub struct Changes { pub added: Vec<TopicPartition>, pub revoked: Vec<TopicPartition> }
+pub struct Changes { pub added: Vec<kafka.TopicPartition>, pub revoked: Vec<kafka.TopicPartition> }
 
-pub fn changes(owned: [TopicPartition], assigned: [TopicPartition]) -> Changes {
+pub fn changes(owned: [kafka.TopicPartition], assigned: [kafka.TopicPartition]) -> Changes {
     Changes { added: without(assigned, owned), revoked: without(owned, assigned) }
 }
 
-priv fn without(all: [TopicPartition], others: [TopicPartition]) -> Vec<TopicPartition> {
-    let gone: std.Set<TopicPartition> = std.Set.new()
+priv fn without(all: [kafka.TopicPartition], others: [kafka.TopicPartition]) -> Vec<kafka.TopicPartition> {
+    let gone: std.Set<kafka.TopicPartition> = std.Set.new()
     for tp in others { let _ = gone.insert(tp.clone()) }
-    let left: Vec<TopicPartition> = []
+    let left: Vec<kafka.TopicPartition> = []
     for tp in all { if gone.insert(tp.clone()) { left.push(tp.clone()) } }
     left.sort()
     left

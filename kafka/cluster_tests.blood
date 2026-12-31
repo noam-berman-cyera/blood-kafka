@@ -63,7 +63,7 @@ priv fn begin(mut c: kafka.cluster.Cluster<str>) fails { kafka.wire.Error } {
     assert c.metadata.cluster_id == .Some("c")
 }
 
-priv fn tp() -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: "t", partition: 0 } }
+priv fn tp() -> kafka.TopicPartition { kafka.TopicPartition { topic: "t", partition: 0 } }
 
 test "a client learns the cluster from a configured address, then talks to the leader" {
     let c = cluster()

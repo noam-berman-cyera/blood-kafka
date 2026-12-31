@@ -94,12 +94,12 @@ const NEXT_TRANSACTION_WAIT_MS: i64 = 20
 fn Producer.partitions_added<W: std.Storable>(mut p: Producer<W>, request: Pending, r: kafka.messages.AddPartitionsToTxnResponse) {
     let denied: Vec<str> = []
     let has_other = false
-    let all: Vec<kafka.cluster.TopicPartition> = []
+    let all: Vec<kafka.TopicPartition> = []
     let shown: Vec<str> = []
     for topic in r.results_by_topic_v3_and_below {
         for one in topic.results_by_partition {
             let code = one.partition_error_code
-            all.push(kafka.cluster.TopicPartition { topic: topic.name.clone(), partition: one.partition_index })
+            all.push(kafka.TopicPartition { topic: topic.name.clone(), partition: one.partition_index })
             shown.push("${topic.name}-${one.partition_index}=${kafka.code_name(code)}")
             if code == 0 { continue }
             if code == CONCURRENT_TRANSACTIONS {
@@ -166,7 +166,7 @@ fn Producer.transaction_ended<W: std.Storable>(mut p: Producer<W>, request: Pend
     p.judge(request, r.error_code, "EndTxnResponse: ", "Unhandled error in ")
 }
 
-fn Producer.offsets_committed<W: std.Storable>(mut p: Producer<W>, request: Pending, identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata, r: kafka.messages.TxnOffsetCommitResponse, version: i16) {
+fn Producer.offsets_committed<W: std.Storable>(mut p: Producer<W>, request: Pending, identity: Identity, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, group: kafka.consumer.GroupMetadata, r: kafka.messages.TxnOffsetCommitResponse, version: i16) {
     let left = offsets.clone()
     let looks_again = false
     for topic in r.topics {

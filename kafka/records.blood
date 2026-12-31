@@ -14,16 +14,13 @@ pub enum Error {
 pub enum Stamp { None, CreateTime, LogAppendTime }
 
 @derive(Eq, Show)
-pub struct Header { pub key: str, pub value: Option<Vec<u8>> }
-
-@derive(Eq, Show)
 pub struct Record {
     pub offset: i64
     pub timestamp: i64
     pub sequence: i32
     pub key: Option<Vec<u8>>
     pub value: Option<Vec<u8>>
-    pub headers: Vec<Header>
+    pub headers: Vec<kafka.Header>
     /// How many bytes it took in the log, before compression.
     pub size: u64 = 0
 }
@@ -195,13 +192,13 @@ priv fn take_record(mut source: kafka.wire.Reader, b: Batch, base: i64) -> Recor
     let delta = source.varint()?
     let key = opt_data(mut source)?
     let value = opt_data(mut source)?
-    let headers: Vec<Header> = []
+    let headers: Vec<kafka.Header> = []
     let many = source.varint()?
     if many < 0 || many.to_u64() > source.left() { fail Error.Invalid { what: "Found invalid number of record headers $many" } }
     for _ in 0..many {
         let name = opt_data(mut source)?
         let .Some(text) = name else { fail Error.Invalid { what: "Invalid negative header key size" } }
-        headers.push(Header { key: kafka.wire.text_of(text), value: opt_data(mut source)? })
+        headers.push(kafka.Header { key: kafka.wire.text_of(text), value: opt_data(mut source)? })
     }
     let read = source.position() - start
     if read != size.to_u64() {
@@ -297,7 +294,7 @@ pub fn Building.estimated_size(b: Building) -> u64 {
 pub fn Building.is_full(b: Building) -> bool { b.count > 0 && b.limit <= b.estimated_size() }
 
 /// The first record always fits, so a record larger than the limit gets a batch of its own.
-pub fn Building.has_room(b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> bool {
+pub fn Building.has_room(b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [kafka.Header]) -> bool {
     if b.count == 0 { return true }
     if b.is_full() { return false }
     let body = body_size(b.count, timestamp - b.base_timestamp, key, value, headers)
@@ -305,7 +302,7 @@ pub fn Building.has_room(b: Building, timestamp: i64, key: Option<Vec<u8>>, valu
 }
 
 /// Adds a record and returns its place in the batch.
-pub fn Building.append(mut b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> i32 fails { Error } {
+pub fn Building.append(mut b: Building, timestamp: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [kafka.Header]) -> i32 fails { Error } {
     if timestamp < -1 { fail .Invalid { what: "Invalid negative timestamp $timestamp" } }
     if b.count == 0 { b.base_timestamp = timestamp }
     let place = b.count
@@ -348,14 +345,14 @@ priv fn data_size(data: Option<Vec<u8>>) -> u64 {
     match data { .Some(some) => varint_size(some.len().to_i64()) + some.len(), .None => 1 }
 }
 
-priv fn body_size(place: i32, delta: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> u64 {
+priv fn body_size(place: i32, delta: i64, key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [kafka.Header]) -> u64 {
     let size = 1 + varint_size(delta) + varint_size(place.to_i64()) + data_size(key) + data_size(value) + varint_size(headers.len().to_i64())
     for header in headers { size += varint_size(header.key.len().to_i64()) + header.key.len() + data_size(header.value) }
     size
 }
 
 /// The largest batch that one record can need.
-pub fn most_size(key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [Header]) -> u64 {
+pub fn most_size(key: Option<Vec<u8>>, value: Option<Vec<u8>>, headers: [kafka.Header]) -> u64 {
     let size = OVERHEAD + 21 + data_size(key) + data_size(value) + varint_size(headers.len().to_i64())
     for header in headers { size += varint_size(header.key.len().to_i64()) + header.key.len() + data_size(header.value) }
     size

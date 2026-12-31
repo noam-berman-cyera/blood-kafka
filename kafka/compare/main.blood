@@ -23,8 +23,8 @@ pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.securi
             "thin" => thin(std.num.parse_u64(args[1])?.to_u16())?
             "admin" => {
                 let port = std.num.parse_u64(args[1])?.to_i32()
-                provide { kafka.admin.Admin.Live([("bootstrap.servers", "localhost:$port"), ("client.id", "cases")]) } { admin() }
-                provide { kafka.admin.Admin.Live([("bootstrap.controllers", "localhost:${port + 1}"), ("client.id", "cases")]) } { controllers() }
+                provide { kafka.admin.Live(kafka.admin.Config.of([("bootstrap.servers", "localhost:$port"), ("client.id", "cases")])) } { admin() }
+                provide { kafka.admin.Live(kafka.admin.Config.of([("bootstrap.controllers", "localhost:${port + 1}"), ("client.id", "cases")])) } { controllers() }
             }
             "streams" => streams(std.num.parse_u64(args[1])?.to_u16())?
             "security" => {
@@ -67,7 +67,7 @@ priv fn thin(port: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails 
         let building = kafka.records.Building.new(kafka.records.Compression { codec }, 16_384, 1.0, 0)
         for i in 0..3 {
             let _ = building.append(1_700_000_000_000 + i.to_i64(), .Some(std.bytes.of_str("key-$i")), .Some(std.bytes.of_str("${codec.name()} value $i")),
-                [kafka.records.Header { key: "from", value: .Some(std.bytes.of_str("blood")) }])?
+                [kafka.Header { key: "from", value: .Some(std.bytes.of_str("blood")) }])?
         }
         let batch = kafka.records.Building.close(move building, kafka.records.Origin {}, .CreateTime, -1).bytes
         let sent = link.call<kafka.messages.ProduceRequest, kafka.messages.ProduceResponse>(kafka.messages.ProduceRequest {

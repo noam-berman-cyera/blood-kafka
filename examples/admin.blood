@@ -1,61 +1,44 @@
 namespace examples
 
 /// Looks at a topic and changes its settings, then finds out how far behind a group is and moves it to the end.
-fn admin(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
-        for i in 0..20 { let _ = kafka.Producer.send(kafka.record(topic, "key$i", "value$i")?)?.get()? }
+fn admin(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] }) } {
+        for i in 0..20 { let _ = kafka.Producer.write(kafka.record(topic, "key$i", "value$i")?)? }
     }
-    provide { kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())]) } {
+    provide { kafka.admin.Live(kafka.admin.Config { bootstrap_servers: [broker.clone()] }) } {
         // Every operation answers for each topic, group or partition by itself, so one failure does not hide the others.
         for (name, found) in kafka.admin.describe_topics([topic.clone(), "no-such-topic"]).entries() {
             match found {
-                .Ok(t) => say("$name has ${t.partitions.len()} partitions")
-                .Err(e) => say("$name: ${e.kind.name()}")
+                .Ok(t) => println("$name has ${t.partitions.len()} partitions")
+                .Err(e) => println("$name: ${e.kind.name()}")
             }
         }
 
-        let settings = kafka.admin.ConfigResource { kind: .Topic, name: topic.clone() }
-        all_done(kafka.admin.incremental_alter_configs(ordered([(settings.clone(), [("retention.ms", .Set { value: "3600000" })])])))?
-        for c in result_of(kafka.admin.describe_configs([settings.clone()]), settings)? {
-            if c.source == .DynamicTopicConfig { say("${c.name} is ${c.value ?? "secret"}") }
-        }
+        // `check` is for all of them: it fails with the first error, if there is one.
+        kafka.admin.alter_configs([(.Topic(topic.clone()), [("retention.ms", .Set("3600000"))])]).check()?
+        let settings = kafka.admin.describe_configs([.Topic(topic.clone())]).get(.Topic(topic.clone()))?
+        println("retention.ms is ${settings.value("retention.ms") ?? "not set"}")
 
-        let partitions = [kafka.cluster.TopicPartition { topic: topic.clone(), partition } for partition in 0i32..3]
+        let partitions = [kafka.partition(topic, n) for n in 0i32..3]
         // A group that read two records of each partition.
-        all_done(kafka.admin.alter_consumer_group_offsets(topic, ordered([(tp.clone(), kafka.admin.CommittedOffset { offset: 2 }) for tp in partitions]))?)?
-        say("the group is ${lag(topic, partitions)?} records behind")
+        kafka.admin.alter_group_offsets(topic, [(at.clone(), kafka.CommittedOffset { offset: 2 }) for at in partitions])?.check()?
+        println("the group is ${lag(topic, partitions)?} records behind")
 
-        let ends = kafka.admin.list_offsets(ordered([(tp.clone(), kafka.admin.OffsetSpec.Latest) for tp in partitions]))
-        all_done(kafka.admin.alter_consumer_group_offsets(topic, ordered([(tp.clone(), kafka.admin.CommittedOffset { offset: result_of(ends, tp)?.offset }) for tp in partitions]))?)?
-        say("after the move it is ${lag(topic, partitions)?} records behind")
+        let ends = kafka.admin.list_offsets([(at.clone(), .Latest) for at in partitions]).all()?
+        kafka.admin.alter_group_offsets(topic, [(at.clone(), kafka.CommittedOffset { offset: end.offset }) for (at, end) in ends.entries()])?.check()?
+        println("after the move it is ${lag(topic, partitions)?} records behind")
 
-        all_done(kafka.admin.delete_consumer_groups([topic.clone()]))?
-        say("the group is deleted")
+        kafka.admin.delete_groups([topic.clone()]).check()?
+        println("the group is deleted")
     }
 }
 
 /// How many records of these partitions the group has not read.
-fn lag(group: str, partitions: Vec<kafka.cluster.TopicPartition>) -> i64 needs { kafka.admin.Admin } fails { kafka.Error } {
-    let ends = kafka.admin.list_offsets(ordered([(tp.clone(), kafka.admin.OffsetSpec.Latest) for tp in partitions]))
-    let committed = result_of(kafka.admin.list_consumer_group_offsets(ordered([(group.clone(), .Some(partitions.clone()))])), group)?
+fn lag(group: str, partitions: [kafka.TopicPartition]) -> i64 needs { kafka.admin.Admin } fails { kafka.Error } {
+    let committed = kafka.admin.group_offsets(group)?
     let behind = 0i64
-    for tp in partitions { behind += result_of(ends, tp)?.offset - (if committed.get_cloned(tp) is .Some(.Some(c)) { c.offset } else { 0 }) }
+    for (at, end) in kafka.admin.list_offsets([(at.clone(), .Latest) for at in partitions]).all()?.entries() {
+        behind += end.offset - (if committed.get_cloned(at) is .Some(.Some(c)) { c.offset } else { 0 })
+    }
     behind
-}
-
-/// The operations of `kafka.admin` take and give maps that keep their order.
-fn ordered<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(rows: Vec<(K, V)>) -> std.OrderedMap<K, V> {
-    let map: std.OrderedMap<K, V> = std.OrderedMap.new()
-    for (key, value) in rows { map.insert(key.clone(), value.clone()) }
-    map
-}
-
-fn result_of<K: std.Eq + std.Hash, V: std.Clone>(results: std.OrderedMap<K, Result<V, kafka.Error>>, key: K) -> V fails { kafka.Error } {
-    let .Some(result) = results.get_cloned(key) else { fail kafka.Error { kind: .Kafka, message: "no answer" } }
-    result?
-}
-
-/// Fails with the first failure, where one is enough to give up.
-fn all_done<K: std.Clone>(results: std.OrderedMap<K, Result<(), kafka.Error>>) fails { kafka.Error } {
-    for (_, done) in results.entries() { if done is .Err(e) { fail e.clone() } }
 }

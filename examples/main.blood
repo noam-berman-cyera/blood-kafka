@@ -2,24 +2,18 @@
 /// Each gets a new topic with three partitions, which is deleted at the end.
 namespace examples
 
-const NAMES: Vec<str> = ["hello", "typed", "many", "layers", "failures", "transactions", "group", "positions", "pattern", "shutdown", "share", "admin", "metrics", "secure"]
+const NAMES: Vec<str> = ["hello", "typed", "many", "layers", "failures", "transactions", "group", "positions", "pattern", "shutdown", "share", "admin", "metrics"]
 
 pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.security.Engine } {
     let args = std.os.args()
-    if args.len() < 2 || !NAMES.contains(args[0]) || (args[0] == "secure") != (args.len() == 3) {
-        std.sys.Stdio.eprintln("usage: <example> <broker>, or secure <broker> <file of settings>. The examples: ${std.text.join(NAMES, ", ")}")
-        return 2
-    }
-    let broker = args[1].clone()
     try {
-        if args[0] == "secure" {
-            secure(broker, args[2])?
-        } else {
-            let topic = "examples-${args[0]}-${std.sys.Clock.now() / 1_000_000}"
-            provide { kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())]) } {
-                create(topic, 3)?
-                defer { let _ = kafka.admin.delete_topics([topic.clone()]) }
-                run(args[0], broker, topic)?
+        match args.len() {
+            2 if NAMES.contains(args[0]) => on_new_topic(args[0], args[1])?
+            3 if args[0] == "secure" => from_file(args[1], args[2])?
+            4 if args[0] == "secure" => secure(args[1], args[2], args[3])?
+            _ => {
+                std.sys.Stdio.eprintln("usage: <example> <broker>, secure <broker> <file of the authority> <user>, or secure <broker> <file of settings>. The examples: ${std.text.join(NAMES, ", ")}")
+                return 2
             }
         }
         0
@@ -29,7 +23,16 @@ pub fn main() -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, kafka.securi
     } }
 }
 
-fn run(name: str, broker: str, topic: str) needs { kafka.Host, std.sys.Host, std.sys.Threads } fails { kafka.Error } {
+fn on_new_topic(example: str, broker: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio, std.sys.Clock } fails { kafka.Error } {
+    let topic = "examples-$example-${std.sys.Clock.now() / 1_000_000}"
+    provide { kafka.admin.Live(kafka.admin.Config { bootstrap_servers: [broker.clone()] }) } {
+        kafka.admin.create_topics([kafka.admin.NewTopic.of(topic).with_partitions(3)]).check()?
+        defer { let _ = kafka.admin.delete_topics([topic.clone()]) }
+        run(example, broker, topic)?
+    }
+}
+
+fn run(name: str, broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
     match name {
         "hello" => hello(broker, topic)?
         "typed" => typed(broker, topic)?
@@ -46,9 +49,3 @@ fn run(name: str, broker: str, topic: str) needs { kafka.Host, std.sys.Host, std
         _ => metrics(broker, topic)?
     }
 }
-
-fn create(topic: str, partitions: i32) needs { kafka.admin.Admin } fails { kafka.Error } {
-    let _ = result_of(kafka.admin.create_topics([kafka.admin.NewTopic { name: topic.clone(), partitions: .Some(partitions) }]), topic)?
-}
-
-fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }

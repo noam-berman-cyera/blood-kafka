@@ -33,9 +33,9 @@ const FOR_TRANSACTION: i8 = 1
 pub enum Ask {
     Find { kind: i8, key: str }
     Init { identity: Identity, is_bump: bool }
-    AddPartitions { identity: Identity, partitions: Vec<kafka.cluster.TopicPartition> }
-    AddOffsets { identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata }
-    CommitOffsets { identity: Identity, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata }
+    AddPartitions { identity: Identity, partitions: Vec<kafka.TopicPartition> }
+    AddOffsets { identity: Identity, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, group: kafka.consumer.GroupMetadata }
+    CommitOffsets { identity: Identity, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, group: kafka.consumer.GroupMetadata }
     End { identity: Identity, commit: bool, is_v2: bool }
 }
 
@@ -59,9 +59,9 @@ pub struct Transactions {
     coordinator: Option<kafka.cluster.Node>
     group_coordinator: Option<kafka.cluster.Node>
     has_started: bool
-    new_partitions: Vec<kafka.cluster.TopicPartition>
-    asked_partitions: Vec<kafka.cluster.TopicPartition>
-    partitions: Vec<kafka.cluster.TopicPartition>
+    new_partitions: Vec<kafka.TopicPartition>
+    asked_partitions: Vec<kafka.TopicPartition>
+    partitions: Vec<kafka.TopicPartition>
     pending: Vec<Pending>
     order: u64
     tickets: u64
@@ -124,7 +124,7 @@ pub fn Producer.has_pending_requests<W: std.Storable>(p: Producer<W>) -> bool { 
 
 fn Producer.has_error<W: std.Storable>(p: Producer<W>) -> bool { p.txn.phase == .AbortableError || p.txn.phase == .FatalError }
 
-fn Producer.may_write_to<W: std.Storable>(p: Producer<W>, tp: kafka.cluster.TopicPartition) -> bool {
+fn Producer.may_write_to<W: std.Storable>(p: Producer<W>, tp: kafka.TopicPartition) -> bool {
     p.options.transactional_id.is_none() || p.txn.partitions.contains(tp)
 }
 
@@ -274,7 +274,7 @@ fn Producer.complete<W: std.Storable>(mut p: Producer<W>, commit: bool) -> u64 {
     ticket
 }
 
-pub fn Producer.send_offsets<W: std.Storable>(mut p: Producer<W>, offsets: Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>, group: kafka.consumer.GroupMetadata) -> u64 fails { kafka.Error } {
+pub fn Producer.send_offsets<W: std.Storable>(mut p: Producer<W>, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, group: kafka.consumer.GroupMetadata) -> u64 fails { kafka.Error } {
     p.check_transactional()?
     p.check_no_transition("sendOffsetsToTransaction")?
     p.check_usable()?
@@ -290,7 +290,7 @@ pub fn Producer.send_offsets<W: std.Storable>(mut p: Producer<W>, offsets: Vec<(
 }
 
 /// Makes a partition part of the transaction.
-pub fn Producer.join<W: std.Storable>(mut p: Producer<W>, tp: kafka.cluster.TopicPartition) fails { kafka.Error } {
+pub fn Producer.join<W: std.Storable>(mut p: Producer<W>, tp: kafka.TopicPartition) fails { kafka.Error } {
     if !p.options.idempotence { return }
     p.check_usable()?
     p.check_no_transition("send")?

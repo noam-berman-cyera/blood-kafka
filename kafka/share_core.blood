@@ -8,7 +8,7 @@ namespace kafka.share
 pub enum Ask {
     Subscribe { topics: Vec<str> }
     Subscription
-    Poll { wait_ms: i64, check: fn(Raw) -> Option<Origin> }
+    Poll { wait_ms: i64, check: fn(Raw) -> Option<kafka.BadRecord.Part> }
     /// `by_number` is for records that could not be read.
     Acknowledge { topic: str, partition: i32, offset: i64, what: AcknowledgeType, by_number: bool }
     CommitSync { wait_ms: Option<i64> }
@@ -28,7 +28,7 @@ pub enum Answer {
     Done
     Subscription { topics: Vec<str> }
     Records { records: Vec<Raw> }
-    Unreadable { origin: Origin, record: Raw }
+    Unreadable { part: kafka.BadRecord.Part, record: Raw }
     Committed { results: Vec<Committed> }
     LockTimeout { ms: Option<i32> }
     Metrics { all: Vec<(kafka.metrics.Name, kafka.metrics.Value)> }
@@ -130,7 +130,7 @@ fn done() -> Step { .Done { answer: .Done } }
 
 fn failed(kind: kafka.Kind, message: str) -> Step { .Failed { error: problem(kind, message) } }
 
-fn Core.begin(mut k: Core, move ask: Ask, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+fn Core.begin(mut k: Core, move ask: Ask, check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Step {
     if ask is .Close { wait_ms } { return k.begin_close(wait_ms, now) }
     let asked = k.ask_meters(ask, now)
     if asked is .Some(step) { return step.clone() }
@@ -180,7 +180,7 @@ fn Core.begin(mut k: Core, move ask: Ask, check: fn(Raw) -> Option<Origin>, now:
 }
 
 /// Goes on with the call that waits.
-fn Core.go_on(mut k: Core, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+fn Core.go_on(mut k: Core, check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Step {
     let .Some(call) = std.mem.replace(mut k.call, .None) else { return done() }
     match call {
         .Poll { deadline, until } => {
@@ -299,7 +299,7 @@ fn Core.take_error(mut k: Core, now: i64) -> Option<kafka.Error> {
     .Some(errors[0].clone())
 }
 
-fn Core.poll(mut k: Core, wait_ms: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+fn Core.poll(mut k: Core, wait_ms: i64, check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Step {
     if k.take_error(now) is .Some(error) { return .Failed { error: error.clone() } }
     k.take_ended()
     if !k.options.is_explicit { k.current.accept_all() } else if !k.current.is_all_marked() {
@@ -322,7 +322,7 @@ fn Core.end_poll(mut k: Core, step: Step, now: i64) {
 }
 
 /// One round of a poll, up to where it waits.
-fn Core.look(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+fn Core.look(mut k: Core, deadline: i64, check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Step {
     if k.is_awake {
         k.is_awake = false
         return .Failed { error: wakeup_error() }
@@ -337,7 +337,7 @@ fn Core.look(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>, now: 
 }
 
 /// What a poll does after it waited.
-fn Core.look_again(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>, now: i64) -> Step {
+fn Core.look_again(mut k: Core, deadline: i64, check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Step {
     if k.collect([], check, now) is .Some(step) { return step.clone() }
     if k.take_error(now) is .Some(error) { return .Failed { error: error.clone() } }
     if now < deadline { return k.look(deadline, check, now) }
@@ -346,7 +346,7 @@ fn Core.look_again(mut k: Core, deadline: i64, check: fn(Raw) -> Option<Origin>,
 }
 
 /// Records for the user, if there are some. `said` goes with the next fetch, or alone.
-fn Core.collect(mut k: Core, said: [Said], check: fn(Raw) -> Option<Origin>, now: i64) -> Option<Step> {
+fn Core.collect(mut k: Core, said: [Said], check: fn(Raw) -> Option<kafka.BadRecord.Part>, now: i64) -> Option<Step> {
     let left = said.to_vec()
     let has_renewals = k.current.has_renewals()
     if !has_renewals && k.current.is_empty() {
@@ -357,7 +357,7 @@ fn Core.collect(mut k: Core, said: [Said], check: fn(Raw) -> Option<Origin>, now
             if c.counts { k.current = std.mem.replace(mut c.got, Delivered {}) }
             return .Some(match failure {
                 .Error { error } => .Failed { error: error.clone() }
-                .Unreadable { what } => .Done { answer: .Unreadable { origin: what.origin, record: what.record.clone() } }
+                .Unreadable { what } => .Done { answer: .Unreadable { part: what.part, record: what.record.clone() } }
             })
         }
         if !c.got.is_empty() {

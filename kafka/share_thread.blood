@@ -24,7 +24,7 @@ fn release_home(move home: std.sync.Shared<std.sync.Mutex<Home>>) {
     } })
 }
 
-/// One thread uses it. Only a `Wakeup` may be given to another.
+/// One thread uses it. Only a `Waker` may be given to another.
 pub linear struct Client {
     priv home: std.sync.Shared<std.sync.Mutex<Home>>
     priv news: std.sync.Channel<()>
@@ -32,30 +32,30 @@ pub linear struct Client {
 }
 
 /// Lets any thread end a call that waits, or the next one that would.
-pub linear struct Wakeup { priv home: std.sync.Shared<std.sync.Mutex<Home>> }
+pub linear struct Waker { priv home: std.sync.Shared<std.sync.Mutex<Home>> }
 
-pub fn Wakeup.wakeup(w: Wakeup) {
+pub fn Waker.wake(w: Waker) {
     std.sync.Shared.with_mutex(w.home, { mut h => {
         h.core.wake()
         h.tell()
     } })
 }
 
-pub fn Wakeup.release(move w: Wakeup) {
-    let Wakeup { home } = move w
+pub fn Waker.release(move w: Waker) {
+    let Waker { home } = move w
     release_home(move home)
 }
 
-pub fn Client.live(given: Vec<(str, str)>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
-    let s = kafka.config.read(.ShareConsumer, given, NOT_MADE)?
+pub fn Client.live(config: kafka.ShareConsumer.Config) -> Client needs { kafka.Host } fails { kafka.Error } {
+    let s = kafka.config.read(.ShareConsumer, config.settings(), NOT_MADE)?
     launch(s, kafka.net.Network.open<Tag>(connect(s), s, NOT_MADE)?)?
 }
 
-pub fn Client.in_memory(given: Vec<(str, str)>, broker: std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+pub fn Client.in_memory(config: kafka.ShareConsumer.Config) -> Client needs { kafka.memory.Cluster, kafka.Host } fails { kafka.Error } {
     let all: Vec<(str, str)> = [("bootstrap.servers", "${kafka.memory.HOST}:${kafka.memory.FIRST_PORT}")]
-    for one in given { all.push(one.clone()) }
+    for one in config.settings() { all.push(one.clone()) }
     let s = kafka.config.read(.ShareConsumer, all, NOT_MADE)?
-    launch(s, kafka.net.Network.in_memory<Tag>(connect(s), broker.share()))?
+    launch(s, kafka.net.Network.in_memory<Tag>(connect(s), kafka.memory.Cluster.share()))?
 }
 
 const NOT_MADE: str = "Failed to construct Kafka share consumer"
@@ -69,7 +69,7 @@ fn connect(s: kafka.config.Settings) -> kafka.cluster.Cluster<Tag> {
 
 linear struct Work { home: std.sync.Shared<std.sync.Mutex<Home>>, net: kafka.net.Network<Tag> }
 
-fn launch(s: kafka.config.Settings, move net: kafka.net.Network<Tag>) -> Client needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+fn launch(s: kafka.config.Settings, move net: kafka.net.Network<Tag>) -> Client needs { kafka.Host } fails { kafka.Error } {
     let news: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
     let id = random_id()
     let now = kafka.net.now_ms()
@@ -89,7 +89,7 @@ fn launch(s: kafka.config.Settings, move net: kafka.net.Network<Tag>) -> Client 
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// The network's thread, until the consumer is closed.
-fn serve(move w: Work) needs { kafka.Host, std.sys.Threads } {
+fn serve(move w: Work) needs { kafka.Host } {
     while true {
         let wait = std.sync.Shared.with_mutex(w.home, { mut h => {
             let wait = h.core.turn(mut w.net.cluster, kafka.net.now_ms())
@@ -107,14 +107,14 @@ fn serve(move w: Work) needs { kafka.Host, std.sys.Threads } {
     end(move w)
 }
 
-fn end(move w: Work) needs { kafka.Host, std.sys.Threads } {
+fn end(move w: Work) needs { kafka.Host } {
     let Work { home, net } = move w
     kafka.net.Network.close(move net)
     release_home(move home)
 }
 
 pub fn Client.ask(c: Client, move ask: Ask) -> Answer fails { kafka.Error } {
-    let check: fn(Raw) -> Option<Origin> = if ask is .Poll { check, .. } { check } else { { _ => .None } }
+    let check: fn(Raw) -> Option<kafka.BadRecord.Part> = if ask is .Poll { check, .. } { check } else { { _ => .None } }
     let step = std.sync.Shared.with_mutex(c.home, { mut h => {
         let first = h.core.begin(move ask, check, kafka.net.now_ms())
         h.ring()
@@ -138,7 +138,7 @@ pub fn Client.ask(c: Client, move ask: Ask) -> Answer fails { kafka.Error } {
     .Done
 }
 
-pub fn Client.wakeup(c: Client) -> Wakeup { Wakeup { home: c.home.share() } }
+pub fn Client.waker(c: Client) -> Waker { Waker { home: c.home.share() } }
 
 const CLOSE_MS: i64 = 30_000
 

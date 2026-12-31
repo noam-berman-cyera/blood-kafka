@@ -39,7 +39,7 @@ struct Group {
     target: Option<Target> = .None
     current: Option<Target> = .None
     names: std.Map<kafka.wire.Uuid, str> = std.Map.new()
-    assigned: Vec<kafka.cluster.TopicPartition> = []
+    assigned: Vec<kafka.TopicPartition> = []
     is_reassigned: bool = false
     has_epoch: bool = false
 
@@ -170,7 +170,7 @@ fn Group.forget_target(mut g: Group) {
     g.names.clear()
 }
 
-fn Group.assign(mut g: Group, move parts: Vec<kafka.cluster.TopicPartition>) {
+fn Group.assign(mut g: Group, move parts: Vec<kafka.TopicPartition>) {
     g.assigned = parts
     g.is_reassigned = true
 }
@@ -216,7 +216,7 @@ fn Group.reconcile(mut g: Group, mut known: kafka.cluster.Metadata) {
     if g.state != .Reconciling || g.is_reconciled() { return }
     let .Some(target) = g.target else { return }
     let parts: Vec<(kafka.wire.Uuid, Vec<i32>)> = []
-    let tps: Vec<kafka.cluster.TopicPartition> = []
+    let tps: Vec<kafka.TopicPartition> = []
     let is_missing = false
     for (id, numbers) in target.parts {
         let name = g.names.get_cloned(id)
@@ -227,7 +227,7 @@ fn Group.reconcile(mut g: Group, mut known: kafka.cluster.Metadata) {
         }
         g.names.insert(id, topic.clone())
         parts.push((id, numbers.clone()))
-        for n in numbers { tps.push(kafka.cluster.TopicPartition { topic: topic.clone(), partition: n }) }
+        for n in numbers { tps.push(kafka.TopicPartition { topic: topic.clone(), partition: n }) }
     }
     if is_missing { known.want(true) }
     if g.current is .Some(c) && c.parts == parts {

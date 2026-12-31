@@ -15,11 +15,32 @@ pub struct Record<K, V> {
     pub value_size: i32
     pub key: K
     pub value: V
-    pub headers: Vec<kafka.records.Header>
+    pub headers: Vec<kafka.Header>
     pub leader_epoch: Option<i32>
     /// How often it was handed out, to any member: 1 the first time.
     pub delivery_count: i16
 }
+
+/// Says what became of a record of the last poll, as `accept`, `release`, `reject` and `renew` do. The broker hears it with the
+/// next `poll` or commit; until then a later word replaces this one. Only with `share_acknowledgement_mode: .Explicit`.
+pub fn Record.acknowledge<K, V>(r: Record<K, V>, what: AcknowledgeType) needs { kafka.ShareConsumer } fails { kafka.Error } {
+    let _ = kafka.ShareConsumer.ask(.Acknowledge { topic: r.topic.clone(), partition: r.partition, offset: r.offset, what, by_number: false })?
+}
+
+/// It is done.
+pub fn Record.accept<K, V>(r: Record<K, V>) needs { kafka.ShareConsumer } fails { kafka.Error } { r.acknowledge(.Accept)? }
+
+/// It is not done. Any member may get it again, with a higher delivery count.
+pub fn Record.release<K, V>(r: Record<K, V>) needs { kafka.ShareConsumer } fails { kafka.Error } { r.acknowledge(.Release)? }
+
+/// Nobody can do it.
+pub fn Record.reject<K, V>(r: Record<K, V>) needs { kafka.ShareConsumer } fails { kafka.Error } { r.acknowledge(.Reject)? }
+
+/// It takes longer: its lock starts again, and `poll` gives it again.
+pub fn Record.renew<K, V>(r: Record<K, V>) needs { kafka.ShareConsumer } fails { kafka.Error } { r.acknowledge(.Renew)? }
+
+/// The last header with this key.
+pub fn Record.header<K, V>(r: Record<K, V>, key: str) -> Option<kafka.Header> { kafka.last_header(r.headers, key) }
 
 /// A record as it came.
 pub struct Raw {
@@ -30,41 +51,33 @@ pub struct Raw {
     pub stamp: kafka.records.Stamp
     pub key: Option<Vec<u8>>
     pub value: Option<Vec<u8>>
-    pub headers: Vec<kafka.records.Header>
+    pub headers: Vec<kafka.Header>
     pub leader_epoch: Option<i32>
     pub delivery_count: i16
 }
 
-@derive(Copy, Eq, Show)
-pub enum Origin { Key, Value }
-
-/// A record whose key or value cannot be read as the wanted type. It has been released, so it comes
-/// again; `ShareConsumer.acknowledge_offset` with `Reject` or `Accept` ends that.
-pub struct Unreadable { pub origin: Origin, pub record: Raw, pub why: kafka.Error }
-
-impl Show for Unreadable {
-    fn show(u: Unreadable, mut out: str) {
-        out.push("RecordDeserializationException: Error deserializing ${if u.origin == .Key { "KEY" } else { "VALUE" }} for partition ${u.record.topic}-${u.record.partition} at offset ${u.record.offset}. The record has been released.")
-    }
-}
-
 fn view_of(bytes: Option<Vec<u8>>) -> Option<[u8]> { if bytes is .Some(b) { .Some(b[..]) } else { .None } }
 
-struct Unfit { origin: Origin, record: Raw }
+struct Unfit { part: kafka.BadRecord.Part, record: Raw }
 
 /// What of a record cannot be read as these types.
-pub fn check_types<K: kafka.Deserializer, V: kafka.Deserializer>(r: Raw) -> Option<Origin> {
+pub fn check_types<K: kafka.Deserializer, V: kafka.Deserializer>(r: Raw) -> Option<kafka.BadRecord.Part> {
     try { let _ = kafka.read<K>(view_of(r.key))? } catch { _ => return .Some(.Key) }
     try { let _ = kafka.read<V>(view_of(r.value))? } catch { _ => return .Some(.Value) }
     .None
 }
 
 /// The error for a record that `check_types` refused.
-pub fn unreadable<K: kafka.Deserializer, V: kafka.Deserializer>(origin: Origin, record: Raw) -> Unreadable {
-    let read = try {
-        if origin == .Key { let _ = kafka.read<K>(view_of(record.key))? } else { let _ = kafka.read<V>(view_of(record.value))? }
+pub fn unreadable<K: kafka.Deserializer, V: kafka.Deserializer>(part: kafka.BadRecord.Part, r: Raw) -> kafka.Error {
+    let read = try { if part == .Key { let _ = kafka.read<K>(view_of(r.key))? } else { let _ = kafka.read<V>(view_of(r.value))? } }
+    kafka.Error {
+        kind: .RecordDeserialization
+        message: "Error deserializing ${if part == .Key { "KEY" } else { "VALUE" }} for partition ${r.topic}-${r.partition} at offset ${r.offset}. The record has been released."
+        cause: if read is .Err(e) { "$e" } else { "" }
+        record: .Some(std.Box.new(kafka.BadRecord {
+            at: kafka.partition(r.topic, r.partition), offset: r.offset, part, key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone(), timestamp: r.timestamp, stamp: r.stamp
+        }))
     }
-    Unreadable { origin, record: record.clone(), why: if read is .Err(e) { e.clone() } else { problem(.Serialization, "") } }
 }
 
 pub fn decoded<K: kafka.Deserializer + std.Storable, V: kafka.Deserializer + std.Storable>(r: Raw) -> Record<K, V> fails { kafka.Error } {
@@ -191,7 +204,7 @@ fn Fetched.reject(mut f: Fetched, mut into: InFlight) {
 /// Takes at least `most` records if there are so many, and then the rest of the batch: the broker
 /// expects a batch to be worked on as a whole. A failure after some records waits for the next call.
 /// `check` says why a record is of no use to the user, if it is not.
-fn Fetched.take(mut f: Fetched, how: Reading, check: fn(Raw) -> Option<Origin>) -> InFlight fails { kafka.Error } {
+fn Fetched.take(mut f: Fetched, how: Reading, check: fn(Raw) -> Option<kafka.BadRecord.Part>) -> InFlight fails { kafka.Error } {
     let out = InFlight { node: f.node, lock_ms: f.lock_ms }
     if std.mem.replace(mut f.broken, .None) is .Some(e) {
         f.reject(mut out)
@@ -231,8 +244,8 @@ fn Fetched.take(mut f: Fetched, how: Reading, check: fn(Raw) -> Option<Origin>) 
         let size = record.size
         let one = f.record(move record, f.acquired[f.done].1)
         f.done += 1
-        if check(one) is .Some(origin) {
-            let bad = Unfit { origin, record: one }
+        if check(one) is .Some(part) {
+            let bad = Unfit { part, record: one }
             if out.is_empty() { out.release(bad) } else {
                 f.unreadable = .Some(bad)
                 out.is_cut = true
@@ -487,7 +500,7 @@ struct Collected {
 }
 
 /// Up to `most` records, or a few more to finish a batch.
-fn Buffer.collect(mut b: Buffer, how: Reading, check: fn(Raw) -> Option<Origin>) -> Collected {
+fn Buffer.collect(mut b: Buffer, how: Reading, check: fn(Raw) -> Option<kafka.BadRecord.Part>) -> Collected {
     let out = Collected {}
     let left = how.most.to_i64()
     while left > 0 {

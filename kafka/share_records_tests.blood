@@ -27,10 +27,10 @@ fn fetched_of(tip: TopicIdPartition, move data: Vec<u8>, acquired: [(i64, i64, i
     Fetched.of(1, tip, move p, .None)
 }
 
-fn all_readable(r: Raw) -> Option<Origin> { .None }
+fn all_readable(r: Raw) -> Option<kafka.BadRecord.Part> { .None }
 
 /// Offset 12 is of no use.
-fn not_twelve(r: Raw) -> Option<Origin> { if r.offset == 12 { .Some(.Value) } else { .None } }
+fn not_twelve(r: Raw) -> Option<kafka.BadRecord.Part> { if r.offset == 12 { .Some(.Value) } else { .None } }
 
 fn reading(most: u64) -> Reading { Reading { most, check_crcs: true, keeps: false } }
 
@@ -39,7 +39,7 @@ fn shown(mut c: Collected) -> str {
     let out = std.text.join(c.got.records().map({ r => "${r.offset}*${r.delivery_count}" }), " ")
     for said in c.got.take_acks() { out.push(" | ${said.acks.ranges().map({ r => "${r.first}-${r.last}:${r.types}" })}") }
     if c.failure is .Some(.Error { error }) { out.push(" ! ${error.message}") }
-    if c.failure is .Some(.Unreadable { what }) { out.push(" ! ${unreadable<str, i64>(what.origin, what.record)}") }
+    if c.failure is .Some(.Unreadable { what }) { out.push(" ! ${unreadable<str, i64>(what.part, what.record)}") }
     out
 }
 

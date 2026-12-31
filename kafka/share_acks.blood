@@ -25,7 +25,7 @@ priv const RENEW: i8 = 4
 @derive(Eq, Show, Hash)
 pub struct TopicIdPartition { pub topic_id: kafka.wire.Uuid, pub topic: str, pub partition: i32 }
 
-pub fn TopicIdPartition.tp(t: TopicIdPartition) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: t.topic.clone(), partition: t.partition } }
+pub fn TopicIdPartition.tp(t: TopicIdPartition) -> kafka.TopicPartition { kafka.TopicPartition { topic: t.topic.clone(), partition: t.partition } }
 
 fn TopicIdPartition.name(t: TopicIdPartition) -> str { "${t.topic}-${t.partition}" }
 

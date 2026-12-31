@@ -12,7 +12,7 @@ fn memory() -> std.sync.Shared<std.sync.Mutex<kafka.memory.Broker>> { std.sync.S
 test "a program sends records and hears where they are" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "0")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("linger.ms", "0")])) } {
         let first = kafka.Producer.send(text("a", "one"))?
         assert first.get()?.offset == 0
         kafka.Producer.send(text("a", "two"))?.forget()
@@ -27,7 +27,7 @@ test "a program sends records and hears where they are" {
 test "what was sent is delivered when the producer ends" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("linger.ms", "60000"), ("delivery.timeout.ms", "120000")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("linger.ms", "60000"), ("delivery.timeout.ms", "120000")])) } {
         for i in 0i32..100 { kafka.Producer.send(text("a", "$i"))?.forget() }
     }
     assert read(broker, "a").len() == 100
@@ -36,11 +36,11 @@ test "what was sent is delivered when the producer ends" {
 test "outcomes come through an inbox in order" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config {}) } {
         let inbox = kafka.Producer.inbox()
-        for i in 0u64..50 { kafka.Producer.send_into(text("a", "$i"), inbox, i)? }
+        for i in 0u64..50 { inbox.send(text("a", "$i"), i)? }
         for i in 0u64..50 {
-            let .Some(next) = kafka.Producer.next_delivery(inbox, 5000) else { assert false }
+            let .Some(next) = inbox.next(5000) else { assert false }
             assert next.tag == i && next.result is .Ok(_)
         }
     }
@@ -49,7 +49,7 @@ test "outcomes come through an inbox in order" {
 test "a transaction from a program" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("transactional.id", "x")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("transactional.id", "x")])) } {
         kafka.Producer.init_transactions()?
         kafka.Producer.begin_transaction()?
         kafka.Producer.send(text("a", "lost"))?.forget()
@@ -65,7 +65,7 @@ test "a topic that nobody has makes send fail in time" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.block.ms", "300")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("max.block.ms", "300")])) } {
         let answer = try { kafka.Producer.send(text("no", "x"))?.get()? }
         assert answer is .Err(e) && e.kind == .Timeout && e.message == "Topic no not present in metadata after 300 ms."
     }
@@ -74,7 +74,7 @@ test "a topic that nobody has makes send fail in time" {
 test "a record that is too large is refused with the words that Java uses" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.request.size", "100")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("max.request.size", "100")])) } {
         let answer = try { kafka.Producer.send(kafka.Record { topic: "a", value: .Some(std.Vec.filled(200, 7u8)) })?.get()? }
         assert answer is .Err(e) && e.kind == .RecordTooLarge && e.message == "The message is 286 bytes when serialized which is larger than 100, which is the value of the max.request.size configuration."
     }
@@ -83,7 +83,7 @@ test "a record that is too large is refused with the words that Java uses" {
 test "senders wait for memory instead of failing" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("buffer.memory", "40000"), ("linger.ms", "1000"), ("delivery.timeout.ms", "60000")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("buffer.memory", "40000"), ("linger.ms", "1000"), ("delivery.timeout.ms", "60000")])) } {
         for i in 0i32..200 { kafka.Producer.send(kafka.Record { topic: "a", value: .Some(std.Vec.filled(1000, 7u8)) })?.forget() }
         kafka.Producer.flush()
     }
@@ -94,7 +94,7 @@ test "senders wait for memory instead of failing" {
 priv layer Stamped: kafka.Producer needs { kafka.Producer } {
     fn send(record: kafka.Record) -> kafka.Sent fails { kafka.Error } {
         let changed = record.clone()
-        changed.headers.push(kafka.records.Header { key: "by", value: .Some(std.bytes.of_str("me")) })
+        changed.headers.push(kafka.Header { key: "by", value: .Some(std.bytes.of_str("me")) })
         kafka.Producer.send(changed)?
     }
     ..
@@ -103,7 +103,7 @@ priv layer Stamped: kafka.Producer needs { kafka.Producer } {
 test "a layer around the producer changes records on their way" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []), Stamped } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config {}), Stamped } {
         let _ = kafka.Producer.send(text("a", "one"))?.get()?
     }
     std.sync.Shared.with_mutex(broker, { mut b => { assert b.records("a", 0)[0].headers[0].key == "by" } })
@@ -118,7 +118,7 @@ layer Marked(mark: str): kafka.Producer needs { kafka.Producer } {
 fn marked(record: kafka.Record, mark: str) -> kafka.Record {
     let changed = record.clone()
     changed.partition = .Some(1)
-    changed.headers.push(kafka.records.Header { key: "mark", value: .Some(std.bytes.of_str(mark)) })
+    changed.headers.push(kafka.Header { key: "mark", value: .Some(std.bytes.of_str(mark)) })
     changed
 }
 
@@ -126,7 +126,7 @@ test "a layer around the producer changes records and chooses partitions" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.create_topic("p", 2) })
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []), Marked("m") } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config {}), Marked("m") } {
         assert kafka.Producer.send(kafka.record("p", "key", 7i64)?)?.get()?.partition == 1
     }
     let kept = std.sync.Shared.with_mutex(broker, { mut b => b.records("p", 1) })
@@ -137,7 +137,7 @@ test "a topic that is not there yet is asked for with pauses" {
     let broker = memory()
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.auto_create_partitions = 0 })
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, [("max.block.ms", "600")]) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config.of([("max.block.ms", "600")])) } {
         let why = try { let _ = kafka.Producer.send(text("none", "x"))?.get()?; "" } catch { e => e.kind.name() }
         std.test.assert_eq_str("", why, "TimeoutException")
     }
@@ -151,7 +151,7 @@ test "a refused client tries again with pauses" {
     defer std.sync.Shared.release_mutex(move broker)
     std.sync.Shared.with_mutex(broker, { mut b => b.refuses = .Some(kafka.Error { kind: .SaslAuthentication, message: "no" }) })
     let started = std.sync.wait_clock_ns()
-    provide { kafka.openssl.Sys, kafka.Host, std.sys.Threads.Live, kafka.Producer.Memory(broker, []) } {
+    provide { kafka.openssl.Sys, kafka.Host, kafka.memory.Cluster.Of(broker), kafka.Producer.Memory(kafka.Producer.Config {}) } {
         for _ in 0i32..5 {
             let why = try { let _ = kafka.Producer.send(text("a", "x"))?.get()?; "" } catch { e => e.kind.name() }
             std.test.assert_eq_str("", why, "SaslAuthenticationException")

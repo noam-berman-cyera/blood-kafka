@@ -58,9 +58,9 @@ priv fn read_prefixed<M: kafka.wire.Message>(bytes: Vec<u8>, what: str) -> M fai
 /// The instance id is not among these bytes; the coordinator sends it beside them.
 pub fn Subscription.decode(bytes: Vec<u8>) -> Subscription fails { kafka.Error } {
     let m = read_prefixed<kafka.messages.ConsumerProtocolSubscription>(bytes, "subscription")?
-    let owned: Vec<TopicPartition> = []
+    let owned: Vec<kafka.TopicPartition> = []
     for one in m.owned_partitions {
-        for partition in one.partitions { owned.push(TopicPartition { topic: one.topic.clone(), partition }) }
+        for partition in one.partitions { owned.push(kafka.TopicPartition { topic: one.topic.clone(), partition }) }
     }
     Subscription {
         topics: m.topics
@@ -85,9 +85,9 @@ pub fn Assignment.encode(a: Assignment, version: i16) -> Vec<u8> fails { kafka.E
 
 pub fn Assignment.decode(bytes: Vec<u8>) -> Assignment fails { kafka.Error } {
     let m = read_prefixed<kafka.messages.ConsumerProtocolAssignment>(bytes, "assignment")?
-    let partitions: Vec<TopicPartition> = []
+    let partitions: Vec<kafka.TopicPartition> = []
     for one in m.assigned_partitions {
-        for partition in one.partitions { partitions.push(TopicPartition { topic: one.topic.clone(), partition }) }
+        for partition in one.partitions { partitions.push(kafka.TopicPartition { topic: one.topic.clone(), partition }) }
     }
     Assignment { partitions, user_data: m.user_data }
 }

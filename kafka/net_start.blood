@@ -6,7 +6,7 @@ struct Search { addresses: Vec<(str, i32)>, limit_ms: i64, pause_ms: i64, until:
 /// The connections of a client with these configs. `what` is what Java says when a client cannot be made.
 /// Without `bootstrap.resolve.timeout.ms` a name must be found now. Otherwise the search goes on in `turn`, and its
 /// failure ends every call from then on.
-pub fn Network.open<T: std.Storable>(move cluster: kafka.cluster.Cluster<T>, s: kafka.config.Settings, what: str) -> Network<T> needs { kafka.Host, std.sys.Threads } fails { kafka.Error } {
+pub fn Network.open<T: std.Storable>(move cluster: kafka.cluster.Cluster<T>, s: kafka.config.Settings, what: str) -> Network<T> needs { kafka.Host } fails { kafka.Error } {
     let addresses = s.bootstrap().map({ a => (a.host.clone(), a.port.to_i32()) })
     if s.text("client.dns.lookup") == "resolve_canonical_bootstrap_servers_only" {
         fail kafka.config.not_made(what, kafka.Error { kind: .Config, message: "client.dns.lookup=resolve_canonical_bootstrap_servers_only needs the names of addresses, which Blood cannot look up" })

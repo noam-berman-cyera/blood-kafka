@@ -79,12 +79,12 @@ pub struct StreamsGroup {
 }
 
 pub struct DescribeStreamsOptions {
-    pub timeout_ms: Option<i32> = .None
+    pub timeout_ms: Option<i64> = .None
     pub include_authorized_operations: bool = false
     pub include_topology: bool = false
 }
 
-pub fn describe_streams_groups(ids: [str], options: DescribeStreamsOptions = DescribeStreamsOptions {}) -> std.OrderedMap<str, Result<StreamsGroup, kafka.Error>> needs { Admin } {
+pub fn describe_streams_groups(ids: [str], options: DescribeStreamsOptions = DescribeStreamsOptions {}) -> Results<str, StreamsGroup> needs { Admin } {
     run(job("describeStreamsGroups", options.timeout_ms, "STREAMS_GROUP_DESCRIBE"), ids, { id => .Group(id.clone()) }, { peer, ids => try {
         peer.ask(Rpc.of(kafka.messages.StreamsGroupDescribeRequest.API, "STREAMS_GROUP_DESCRIBE"), { _ => .Ok(kafka.messages.StreamsGroupDescribeRequest {
             group_ids: ids.to_vec(), include_authorized_operations: options.include_authorized_operations, include_topology_description: options.include_topology

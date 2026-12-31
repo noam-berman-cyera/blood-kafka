@@ -2,31 +2,34 @@ namespace examples
 
 /// A share group hands out single records, like a queue: members do not own partitions, and say of each record
 /// whether it is done, should come again, or is no good.
-fn share(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    provide { kafka.admin.Admin.Live([("bootstrap.servers", broker.clone())]) } {
+fn share(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    provide { kafka.admin.Live(kafka.admin.Config { bootstrap_servers: [broker.clone()] }) } {
         // A new share group starts with what comes after it, unless its settings say otherwise.
-        let settings = kafka.admin.ConfigResource { kind: .Group, name: topic.clone() }
-        all_done(kafka.admin.incremental_alter_configs(ordered([(settings, [("share.auto.offset.reset", .Set { value: "earliest" })])])))?
+        kafka.admin.alter_configs([(.Group(topic.clone()), [("share.auto.offset.reset", .Set("earliest"))])]).check()?
     }
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
-        for job in ["send mail", "flaky job", "broken job"] { let _ = kafka.Producer.send(kafka.record(topic, (), job.clone())?)?.get()? }
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] }) } {
+        for job in ["send mail", "flaky job", "broken job"] { let _ = kafka.Producer.write(kafka.record(topic, (), job.clone())?)? }
     }
 
-    provide { kafka.ShareConsumer.Live([("bootstrap.servers", broker.clone()), ("group.id", topic.clone()), ("share.acknowledgement.mode", "explicit")]) } {
-        kafka.ShareConsumer.subscribe([topic.clone()])?
+    provide { kafka.ShareConsumer.Live(kafka.ShareConsumer.Config { bootstrap_servers: [broker.clone()], group_id: topic.clone(), share_acknowledgement_mode: .Explicit }) } {
+        kafka.ShareConsumer.subscribe_to(topic)?
         let left = 3i32
         while left > 0 {
-            for r in kafka.ShareConsumer.poll<(), str>(1000)? {
-                let what: kafka.share.AcknowledgeType = if r.value == "broken job" { .Reject } else if r.value == "flaky job" && r.delivery_count == 1 { .Release } else { .Accept }
-                let word = match what { .Accept => "done", .Release => "again, please", .Reject => "no good", .Renew => "needs longer" }
-                say("${r.value}, try ${r.delivery_count}: $word")
-                kafka.ShareConsumer.acknowledge(r, what)?
-                if what != .Release { left -= 1 }
+            for r in kafka.ShareConsumer.poll<(), str>()? {
+                if r.value == "broken job" {
+                    println("${r.value}, try ${r.delivery_count}: no good")
+                    r.reject()?
+                    left -= 1
+                } else if r.value == "flaky job" && r.delivery_count == 1 {
+                    println("${r.value}, try ${r.delivery_count}: again, please")
+                    r.release()?
+                } else {
+                    println("${r.value}, try ${r.delivery_count}: done")
+                    r.accept()?
+                    left -= 1
+                }
             }
-            for c in kafka.ShareConsumer.commit_sync(.None)? { if c.error is .Some(e) { fail e.clone() } }
+            for c in kafka.ShareConsumer.commit()? { if c.error is .Some(e) { fail e.clone() } }
         }
-    } catch {
-        kafka.Error { kind, message, cause } => fail kafka.Error { kind, message, cause }
-        kafka.share.Unreadable { why, .. } => fail why
     }
 }

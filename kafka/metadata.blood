@@ -4,12 +4,6 @@ namespace kafka.cluster
 @derive(Eq, Show)
 pub struct Node { pub id: i32, pub host: str, pub port: i32, pub rack: Option<str> = .None }
 
-@derive(Eq, Hash)
-pub struct TopicPartition { pub topic: str, pub partition: i32 }
-
-/// As Java prints it.
-impl Show for TopicPartition { fn show(tp: TopicPartition, mut out: str) { out.push("${tp.topic}-${tp.partition}") } }
-
 @derive(Eq, Show)
 pub struct Partition {
     pub partition: i32
@@ -42,7 +36,7 @@ pub struct Metadata {
     /// The version that starting over left. It told nothing, so nobody who waits is woken for it.
     pub restarted_at: u64
     priv errors: std.Map<str, i16>
-    priv seen_epochs: std.Map<TopicPartition, i32>
+    priv seen_epochs: std.Map<kafka.TopicPartition, i32>
     priv bootstrap: Vec<Node>
     priv refresh: kafka.Backoff
     priv expire_ms: i64
@@ -198,7 +192,7 @@ pub fn Metadata.update(mut m: Metadata, answer: kafka.messages.MetadataResponse,
     m.controller = if answer.controller_id >= 0 { .Some(answer.controller_id) } else { .None }
     m.nodes = []
     for b in answer.brokers { m.nodes.push(Node { id: b.node_id, host: b.host.clone(), port: b.port, rack: b.rack.clone() }) }
-    let gone: Vec<TopicPartition> = []
+    let gone: Vec<kafka.TopicPartition> = []
     for (tp, _) in m.seen_epochs.entries() { if !keep(tp.topic, false, kafka.wire.NO_UUID) { gone.push(tp.clone()) } }
     for tp in gone { let _ = m.seen_epochs.remove(tp) }
 }
@@ -208,7 +202,7 @@ priv const TOPIC_AUTHORIZATION_FAILED: i16 = 29
 
 /// Whether an answer may replace what is known of a partition. An answer can come from a broker that is behind.
 priv fn Metadata.is_newer(mut m: Metadata, topic: str, partition: i32, epoch: Option<i32>, is_other_topic: bool) -> bool {
-    let key = TopicPartition { topic: topic.clone(), partition }
+    let key = kafka.TopicPartition { topic: topic.clone(), partition }
     let .Some(new) = epoch else {
         let _ = m.seen_epochs.remove(key)
         m.repeats = 0
@@ -224,7 +218,7 @@ priv fn Metadata.is_newer(mut m: Metadata, topic: str, partition: i32, epoch: Op
 }
 
 /// Notes that a broker answered with a newer epoch, which means that the leader has moved.
-pub fn Metadata.saw_epoch(mut m: Metadata, tp: TopicPartition, epoch: i32) -> bool {
+pub fn Metadata.saw_epoch(mut m: Metadata, tp: kafka.TopicPartition, epoch: i32) -> bool {
     let old = m.seen_epochs.get(tp) ?? epoch
     if epoch <= old { return false }
     let _ = m.seen_epochs.insert(tp.clone(), epoch)
@@ -232,17 +226,17 @@ pub fn Metadata.saw_epoch(mut m: Metadata, tp: TopicPartition, epoch: i32) -> bo
     true
 }
 
-pub fn Metadata.last_epoch(m: Metadata, tp: TopicPartition) -> Option<i32> {
+pub fn Metadata.last_epoch(m: Metadata, tp: kafka.TopicPartition) -> Option<i32> {
     try { .Some(m.seen_epochs.get(tp)?) } catch { _ => .None }
 }
 
 /// Where a broker said that a partition has moved, without asking for metadata again.
-pub struct Moved { pub to: TopicPartition, pub leader: i32, pub epoch: i32 }
+pub struct Moved { pub to: kafka.TopicPartition, pub leader: i32, pub epoch: i32 }
 
-pub fn Metadata.moved(mut m: Metadata, moves: [Moved], nodes: [Node]) -> Vec<TopicPartition> {
+pub fn Metadata.moved(mut m: Metadata, moves: [Moved], nodes: [Node]) -> Vec<kafka.TopicPartition> {
     let known = nodes.to_vec()
     for old in m.nodes { if !known.any({ n => n.id == old.id }) { known.push(old.clone()) } }
-    let done: Vec<TopicPartition> = []
+    let done: Vec<kafka.TopicPartition> = []
     for one in moves {
         if one.leader < 0 || one.epoch < 0 || !known.any({ n => n.id == one.leader }) { continue }
         if m.leader(one.to).epoch is .Some(now) && one.epoch <= now { continue }
@@ -267,7 +261,7 @@ priv fn Metadata.put_partition(mut m: Metadata, topic: str, move p: Partition) {
 
 pub fn Metadata.topic(m: Metadata, name: str) -> Option<Topic> { try { .Some(m.topics.get(name)?.clone()) } catch { _ => .None } }
 
-pub fn Metadata.partition(m: Metadata, tp: TopicPartition) -> Option<Partition> {
+pub fn Metadata.partition(m: Metadata, tp: kafka.TopicPartition) -> Option<Partition> {
     let .Some(topic) = m.topic(tp.topic) else { return .None }
     for p in topic.partitions { if p.partition == tp.partition { return .Some(p.clone()) } }
     .None
@@ -282,7 +276,7 @@ pub fn Metadata.node(m: Metadata, id: i32) -> Option<Node> {
 pub struct Leader { pub node: Option<Node>, pub epoch: Option<i32> }
 
 /// The leader of a partition, unless a newer epoch than the known one was seen.
-pub fn Metadata.leader(m: Metadata, tp: TopicPartition) -> Leader {
+pub fn Metadata.leader(m: Metadata, tp: kafka.TopicPartition) -> Leader {
     let seen = m.last_epoch(tp)
     let .Some(p) = m.partition(tp) else { return Leader { node: .None, epoch: seen } }
     if seen is .Some(epoch) && (p.epoch ?? -1) != epoch { return Leader { node: .None, epoch: seen } }

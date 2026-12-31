@@ -1,44 +1,41 @@
 namespace examples
 
 /// Reads one partition without a group and moves around in it.
-fn positions(broker: str, topic: str) needs { kafka.Host, std.sys.Threads, std.sys.Stdio } fails { kafka.Error } {
-    let place = kafka.cluster.TopicPartition { topic: topic.clone(), partition: 0 }
-    provide { kafka.Producer.Live([("bootstrap.servers", broker.clone())]) } {
-        for i in 0i64..10 {
-            // One record for each second after this moment in 2023.
-            let _ = kafka.Producer.send(kafka.Record { topic: topic.clone(), partition: .Some(0), timestamp: .Some(1_700_000_000_000 + i * 1000), value: .Some(std.bytes.of_str("v$i")) })?.get()?
-        }
+fn positions(broker: str, topic: str) needs { kafka.Host, std.sys.Stdio } fails { kafka.Error } {
+    let place = kafka.partition(topic, 0)
+    provide { kafka.Producer.Live(kafka.Producer.Config { bootstrap_servers: [broker.clone()] }) } {
+        // One record for each second after this moment in 2023.
+        for i in 0i64..10 { let _ = kafka.Producer.write(kafka.record(topic, (), "v$i")?.with_partition(0).with_timestamp(1_700_000_000_000 + i * 1000))? }
     }
 
-    let settings: Vec<(str, str)> = [("bootstrap.servers", broker.clone()), ("max.poll.records", "3")]
-    provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), kafka.consumer.NoCalls } {
-        let all = [place.clone()]
-        kafka.Consumer.assign(all)?
-        say("offsets ${kafka.Consumer.beginning_offsets(all, .None)?[0].1} to ${kafka.Consumer.end_offsets(all, .None)?[0].1}")
+    provide { kafka.Consumer.Live(kafka.Consumer.Config { bootstrap_servers: [broker.clone()], max_poll_records: 3 }) } {
+        kafka.Consumer.assign([place.clone()])?
+        let first = kafka.Consumer.beginning_offsets([place.clone()])?.get_cloned(place) ?? 0
+        let end = kafka.Consumer.end_offsets([place.clone()])?.get_cloned(place) ?? 0
+        println("offsets $first to $end")
 
-        kafka.Consumer.seek_to_beginning(all)?
-        say("from the start: ${next_values()?}")
+        kafka.Consumer.seek_to_beginning()?
+        println("from the start: ${next_values()?}")
         kafka.Consumer.seek(place, 7)?
-        say("from offset 7: ${next_values()?}")
+        println("from offset 7: ${next_values()?}")
 
-        let found = kafka.Consumer.offsets_for_times([(place.clone(), 1_700_000_004_500)], .None)?
-        if found[0].1 is .Some(at) {
-            kafka.Consumer.seek(place, at.offset)?
-            say("from half past the fourth second: ${next_values()?}")
+        if kafka.Consumer.offsets_for_times([(place.clone(), 1_700_000_004_500)])?.get_cloned(place) is .Some(.Some(found)) {
+            kafka.Consumer.seek(place, found.offset)?
+            println("from half past the fourth second: ${next_values()?}")
         }
 
-        kafka.Consumer.pause(all)?
-        say("while it is paused: ${kafka.Consumer.poll<(), str>(300)?.records.len()} records")
-        kafka.Consumer.resume(all)?
-        say("after that: ${next_values()?}")
-        if kafka.Consumer.current_lag(place)? is .Some(lag) { say("$lag records are left") }
+        kafka.Consumer.pause([place.clone()])?
+        println("while it is paused: ${kafka.Consumer.poll<(), str>(300)?.len()} records")
+        kafka.Consumer.resume([place.clone()])?
+        println("after that: ${next_values()?}")
+        if kafka.Consumer.lag(place)? is .Some(lag) { println("$lag records are left") }
     }
 }
 
 /// The values of the next poll that has some.
-fn next_values() -> Vec<str> needs { kafka.Consumer, kafka.consumer.NoCalls } fails { kafka.Error } {
+fn next_values() -> Vec<str> needs { kafka.Consumer } fails { kafka.Error } {
     loop {
-        let records = kafka.Consumer.poll<(), str>(1000)?.records
-        if records.len() > 0 { return records.map({ r => r.value.clone() }) }
+        let got = kafka.Consumer.poll<(), str>()?
+        if !got.is_empty() { return got.records.map({ r => r.value.clone() }) }
     }
 }

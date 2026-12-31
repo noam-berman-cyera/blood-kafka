@@ -10,19 +10,19 @@ pub enum Ask {
     /// An RE2/J pattern, which the broker evaluates.
     SubscribeBrokerPattern { pattern: str, has_listener: bool }
     Unsubscribe
-    Assign { partitions: Vec<kafka.cluster.TopicPartition> }
+    Assign { partitions: Vec<kafka.TopicPartition> }
     Poll { wait_ms: i64 }
     /// Everything that was read when no offsets are given.
-    Commit { offsets: Option<Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>>, wait_ms: i64 }
-    CommitAsync { offsets: Option<Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>> }
-    Committed { partitions: Vec<kafka.cluster.TopicPartition>, wait_ms: i64 }
-    Position { tp: kafka.cluster.TopicPartition, wait_ms: i64 }
-    Seek { tp: kafka.cluster.TopicPartition, offset: i64, epoch: Option<i32> }
+    Commit { offsets: Option<Vec<(kafka.TopicPartition, kafka.CommittedOffset)>>, wait_ms: i64 }
+    CommitAsync { offsets: Option<Vec<(kafka.TopicPartition, kafka.CommittedOffset)>> }
+    Committed { partitions: Vec<kafka.TopicPartition>, wait_ms: i64 }
+    Position { tp: kafka.TopicPartition, wait_ms: i64 }
+    Seek { tp: kafka.TopicPartition, offset: i64, epoch: Option<i32> }
     /// Starts again at an end; all partitions when none are named.
-    SeekTo { partitions: Vec<kafka.cluster.TopicPartition>, reset: Reset }
-    Pause { partitions: Vec<kafka.cluster.TopicPartition>, paused: bool }
-    Search { wanted: Vec<(kafka.cluster.TopicPartition, i64)>, wait_ms: i64 }
-    Lag { tp: kafka.cluster.TopicPartition }
+    SeekTo { partitions: Vec<kafka.TopicPartition>, reset: Reset }
+    Pause { partitions: Vec<kafka.TopicPartition>, paused: bool }
+    Search { wanted: Vec<(kafka.TopicPartition, i64)>, wait_ms: i64 }
+    Lag { tp: kafka.TopicPartition }
     /// The partitions of one topic, or of all.
     Topics { name: Option<str>, wait_ms: i64 }
     State
@@ -51,11 +51,11 @@ pub enum Ask {
 
 /// What the caller has to tell the user's listener before its call can go on.
 pub enum Callback {
-    Assigned { partitions: Vec<kafka.cluster.TopicPartition> }
-    Revoked { partitions: Vec<kafka.cluster.TopicPartition> }
-    Lost { partitions: Vec<kafka.cluster.TopicPartition> }
+    Assigned { partitions: Vec<kafka.TopicPartition> }
+    Revoked { partitions: Vec<kafka.TopicPartition> }
+    Lost { partitions: Vec<kafka.TopicPartition> }
     /// `id` is what `CommitAsync` answered. A commit without one is only for the interceptors.
-    Committed { id: Option<u64>, offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndMetadata)>, error: Option<kafka.Error> }
+    Committed { id: Option<u64>, offsets: Vec<(kafka.TopicPartition, kafka.CommittedOffset)>, error: Option<kafka.Error> }
 }
 
 pub enum Answer {
@@ -67,11 +67,11 @@ pub enum Answer {
     Assign { what: AssignorCall }
     Records { got: Collected }
     Position { offset: i64 }
-    Found { offsets: Vec<(kafka.cluster.TopicPartition, OffsetAndTimestamp)> }
+    Found { offsets: Vec<(kafka.TopicPartition, kafka.FoundOffset)> }
     Lag { records: Option<i64> }
     State { state: State }
     Queued { id: u64 }
-    Committed { offsets: Vec<(kafka.cluster.TopicPartition, Option<OffsetAndMetadata>)> }
+    Committed { offsets: Vec<(kafka.TopicPartition, Option<kafka.CommittedOffset>)> }
     Topics { topics: Vec<(str, Vec<PartitionInfo>)> }
     Group { metadata: GroupMetadata }
     Metrics { all: Vec<(kafka.metrics.Name, kafka.metrics.Value)> }
@@ -79,9 +79,9 @@ pub enum Answer {
 }
 
 pub struct State {
-    pub assignment: Vec<kafka.cluster.TopicPartition>
+    pub assignment: Vec<kafka.TopicPartition>
     pub subscription: Vec<str>
-    pub paused: Vec<kafka.cluster.TopicPartition>
+    pub paused: Vec<kafka.TopicPartition>
 }
 
 @derive(Copy, Eq)
@@ -216,6 +216,11 @@ pub fn Core.ask(mut k: Core, move ask: Ask, now: Now) {
                     return
                 }
                 .Ok(.None) => {}
+            }
+            // A call that would run hooks again, or end what they were told about.
+            if k.jobs.len() > 0 && k.jobs[k.jobs.len() - 1].is_calling && one is .Poll { .. } | .Subscribe { .. } | .SubscribePattern { .. } | .SubscribeBrokerPattern { .. } | .Unsubscribe | .Assign { .. } | .Close { .. } {
+                k.answers.push(.Failed { error: problem(.IllegalState, "The consumer cannot poll, subscribe, assign or close while `rebalanced` or `commit_ended` runs") })
+                return
             }
             if k.lasting is .Some(e) && !(one is .Close { .. } | .PutBack { .. } | .Finish | .InstanceId { .. }) {
                 k.answers.push(.Failed { error: e.clone() })
@@ -541,7 +546,7 @@ pub fn Core.work(mut k: Core, mut c: kafka.cluster.Cluster<Tag>, i: u64, now: No
             }
             if k.lookup(k.jobs[i].lookup) is .Some(done) {
                 if done.error is .Some(e) { fail e.clone() }
-                for (tp, at) in done.found { if at is .Some(o) && o.epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
+                for (tp, at) in done.found { if at is .Some(o) && o.leader_epoch is .Some(epoch) { let _ = c.metadata.saw_epoch(tp, epoch) } }
                 return .Some(.Committed { offsets: done.found.clone() })
             }
             if !k.is_modern() { k.check_coordinator()? }
@@ -633,11 +638,11 @@ pub fn Core.finish(mut k: Core, i: u64) -> Option<Answer> fails { kafka.Error } 
     .Some(.Done)
 }
 
-priv fn commit_late(wait_ms: i64, offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)]) -> kafka.Error {
+priv fn commit_late(wait_ms: i64, offsets: [(kafka.TopicPartition, kafka.CommittedOffset)]) -> kafka.Error {
     problem(.Timeout, "Timeout of ${wait_ms}ms expired before successfully committing offsets ${show_offsets(offsets)}")
 }
 
-priv fn check_offsets(offsets: [(kafka.cluster.TopicPartition, OffsetAndMetadata)]) fails { kafka.Error } {
+priv fn check_offsets(offsets: [(kafka.TopicPartition, kafka.CommittedOffset)]) fails { kafka.Error } {
     for (_, at) in offsets { if at.offset < 0 { fail problem(.IllegalArgument, "Invalid negative offset") } }
 }
 

@@ -6,27 +6,13 @@
 /// 4.4.0 (Apache License 2.0).
 namespace kafka.assign
 
-@derive(Eq, Hash)
-pub struct TopicPartition { pub topic: str, pub partition: i32 }
-
-/// As Java prints it.
-impl Show for TopicPartition {
-    fn show(tp: TopicPartition, mut out: str) { out.push("${tp.topic}-${tp.partition}") }
-}
-
-/// By topic, then by number.
-impl Ord for TopicPartition {
-    fn cmp(a: TopicPartition, b: TopicPartition) -> Ordering { compare(a.topic, b.topic).then(a.partition.cmp(b.partition)) }
-    fn unordered(_v: TopicPartition) -> bool { false }
-}
-
 /// What one member told the group when it joined.
 @derive(Eq, Show)
 pub struct Subscription {
     pub topics: Vec<str>
     /// Whatever the member's assignor wants the leader's assignor to know.
     pub user_data: Option<Vec<u8>> = .None
-    pub owned: Vec<TopicPartition> = []
+    pub owned: Vec<kafka.TopicPartition> = []
     /// The generation in which the member got `owned`. Java has no negative ones here.
     pub generation: Option<i32> = .None
     pub rack: Option<str> = .None
@@ -36,7 +22,7 @@ pub struct Subscription {
 pub struct Member { pub id: str, pub subscription: Subscription }
 
 @derive(Eq, Show)
-pub struct Assignment { pub partitions: Vec<TopicPartition>, pub user_data: Option<Vec<u8>> = .None }
+pub struct Assignment { pub partitions: Vec<kafka.TopicPartition>, pub user_data: Option<Vec<u8>> = .None }
 
 @derive(Eq, Show)
 pub struct Assigned { pub member: str, pub assignment: Assignment }
@@ -100,7 +86,7 @@ pub fn strategies(classes: [str]) -> Vec<Strategy> fails { kafka.Error } {
 pub struct Assignor {
     pub strategy: Strategy
     /// The member's own partitions, for `sticky`.
-    priv held: Option<Vec<TopicPartition>> = .None
+    priv held: Option<Vec<kafka.TopicPartition>> = .None
     priv generation: i32 = -1
     /// The highest generation that any member reported to this leader, ever.
     priv newest: i32 = -1
@@ -159,19 +145,35 @@ pub service Assignors {
 
 pub layer Assignors.Of(move chosen: Vec<Strategy>): Assignors {
     let all: Shared<Mutex<Vec<Assignor>>> = fresh(chosen)
-    fn offers() -> Vec<Offer> { all.with_mutex { mut them => [a.strategy.offer() for a in them] } }
-    fn user_data(name: str, _topics: [str]) -> Option<Vec<u8>> fails { kafka.Error } {
-        all.with_mutex({ mut them => try { them[named(them, name)?].user_data()? } })?
-    }
-    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
-        all.with_mutex({ mut them => try { them[named(them, name)?].assign(topics, members)? } })?
-    }
-    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error } {
-        all.with_mutex({ mut them => try { them[named(them, name)?].on_assignment(assignment, generation) } })?
-    }
+    fn offers() -> Vec<Offer> { offers_of(all) }
+    fn user_data(name: str, _topics: [str]) -> Option<Vec<u8>> fails { kafka.Error } { user_data_of(all, name)? }
+    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } { assign_by(all, name, topics, members)? }
+    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error } { tell(all, name, assignment, generation)? }
 }
 
-priv fn fresh(chosen: Vec<Strategy>) -> Shared<Mutex<Vec<Assignor>>> { Shared.new_mutex([Assignor { strategy } for strategy in chosen]) }
+/// The same with assignors that somebody else keeps from one use of the layer to the next.
+pub layer Assignors.Kept(all: Shared<Mutex<Vec<Assignor>>>): Assignors {
+    fn offers() -> Vec<Offer> { offers_of(all) }
+    fn user_data(name: str, _topics: [str]) -> Option<Vec<u8>> fails { kafka.Error } { user_data_of(all, name)? }
+    fn assign(name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } { assign_by(all, name, topics, members)? }
+    fn on_assignment(name: str, assignment: Assignment, generation: i32) fails { kafka.Error } { tell(all, name, assignment, generation)? }
+}
+
+priv fn offers_of(all: Shared<Mutex<Vec<Assignor>>>) -> Vec<Offer> { all.with_mutex { mut them => [a.strategy.offer() for a in them] } }
+
+priv fn user_data_of(all: Shared<Mutex<Vec<Assignor>>>, name: str) -> Option<Vec<u8>> fails { kafka.Error } {
+    all.with_mutex({ mut them => try { them[named(them, name)?].user_data()? } })?
+}
+
+priv fn assign_by(all: Shared<Mutex<Vec<Assignor>>>, name: str, topics: [kafka.partition.Topic], members: [Member]) -> Vec<Assigned> fails { kafka.Error } {
+    all.with_mutex({ mut them => try { them[named(them, name)?].assign(topics, members)? } })?
+}
+
+priv fn tell(all: Shared<Mutex<Vec<Assignor>>>, name: str, assignment: Assignment, generation: i32) fails { kafka.Error } {
+    all.with_mutex({ mut them => try { them[named(them, name)?].on_assignment(assignment, generation) } })?
+}
+
+pub fn fresh(chosen: Vec<Strategy>) -> Shared<Mutex<Vec<Assignor>>> { Shared.new_mutex([Assignor { strategy } for strategy in chosen]) }
 
 priv fn named(all: Vec<Assignor>, name: str) -> u64 fails { kafka.Error } {
     let .Some(at) = all.find_index({ a => a.strategy.name() == name }) else { fail invalid_protocol(name) }

@@ -1,0 +1,46 @@
+/// What a producer sends.
+namespace kafka
+
+@derive(Eq, Show)
+pub struct Header { pub key: str, pub value: Option<Vec<u8>> }
+
+/// The value as text. `None` if it is missing.
+pub fn Header.text(h: Header) -> Option<str> { if h.value is .Some(bytes) { .Some(kafka.wire.text_of(bytes)) } else { .None } }
+
+/// A record for `kafka.Producer.send`. `kafka.record` makes one of a typed key and value.
+pub struct Record {
+    pub topic: str
+    /// `None` lets the key decide, and without a key the producer.
+    pub partition: Option<i32> = .None
+    /// Milliseconds since 1970; `None` means now.
+    pub timestamp: Option<i64> = .None
+    pub key: Option<Vec<u8>> = .None
+    pub value: Option<Vec<u8>> = .None
+    pub headers: Vec<Header> = []
+}
+
+/// ```blood
+/// kafka.Producer.write(kafka.record("orders", id, order)?.with_header("source", "web"))?
+/// ```
+pub fn record<K: Serializer, V: Serializer>(topic: str, key: K, value: V) -> Record fails { Error } {
+    Record { topic: topic.clone(), key: Serializer.write(key)?, value: Serializer.write(value)? }
+}
+
+pub fn Record.with_partition(move r: Record, partition: i32) -> Record {
+    r.partition = .Some(partition)
+    r
+}
+
+/// Milliseconds since 1970.
+pub fn Record.with_timestamp(move r: Record, timestamp: i64) -> Record {
+    r.timestamp = .Some(timestamp)
+    r
+}
+
+/// Adds a header, also if there is one with this key.
+pub fn Record.with_header(move r: Record, key: str, value: str) -> Record { r.with_header_bytes(key, std.bytes.of_str(value)) }
+
+pub fn Record.with_header_bytes(move r: Record, key: str, value: [u8]) -> Record {
+    r.headers.push(Header { key: key.clone(), value: .Some(value.to_vec()) })
+    r
+}

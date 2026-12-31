@@ -6,10 +6,10 @@
 namespace kafka.assign
 
 /// What a member says it had, and since which generation.
-priv struct Claim { partitions: Vec<TopicPartition>, generation: Option<i32> }
+priv struct Claim { partitions: Vec<kafka.TopicPartition>, generation: Option<i32> }
 
 /// The user data of `sticky`. The topics are in the order of Java's map.
-priv fn write_claim(held: [TopicPartition], generation: i32) -> Vec<u8> fails { kafka.Error } {
+priv fn write_claim(held: [kafka.TopicPartition], generation: i32) -> Vec<u8> fails { kafka.Error } {
     let topics = walk<str>()
     let by_topic: std.Map<str, Vec<i32>> = std.Map.new()
     for tp in held {
@@ -29,12 +29,12 @@ priv fn write_claim(held: [TopicPartition], generation: i32) -> Vec<u8> fails { 
     kafka.wire.Writer.into_vec(move out)
 }
 
-priv fn read_topics(mut data: kafka.wire.Reader) -> Vec<TopicPartition> fails { kafka.wire.Error } {
-    let found: Vec<TopicPartition> = []
+priv fn read_topics(mut data: kafka.wire.Reader) -> Vec<kafka.TopicPartition> fails { kafka.wire.Error } {
+    let found: Vec<kafka.TopicPartition> = []
     for _ in 0..data.array(false, "previous_assignment")? {
         let topic = data.string(false, "topic")?
         for _ in 0..data.array(false, "partitions")? {
-            found.push(TopicPartition { topic: topic.clone(), partition: data.int32()? })
+            found.push(kafka.TopicPartition { topic: topic.clone(), partition: data.int32()? })
         }
     }
     found

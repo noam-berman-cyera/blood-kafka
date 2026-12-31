@@ -1,9 +1,9 @@
 /// The parts of the consumer that need neither a cluster nor a thread.
 namespace kafka.consumer_state_tests
 
-fn tp(topic: str, partition: i32) -> kafka.cluster.TopicPartition { kafka.cluster.TopicPartition { topic: topic.clone(), partition } }
+fn tp(topic: str, partition: i32) -> kafka.TopicPartition { kafka.TopicPartition { topic: topic.clone(), partition } }
 
-fn shown(partitions: [kafka.cluster.TopicPartition]) -> str { std.text.join(partitions.to_vec().map({ p => "$p" }), " ") }
+fn shown(partitions: [kafka.TopicPartition]) -> str { std.text.join(partitions.to_vec().map({ p => "$p" }), " ") }
 
 fn leader(id: i32, epoch: i32) -> kafka.cluster.Leader { kafka.cluster.Leader { node: .Some(kafka.cluster.Node { id, host: "b$id", port: 1000 + id }), epoch: .Some(epoch) } }
 
@@ -116,7 +116,7 @@ test "the lag goes to the last stable offset when only committed records are rea
 
 const ID: kafka.wire.Uuid = kafka.wire.Uuid { hi: 1, lo: 1 }
 
-fn wanted(partitions: [(i32, i64)]) -> Vec<(kafka.cluster.TopicPartition, kafka.consumer.Wanted)> {
+fn wanted(partitions: [(i32, i64)]) -> Vec<(kafka.TopicPartition, kafka.consumer.Wanted)> {
     partitions.to_vec().map({ p => (tp("a", p.0), kafka.consumer.Wanted { topic_id: ID, offset: p.1, max_bytes: 100, leader_epoch: .None }) })
 }
 
@@ -173,7 +173,7 @@ fn fetched(records: Vec<u8>, aborted: [(i64, i64)]) -> kafka.consumer.Fetched {
     })
 }
 
-fn values(records: [kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>]) -> str {
+fn values(records: [kafka.consumer.Record<Option<Vec<u8>>, Option<Vec<u8>>>]) -> str {
     std.text.join(records.to_vec().map({ r => "${r.offset}:${kafka.wire.text_of(r.value.clone() ?? [])}" }), " ")
 }
 
@@ -209,7 +209,7 @@ test "records come in portions, and those not used come again" {
     let more = f.take(2, kafka.consumer.Reading {})?
     std.test.assert_eq_str("", values(more), "1:p1-1 2:p2-0")
     let _ = more.remove(0)?
-    f.put_back(move more, kafka.consumer.OffsetAndMetadata { offset: 2, epoch: .Some(2) })
+    f.put_back(move more, kafka.CommittedOffset { offset: 2, leader_epoch: .Some(2) })
     assert f.offset == 2
     std.test.assert_eq_str("", values(f.take(100, kafka.consumer.Reading {})?), "2:p2-0 3:p2-1 6:plain")
 }

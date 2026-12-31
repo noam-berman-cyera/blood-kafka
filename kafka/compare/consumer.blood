@@ -27,20 +27,25 @@ priv fn no_rules() -> std.sync.Mutex<std.Map<str, str>> { std.sync.Mutex.new(std
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
 
-priv layer Told: kafka.consumer.Listener needs { kafka.Consumer, std.sys.Stdio, Script, kafka.consumer.Commits, kafka.consumer.Interceptors } {
-    fn assigned(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { told("assigned", partitions)? }
-    fn revoked(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { told("revoked", partitions)? }
-    fn lost(partitions: [kafka.cluster.TopicPartition]) fails { kafka.Error } { told("lost", partitions)? }
-}
-
-priv layer CommitTold: kafka.consumer.Commits needs { std.sys.Stdio } {
-    fn ended(_id: u64, offsets: [(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)], error: Option<kafka.Error>) fails { kafka.Error } {
-        let why = if error is .Some(e) { " ${show(e)}" } else { "" }
-        say("  * commit ended ${offsets_shown(offsets)}$why")
+priv layer Told: kafka.Consumer needs { kafka.Consumer, std.sys.Stdio, Script } {
+    fn rebalanced(change: kafka.consumer.Change) -> bool fails { kafka.Error } {
+        match change {
+            .Subscribed => {}
+            .Assigned(partitions) => told("assigned", partitions)?
+            .Revoked(partitions) => told("revoked", partitions)?
+            .Lost(partitions) => told("lost", partitions)?
+        }
+        true
     }
+    fn commit_ended(commit: kafka.consumer.Commit) fails { kafka.Error } {
+        if commit.id is .None { return }
+        let why = if commit.error is .Some(e) { " ${show(e)}" } else { "" }
+        say("  * commit ended ${offsets_shown(commit.offsets)}$why")
+    }
+    ..
 }
 
-priv fn told(what: str, partitions: [kafka.cluster.TopicPartition]) needs { kafka.Consumer, std.sys.Stdio, Script, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { kafka.Error } {
+priv fn told(what: str, partitions: [kafka.TopicPartition]) needs { kafka.Consumer, std.sys.Stdio, Script } fails { kafka.Error } {
     if Script.rule("quiet") is .Some(_) { return }
     say("  * $what ${members(partitions)}")
     let .Some(todo) = Script.rule(what) else { return }
@@ -49,11 +54,11 @@ priv fn told(what: str, partitions: [kafka.cluster.TopicPartition]) needs { kafk
         "fail" => fail kafka.Error { kind: .IllegalState, message: "from the callback" }
         "fail-kafka" => fail kafka.Error { kind: .Kafka, message: "from the callback" }
         "commit" => {
-            kafka.Consumer.commit_sync(.None, .None)?
+            kafka.Consumer.commit()?
             say("  * committed inside")
         }
         "seek" => for tp in partitions { kafka.Consumer.seek(tp, number(a[1]))? }
-        "position" => for tp in partitions { say("  * position $tp ${kafka.Consumer.position(tp, .None)?}") }
+        "position" => for tp in partitions { say("  * position $tp ${kafka.Consumer.position(tp)?}") }
         "assignment" => say("  * assignment ${tps_shown(kafka.Consumer.assignment()?)}")
         "pause" => kafka.Consumer.pause(partitions)?
         _ => {}
@@ -61,7 +66,7 @@ priv fn told(what: str, partitions: [kafka.cluster.TopicPartition]) needs { kafk
 }
 
 /// Which partitions, or only how many after `on counts`.
-priv fn members(partitions: [kafka.cluster.TopicPartition]) -> str needs { Script } { if Script.rule("counts") is .Some(_) { "${partitions.len()}" } else { tps_shown(partitions) } }
+priv fn members(partitions: [kafka.TopicPartition]) -> str needs { Script } { if Script.rule("counts") is .Some(_) { "${partitions.len()}" } else { tps_shown(partitions) } }
 
 priv fn number(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0 } }
 
@@ -86,12 +91,12 @@ priv fn is_made_id(w: str) -> bool {
     tail.len() >= 6 && tail[tail.len() - 1].len() == 12 && tail[tail.len() - 5].len() == 8
 }
 
-priv fn tp(s: str) -> kafka.cluster.TopicPartition {
+priv fn tp(s: str) -> kafka.TopicPartition {
     let parts = s.split(":")
-    kafka.cluster.TopicPartition { topic: parts[0].clone(), partition: number(parts[1]).to_i32() }
+    kafka.TopicPartition { topic: parts[0].clone(), partition: number(parts[1]).to_i32() }
 }
 
-priv fn tps(a: Vec<str>, first: u64) -> Vec<kafka.cluster.TopicPartition> { a[first..a.len()].to_vec().map({ s => tp(s) }) }
+priv fn tps(a: Vec<str>, first: u64) -> Vec<kafka.TopicPartition> { a[first..a.len()].to_vec().map({ s => tp(s) }) }
 
 priv fn sorted(all: Vec<str>) -> str {
     let list = all.clone()
@@ -99,37 +104,37 @@ priv fn sorted(all: Vec<str>) -> str {
     std.text.join(list, " ")
 }
 
-priv fn tps_shown(all: [kafka.cluster.TopicPartition]) -> str { "[${sorted(all.to_vec().map({ tp => "$tp" }))}]" }
+priv fn tps_shown(all: [kafka.TopicPartition]) -> str { "[${sorted(all.to_vec().map({ tp => "$tp" }))}]" }
 
 priv fn epoch(e: Option<i32>) -> str { if e is .Some(n) { "$n" } else { "-" } }
 
-priv fn at(o: Option<kafka.consumer.OffsetAndMetadata>) -> str { if o is .Some(x) { "${x.offset}/${epoch(x.epoch)}/${x.metadata}" } else { "none" } }
+priv fn at(o: Option<kafka.CommittedOffset>) -> str { if o is .Some(x) { "${x.offset}/${epoch(x.leader_epoch)}/${x.metadata}" } else { "none" } }
 
-priv fn offsets_shown(all: [(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)]) -> str { "{${sorted(all.to_vec().map({ o => "${o.0}=${at(.Some(o.1.clone()))}" }))}}" }
+priv fn offsets_shown(all: [(kafka.TopicPartition, kafka.CommittedOffset)]) -> str { "{${sorted(all.to_vec().map({ o => "${o.0}=${at(.Some(o.1.clone()))}" }))}}" }
 
-priv fn offsets(a: Vec<str>, first: u64) -> Option<Vec<(kafka.cluster.TopicPartition, kafka.consumer.OffsetAndMetadata)>> {
+priv fn offsets(a: Vec<str>, first: u64) -> Option<Vec<(kafka.TopicPartition, kafka.CommittedOffset)>> {
     if a.len() <= first { return .None }
     .Some(a[first..a.len()].to_vec().map({ s => {
         let parts = s.split("=")
         let o = parts[1].split("/")
-        (tp(parts[0]), kafka.consumer.OffsetAndMetadata { offset: number(o[0]), epoch: if o.len() > 1 && o[1] != "-" { .Some(number(o[1]).to_i32()) } else { .None }, metadata: if o.len() > 2 { o[2].clone() } else { "" } })
+        (tp(parts[0]), kafka.CommittedOffset { offset: number(o[0]), leader_epoch: if o.len() > 1 && o[1] != "-" { .Some(number(o[1]).to_i32()) } else { .None }, metadata: if o.len() > 2 { o[2].clone() } else { "" } })
     } }))
 }
 
 priv fn text(b: Option<Vec<u8>>) -> str { if b is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "null" } }
 
-priv fn record(r: kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>) -> str {
+priv fn record(r: kafka.consumer.Record<Option<Vec<u8>>, Option<Vec<u8>>>) -> str {
     let out = "  ${r.topic}:${r.partition}@${r.offset} ${text(r.key)}=${text(r.value)} epoch ${epoch(r.leader_epoch)} sizes ${r.key_size},${r.value_size} ${match r.stamp { .CreateTime => "CreateTime", .LogAppendTime => "LogAppendTime", _ => "NoTimestampType" }}"
     for h in r.headers { out.push(" ${h.key}=${text(h.value)}") }
     out
 }
 
-priv fn poll(ms: i64) -> kafka.consumer.Records<Option<Vec<u8>>, Option<Vec<u8>>> needs { kafka.Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors } fails { kafka.Error } {
+priv fn poll(ms: i64) -> kafka.consumer.Records<Option<Vec<u8>>, Option<Vec<u8>>> needs { kafka.Consumer } fails { kafka.Error } {
     kafka.Consumer.poll<Option<Vec<u8>>, Option<Vec<u8>>>(ms)?
 }
 
-priv fn gather(wanted: u64, wait: i64, is_quiet: bool) -> str needs { kafka.Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors, std.sys.Stdio, Script } fails { kafka.Error } {
-    let got: Vec<kafka.consumer.ConsumerRecord<Option<Vec<u8>>, Option<Vec<u8>>>> = []
+priv fn gather(wanted: u64, wait: i64, is_quiet: bool) -> str needs { kafka.Consumer, std.sys.Stdio, Script } fails { kafka.Error } {
+    let got: Vec<kafka.consumer.Record<Option<Vec<u8>>, Option<Vec<u8>>>> = []
     let next = std.Map.new<str, str>()
     let before = Script.take()
     for (tp, o) in before.next { let _ = next.insert("$tp", at(.Some(o.clone()))) }
@@ -149,7 +154,7 @@ priv fn info(p: kafka.consumer.PartitionInfo) -> str {
     "${p.partition}/${if p.leader is .Some(n) { n.id } else { -1 }}/${p.replicas.len()}/${p.in_sync.len()}/${p.offline.len()}"
 }
 
-priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, kafka.consumer.Listener, kafka.consumer.Commits, kafka.consumer.Interceptors, std.sys.Stdio, std.sys.Clock, std.sys.Threads, Script } fails { kafka.Error } {
+priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, std.sys.Stdio, std.sys.Clock, std.sys.Threads, Script } fails { kafka.Error } {
     let rest: Vec<str> = a[1..a.len()].to_vec()
     let done = ""
     match a[0] {
@@ -189,19 +194,19 @@ priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, kafka.consumer.Listener,
             done = members(kafka.Consumer.assignment()?)
         }
         "commit" => {
-            kafka.Consumer.commit_sync(offsets(a, 1), .None)?
+            if offsets(a, 1) is .Some(some) { kafka.Consumer.commit_offsets(some)? } else { kafka.Consumer.commit()? }
             done = "done"
         }
         "commit-within" => {
-            kafka.Consumer.commit_sync(.None, .Some(number(a[1])))?
+            kafka.Consumer.commit(.Some(number(a[1])))?
             done = "done"
         }
-        "commit-async" => { let _ = kafka.Consumer.commit_async(offsets(a, 1))? }
-        "committed" => done = "{${sorted(kafka.Consumer.committed(tps(a, 1), .None)?.map({ o => "${o.0}=${at(o.1)}" }))}}"
-        "position" => done = "${kafka.Consumer.position(tp(a[1]), .None)?}"
+        "commit-async" => { let _ = if offsets(a, 1) is .Some(some) { kafka.Consumer.commit_offsets_later(some)? } else { kafka.Consumer.commit_later()? } }
+        "committed" => done = "{${sorted(kafka.Consumer.committed(tps(a, 1))?.entries().map({ o => "${o.0}=${at(o.1)}" }))}}"
+        "position" => done = "${kafka.Consumer.position(tp(a[1]))?}"
         "position-within" => done = "${kafka.Consumer.position(tp(a[2]), .Some(number(a[1])))?}"
         "seek" => kafka.Consumer.seek(tp(a[1]), number(a[2]))?
-        "seek-epoch" => kafka.Consumer.seek_to(tp(a[1]), kafka.consumer.OffsetAndMetadata { offset: number(a[2]), epoch: .Some(number(a[3]).to_i32()) })?
+        "seek-epoch" => kafka.Consumer.seek_to(tp(a[1]), kafka.CommittedOffset { offset: number(a[2]), leader_epoch: .Some(number(a[3]).to_i32()) })?
         "seek-begin" => kafka.Consumer.seek_to_beginning(tps(a, 1))?
         "seek-end" => kafka.Consumer.seek_to_end(tps(a, 1))?
         "pause" => kafka.Consumer.pause(tps(a, 1))?
@@ -213,32 +218,32 @@ priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, kafka.consumer.Listener,
             names.sort()
             done = "[${std.text.join(names, ", ")}]"
         }
-        "begin" => done = "{${sorted(kafka.Consumer.beginning_offsets(tps(a, 1), .None)?.map({ o => "${o.0}=${o.1}" }))}}"
-        "end" => done = "{${sorted(kafka.Consumer.end_offsets(tps(a, 1), .None)?.map({ o => "${o.0}=${o.1}" }))}}"
+        "begin" => done = "{${sorted(kafka.Consumer.beginning_offsets(tps(a, 1))?.entries().map({ o => "${o.0}=${o.1}" }))}}"
+        "end" => done = "{${sorted(kafka.Consumer.end_offsets(tps(a, 1))?.entries().map({ o => "${o.0}=${o.1}" }))}}"
         "times" => {
-            let times: Vec<(kafka.cluster.TopicPartition, i64)> = rest.map({ s => {
+            let times: Vec<(kafka.TopicPartition, i64)> = rest.map({ s => {
                 let parts = s.split("=")
                 (tp(parts[0]), number(parts[1]))
             } })
-            done = "{${sorted(kafka.Consumer.offsets_for_times(times, .None)?.map({ o => "${o.0}=${if o.1 is .Some(x) { "${x.offset}/${x.timestamp}/${epoch(x.epoch)}" } else { "none" }}" }))}}"
+            done = "{${sorted(kafka.Consumer.offsets_for_times(times)?.entries().map({ o => "${o.0}=${if o.1 is .Some(x) { "${x.offset}/${x.timestamp}/${epoch(x.leader_epoch)}" } else { "none" }}" }))}}"
         }
-        "lag" => done = if kafka.Consumer.current_lag(tp(a[1]))? is .Some(n) { "$n" } else { "none" }
+        "lag" => done = if kafka.Consumer.lag(tp(a[1]))? is .Some(n) { "$n" } else { "none" }
         "partitions" => {
-            let all = kafka.Consumer.partitions_for(a[1], .None)?
+            let all = kafka.Consumer.partitions_for(a[1])?
             all.sort_by({ x, y => x.partition.cmp(y.partition) })
             done = std.text.join(all.map({ p => info(p) }), " ")
         }
         "topics" => {
-            let all = kafka.Consumer.list_topics(.None)?.filter({ t => t.0.starts_with(a[1]) })
+            let all = kafka.Consumer.list_topics()?.entries().filter({ t => t.0.starts_with(a[1]) })
             done = sorted(all.map({ t => "${t.0}:${t.1.len()}" }))
         }
         "group" => {
             let g = kafka.Consumer.group_metadata()?
             done = "${g.group_id} ${g.generation} ${if g.member_id == "" { "no member" } else { "member" }} ${g.instance_id ?? "-"}"
         }
-        "enforce" => kafka.Consumer.enforce_rebalance("")?
+        "enforce" => kafka.Consumer.enforce_rebalance()?
         "wakeup-during" => {
-            let started = std.sys.Thread.spawn(Alarm { after: number(a[1]), what: kafka.Consumer.wakeup() }, { move x => ring(move x) })
+            let started = std.sys.Thread.spawn(Alarm { after: number(a[1]), what: kafka.Consumer.waker() }, { move x => ring(move x) })
             match move started {
                 .Ok(t) => {
                     done = act(a[2..a.len()].to_vec()) catch { e => show(e) }
@@ -252,11 +257,11 @@ priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, kafka.consumer.Listener,
             }
         }
         "close" => {
-            kafka.Consumer.close(.None, .Default)?
+            kafka.Consumer.close()?
             done = "done"
         }
         "close-as" => {
-            kafka.Consumer.close(.None, if a[1] == "leave" { .Leave } else { .Remain })?
+            kafka.Consumer.close(30_000, if a[1] == "leave" { .Leave } else { .Remain })?
             done = "done"
         }
         _ => done = "unknown command"
@@ -264,13 +269,13 @@ priv fn act(a: Vec<str>) -> str needs { kafka.Consumer, kafka.consumer.Listener,
     done
 }
 
-priv linear struct Alarm { after: i64, what: kafka.consumer.Wakeup }
+priv linear struct Alarm { after: i64, what: kafka.consumer.Waker }
 
 priv fn ring(move x: Alarm) -> bool needs { std.sys.Clock } {
     let Alarm { after, what } = move x
     let until = kafka.net.now_ms() + after
     while kafka.net.now_ms() < until { std.sys.Clock.sleep(std.time.millis(2)) }
-    what.wakeup()
+    what.wake()
     what.release()
     true
 }
@@ -290,7 +295,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Host, std.Log, std.sys.Threads, ka
     let script: Vec<str> = []
     for line in read_all().lines() { script.push(line.replace("$$", name).trim()) }
     let ended = try {
-        provide { kafka.assign.Assignors.Of(kafka.consumer.strategies(settings)?), kafka.Consumer.Live(settings), Script.Kept, Told, CommitTold, kafka.consumer.Interceptors.None } {
+        provide { kafka.Consumer.Live(kafka.Consumer.Config.of(settings)), Script.Kept, Told } {
             for line in script {
                 if line == "" || line.starts_with("#") { continue }
                 say("> $line")

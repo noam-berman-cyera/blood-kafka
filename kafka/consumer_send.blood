@@ -3,11 +3,11 @@ namespace kafka.consumer
 
 /// What a request was for, and what its answer needs to be understood.
 pub enum Tag {
-    Fetch { node: i32, offsets: Map<kafka.cluster.TopicPartition, i64> }
+    Fetch { node: i32, offsets: Map<kafka.TopicPartition, i64> }
     EndSession { node: i32 }
-    Reset { asked: Vec<(kafka.cluster.TopicPartition, Reset)> }
-    Check { asked: Vec<(kafka.cluster.TopicPartition, Position)> }
-    Search { id: u64, asked: Vec<kafka.cluster.TopicPartition> }
+    Reset { asked: Vec<(kafka.TopicPartition, Reset)> }
+    Check { asked: Vec<(kafka.TopicPartition, Position)> }
+    Search { id: u64, asked: Vec<kafka.TopicPartition> }
     Topics { id: u64 }
     Coordinator
     Join { was: Generation }
